@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# 本地数据与凭据：任何情况都不许进仓库
+*.key
+*.pem
+.env
+data/
+state/
+logs/
+tmp/
+backups/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
