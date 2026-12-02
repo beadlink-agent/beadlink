@@ -57,6 +57,8 @@ fn set_dark_titlebar() -> bool {
 /// 命中区 44×44、视觉 28×28。Apple HIG 的 44 是「点得准」的下限，不是「画得大」：
 /// 所以可点范围按 44 给，图标与鼠标悬停的底色仍按 28 画，界面不会因此变胖。
 const HIT: f32 = 44.0;
+const TREE_MIN: f32 = 200.0;
+const TREE_MAX: f32 = 560.0;
 const VIS: f32 = 28.0;
 
 /// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
@@ -640,6 +642,8 @@ struct App {
 
     /// 顶栏左上角那枚标记（与窗口图标同图）
     brand_tex: Option<egui::TextureHandle>,
+    /// 左侧文件栏宽度：只由滚轮改，不跟内容走
+    tree_w: f32,
     dark_visuals: Option<egui::Visuals>,
     light_visuals: Option<egui::Visuals>,
     dark_mode: bool,
@@ -1088,6 +1092,7 @@ impl App {
             collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
+            tree_w: 370.0,
         };
         // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
         app.brand_tex = Some(cc.egui_ctx.load_texture(
@@ -3182,12 +3187,25 @@ impl eframe::App for App {
 
         // 左侧文件树
         egui::SidePanel::left("tree")
-            .resizable(true)
-            .default_width(370.0)
-            // 宽度只由用户拖动决定：给上下限，内容再长也顶不动它
-            .min_width(200.0)
-            .max_width(560.0)
+            // 宽度只由 self.tree_w 决定：不跟内容走，也不靠拖边框；
+            // 鼠标在文件栏上滚轮时才改（见下面的 handle_tree_wheel）。
+            .resizable(false)
+            .exact_width(self.tree_w)
             .show(ctx, |ui| {
+                // 滚轮调宽：光标在文件栏上时，滚轮改的是栏宽，不是列表位置。
+                // 想在栏里翻列表就按住 Shift，那种情况下滚轮原样交给 ScrollArea。
+                let shift = ui.input(|i| i.modifiers.shift);
+                if !shift && ui.rect_contains_pointer(ui.max_rect()) {
+                    let dy = ui.input(|i| i.raw_scroll_delta.y);
+                    if dy != 0.0 {
+                        self.tree_w = (self.tree_w + dy * 0.45).clamp(TREE_MIN, TREE_MAX);
+                        ui.input_mut(|i| {
+                            i.raw_scroll_delta = egui::Vec2::ZERO;
+                            i.smooth_scroll_delta = egui::Vec2::ZERO;
+                        });
+                        ctx.request_repaint();
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label("文件");
                     ui.label(egui::RichText::new(format!("{} 个", self.files.len())).weak().small());
