@@ -3215,10 +3215,11 @@ impl eframe::App for App {
             .resizable(false)
             .exact_width(self.tree_w)
             .show(ctx, |ui| {
-                // 滚轮调宽：光标在文件栏上时，滚轮改的是栏宽，不是列表位置。
-                // 想在栏里翻列表就按住 Shift，那种情况下滚轮原样交给 ScrollArea。
-                let shift = ui.input(|i| i.modifiers.shift);
-                if !shift && ui.rect_contains_pointer(ui.max_rect()) {
+                // 滚轮归列表，Ctrl+滚轮才调宽。
+                // 早先让滚轮直接调宽，结果列表收起、没东西可翻的时候，
+                // 滚一下就改栏宽——那不该是滚轮的活儿。
+                let ctrl = ui.input(|i| i.modifiers.ctrl);
+                if ctrl && ui.rect_contains_pointer(ui.max_rect()) {
                     let dy = ui.input(|i| i.raw_scroll_delta.y);
                     if dy != 0.0 {
                         self.tree_w = (self.tree_w + dy * 0.45).clamp(TREE_MIN, TREE_MAX);
