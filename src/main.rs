@@ -988,7 +988,7 @@ impl App {
         dark.widgets.inactive.weak_bg_fill = panel2;
         dark.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
         dark.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, fg2);
-        dark.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x34, 0x3a, 0x45);
+        dark.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2a, 0x2f, 0x38);
         dark.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x34, 0x3a, 0x45);
         dark.widgets.hovered.bg_stroke =
             egui::Stroke::new(1.0, egui::Color32::from_rgb(0x44, 0x4b, 0x58));
@@ -3219,7 +3219,7 @@ impl eframe::App for App {
             egui::SidePanel::left("tree_stub")
                 .frame(egui::Frame::none().fill(fill))
                 .resizable(false)
-                .exact_width(24.0)
+                .exact_width(44.0)
                 .show(ctx, |ui| {
                     // 箭头要正中对齐：按面板实际宽度算位置，不用固定留白猜
                     let w = ui.available_width();
