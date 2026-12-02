@@ -172,6 +172,34 @@ fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egu
     resp.on_hover_text(tip)
 }
 
+/// 把一段文字裁到给定宽度：超了就从尾巴截掉、补省略号。
+/// 文件树必须这么做——egui 的侧栏会跟着内容变宽，一个长文件名就能把面板顶大，
+/// 而且顶大以后不会自己缩回去，看起来就像「选中文件后面板被固定住」。
+fn fit_text(ui: &egui::Ui, text: &str, max_w: f32, font: egui::FontId) -> String {
+    let width = |t: &str| {
+        ui.fonts(|f| {
+            f.layout_no_wrap(t.to_owned(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    if max_w <= 0.0 || width(text) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len().saturating_sub(1);
+    loop {
+        let cand: String = chars[..n].iter().collect::<String>() + "…";
+        if width(&cand) <= max_w {
+            return cand;
+        }
+        if n == 0 {
+            return "…".to_owned();
+        }
+        n -= 1;
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
 
@@ -3156,6 +3184,9 @@ impl eframe::App for App {
         egui::SidePanel::left("tree")
             .resizable(true)
             .default_width(370.0)
+            // 宽度只由用户拖动决定：给上下限，内容再长也顶不动它
+            .min_width(200.0)
+            .max_width(560.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("文件");
@@ -3183,6 +3214,11 @@ impl eframe::App for App {
                         let rel = path.strip_prefix(&root).unwrap_or(&path);
                         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
                         let selected = active_path.as_deref() == Some(path.as_path());
+                        // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
+                        // 面板宽度才不会被内容来回推。
+                        let row_w = ui.available_width();
+                        let indent = 4.0 + depth as f32 * 12.0;
+                        let text_w = (row_w - indent - 8.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             // 层级引导线：每往里一层画一条竖线
@@ -3197,36 +3233,76 @@ impl eframe::App for App {
                                     egui::Stroke::new(1.5, guide),
                                 ));
                             }
-                            ui.add_space(4.0 + depth as f32 * 12.0);
+                            ui.add_space(indent);
+                            let name_font = egui::FontId::proportional(13.0);
                             if is_dir {
                                 // 目录行：点一下就收起 / 展开
                                 let arrow = if closed { "▸" } else { "▾" };
-                                let resp = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!("{arrow} {name}"))
-                                            .size(13.0)
-                                            .strong(),
-                                    )
-                                    .sense(egui::Sense::click()),
+                                let label = format!("{arrow} {name}");
+                                let (rect, resp) = ui
+                                    .allocate_exact_size(egui::vec2(text_w, row_h), egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        4.0,
+                                        ui.visuals().widgets.hovered.bg_fill,
+                                    );
+                                }
+                                let shown = fit_text(ui, &label, text_w - 6.0, name_font.clone());
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 3.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    shown,
+                                    name_font,
+                                    ui.visuals().text_color(),
                                 );
                                 if resp.on_hover_text("点一下收起或展开").clicked() {
                                     toggle = Some(path.clone());
                                 }
                             } else {
-                                ui.label(
-                                    egui::RichText::new("\u{E7C3}")
-                                        .family(egui::FontFamily::Name(ICON_FAMILY.into()))
-                                        .size(12.0)
-                                        .weak(),
+                                let icon_font = egui::FontId::new(
+                                    12.0,
+                                    egui::FontFamily::Name(ICON_FAMILY.into()),
                                 );
-                                if ui
-                                    .selectable_label(
-                                        selected,
-                                        egui::RichText::new(name).size(13.0),
-                                    )
-                                    .on_hover_text(rel.display().to_string())
-                                    .clicked()
-                                {
+                                let icon_w = 18.0;
+                                let (irect, _) = ui.allocate_exact_size(
+                                    egui::vec2(icon_w, row_h),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    irect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "\u{E7C3}",
+                                    icon_font,
+                                    ui.visuals().weak_text_color(),
+                                );
+                                let (trect, tresp) = ui.allocate_exact_size(
+                                    egui::vec2((text_w - icon_w).max(24.0), row_h),
+                                    egui::Sense::click(),
+                                );
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        trect,
+                                        4.0,
+                                        ui.visuals().selection.bg_fill,
+                                    );
+                                } else if tresp.hovered() {
+                                    ui.painter().rect_filled(
+                                        trect,
+                                        4.0,
+                                        ui.visuals().widgets.hovered.bg_fill,
+                                    );
+                                }
+                                let shown =
+                                    fit_text(ui, name, trect.width() - 8.0, name_font.clone());
+                                ui.painter().text(
+                                    egui::pos2(trect.left() + 4.0, trect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    shown,
+                                    name_font,
+                                    ui.visuals().text_color(),
+                                );
+                                if tresp.on_hover_text(rel.display().to_string()).clicked() {
                                     pick = Some(path.clone());
                                 }
                             }
