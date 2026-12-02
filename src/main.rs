@@ -21,13 +21,23 @@ use std::sync::Arc;
 /// 图标字体族名（Segoe MDL2 Assets）
 const ICON_FAMILY: &str = "icons";
 
-/// 画一个图标按钮：图标居中，悬停给出文字说明，长按不解释。
+/// 画一个图标按钮：所有图标统一 14 号字、28×28 的格子，
+/// 免得大小不一看起来像拼凑的。悬停给出中文说明。
 fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
     let text = egui::RichText::new(glyph)
         .family(egui::FontFamily::Name(ICON_FAMILY.into()))
-        .size(15.0);
-    ui.add(egui::Button::new(text).min_size(egui::vec2(28.0, 26.0)))
+        .size(14.0);
+    ui.add(egui::Button::new(text).min_size(egui::vec2(28.0, 28.0)))
         .on_hover_text(tip)
+}
+
+/// 顶栏里的文字按钮：跟图标按钮同一个格子和高度，视觉上不打架。
+fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egui::Response {
+    let text = egui::RichText::new(label).size(12.0);
+    let btn = egui::Button::new(text)
+        .selected(selected)
+        .min_size(egui::vec2(0.0, 28.0));
+    ui.add(btn).on_hover_text(tip)
 }
 
 fn main() -> eframe::Result<()> {
@@ -2191,11 +2201,7 @@ impl eframe::App for App {
                         self.outline = false;
                     }
                 }
-                if ui
-                    .button("{}")
-                    .on_hover_text("跳到配对的括号（Ctrl+M）")
-                    .clicked()
-                {
+                if text_button(ui, "{}", "跳到配对的括号（Ctrl+M）", false).clicked() {
                     jump_bracket = true;
                 }
                 ui.separator();
@@ -2210,27 +2216,15 @@ impl eframe::App for App {
                 {
                     self.dark_mode = !self.dark_mode;
                 }
-                if ui
-                    .small_button("A-")
-                    .on_hover_text("字号小一号")
-                    .clicked()
-                {
+                if text_button(ui, "A-", "字号小一号", false).clicked() {
                     self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
                     self.save_font();
                 }
-                if ui
-                    .small_button("A+")
-                    .on_hover_text("字号大一号")
-                    .clicked()
-                {
+                if text_button(ui, "A+", "字号大一号", false).clicked() {
                     self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
                     self.save_font();
                 }
-                if ui
-                    .selectable_label(self.wrap_code, "折行")
-                    .on_hover_text("开关长行折行")
-                    .clicked()
-                {
+                if text_button(ui, "折行", "开关长行折行", self.wrap_code).clicked() {
                     self.wrap_code = !self.wrap_code;
                     self.status = if self.wrap_code {
                         "长行折行了；折出来的续行没有行号".into()
@@ -2247,11 +2241,7 @@ impl eframe::App for App {
                 }
                 ui.separator();
 
-                if ui
-                    .selectable_label(self.show_run, "运行")
-                    .on_hover_text("运行命令与项目命令")
-                    .clicked()
-                {
+                if text_button(ui, "运行", "运行命令与项目命令", self.show_run).clicked() {
                     self.show_run = !self.show_run;
                 }
 
@@ -2260,11 +2250,7 @@ impl eframe::App for App {
                     if icon_button(ui, "\u{E713}", "设置").clicked() {
                         self.show_settings = true;
                     }
-                    if ui
-                        .selectable_label(self.ai_open, "AI")
-                        .on_hover_text("AI 面板：解释、注释、修改")
-                        .clicked()
-                    {
+                    if text_button(ui, "AI", "AI 面板：解释、注释、修改", self.ai_open).clicked() {
                         self.ai_open = !self.ai_open;
                         if self.ai_open {
                             self.map.open = false;
