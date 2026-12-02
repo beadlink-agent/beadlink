@@ -52,6 +52,58 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // --stream-demo：走一遍流式通道，把收到的全文打出来。用于验证流式与终止。
+    if argv.iter().any(|a| a == "--stream-demo") {
+        let cfg = secret::load();
+        let key = if cfg.key_blob.is_empty() {
+            String::new()
+        } else {
+            secret::unprotect(&cfg.key_blob).unwrap_or_default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_main = stop.clone();
+        let stop_early = std::env::var("BIHE_STOP_AFTER_FIRST").is_ok();
+        let handle = std::thread::spawn(move || {
+            ai::ask_stream(&cfg, &key, "你在做连通性测试。", "数到一百，每个数字单独一行", tx, stop);
+        });
+        let mut text = String::new();
+        let mut failed: Option<String> = None;
+        let mut stopped_at = 0usize;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ai::StreamMsg::Delta(s) => {
+                    text.push_str(&s);
+                    if stop_early && stopped_at == 0 {
+                        stop_main.store(true, std::sync::atomic::Ordering::Relaxed);
+                        stopped_at = text.chars().count();
+                    }
+                }
+                ai::StreamMsg::Done => break,
+                ai::StreamMsg::Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = handle.join();
+        match failed {
+            Some(e) => {
+                println!("FAIL: {e}");
+                std::process::exit(1);
+            }
+            None => {
+                if stop_early {
+                    println!("STOPPED after {} chars", stopped_at);
+                    println!("GOT: {}", text.replace('\n', " ").trim());
+                } else {
+                    println!("OK: {}", text.trim());
+                }
+                std::process::exit(0);
+            }
+        }
+    }
+
     // --test-ai：按当前配置真发一次最小请求，结果打到标准输出。用于自动化验证通道。
     if argv.iter().any(|a| a == "--test-ai") {
         let cfg = secret::load();
@@ -208,6 +260,124 @@ struct App {
     key_input: String,
     ai_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     ai_test_out: String,
+
+    ai_open: bool,
+    ai_task: AiTask,
+    ai_lines: String,
+    ai_inst: String,
+    ai_out: String,
+    ai_state: AiState,
+    ai_stream: Option<(
+        std::sync::mpsc::Receiver<ai::StreamMsg>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    /// 编辑器最近一次的选区（字符下标范围），用来把「选中哪几行」算出来。
+    last_sel: Option<(usize, usize)>,
+}
+
+#[derive(PartialEq, Clone, Copy, Debug, Default)]
+enum AiTask {
+    #[default]
+    Explain,
+    Annotate,
+    Edit,
+}
+
+#[derive(PartialEq, Clone, Debug, Default)]
+enum AiState {
+    #[default]
+    Idle,
+    Streaming,
+    Done,
+    Stopped,
+    Failed(String),
+}
+
+/// 把 "10-25" / "10" 解析成 1 起止的行号。写错就返回 None，不猜。
+fn parse_line_range(s: &str) -> Option<(usize, usize)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (a, b) = match s.split_once('-') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (s, s),
+    };
+    let a: usize = a.parse().ok()?;
+    let b: usize = b.parse().ok()?;
+    if a == 0 || b < a {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// 按行号取文本（1 起，含两端）。起点超出实际行数就返回空，让上层如实说「没有这段」。
+fn slice_by_lines(text: &str, from: usize, to: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || from == 0 || from > lines.len() {
+        return String::new();
+    }
+    let to = to.min(lines.len()).max(from);
+    lines[from - 1..to].join("\n")
+}
+
+/// 用新代码替换 from..=to 这几行，其余原样保留。
+fn replace_lines(text: &str, from: usize, to: usize, new_code: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        let n = i + 1;
+        if n < from || n > to {
+            out.push_str(l);
+            out.push('\n');
+        } else if n == from {
+            out.push_str(new_code.trim_end_matches('\n'));
+            out.push('\n');
+        }
+    }
+    if !text.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// 从模型回复里取出第一段 ``` 围起来的代码；没有围栏就把整段当代码。
+fn extract_code_block(s: &str) -> Option<String> {
+    let mut lines = s.lines();
+    let mut started = false;
+    let mut body = String::new();
+    for line in lines.by_ref() {
+        if !started {
+            if line.trim_start().starts_with("```") {
+                started = true;
+            }
+            continue;
+        }
+        if line.trim_start().starts_with("```") {
+            return Some(body.trim_end().to_string());
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    if started {
+        Some(body.trim_end().to_string())
+    } else {
+        None
+    }
+}
+
+/// 字符下标 → 行号（1 起）。选区两端落在同一行时，取这一行。
+fn line_of_char(text: &str, idx: usize) -> usize {
+    let mut line = 1;
+    for (n, c) in text.chars().enumerate() {
+        if n >= idx {
+            break;
+        }
+        if c == '\n' {
+            line += 1;
+        }
+    }
+    line
 }
 
 impl App {
@@ -287,6 +457,14 @@ impl App {
             key_input: String::new(),
             ai_test_rx: None,
             ai_test_out: key_note,
+            ai_open: false,
+            ai_task: AiTask::Explain,
+            ai_lines: String::new(),
+            ai_inst: String::new(),
+            ai_out: String::new(),
+            ai_state: AiState::Idle,
+            ai_stream: None,
+            last_sel: None,
         };
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
@@ -297,6 +475,13 @@ impl App {
             let (hits, info) = search_project(&app.files, "fn ");
             app.search.hits = hits;
             app.search.info = info;
+        }
+        if std::env::var("BIHE_AI_DEMO").is_ok() {
+            app.ai_open = true;
+            app.fill_lines_from_sel();
+            if app.ai_lines.is_empty() {
+                app.ai_lines = "1-20".to_string();
+            }
         }
         if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
             app.show_settings = true;
@@ -424,6 +609,115 @@ impl App {
         });
         self.ai_test_rx = Some(rx);
         self.ai_test_out = "正在测试…".into();
+    }
+
+    /// 把编辑器当前选区换算成行范围，填进「行范围」输入框。
+    fn fill_lines_from_sel(&mut self) {
+        let Some(d) = self.tabs.get(self.active) else { return };
+        let Some((a, b)) = self.last_sel else {
+            self.ai_lines = format!("1-{}", d.text.lines().count().max(1));
+            return;
+        };
+        let text = &d.text;
+        let from = line_of_char(text, a);
+        let to = line_of_char(text, b);
+        self.ai_lines = if from == to {
+            format!("{from}")
+        } else {
+            format!("{from}-{to}")
+        };
+    }
+
+    /// 拼出这次要发给模型的东西。行范围写错就当整个文件；修改模式没写要求就不发。
+    fn ai_prompt(&self) -> Option<(String, String, usize, usize)> {
+        let d = self.tabs.get(self.active)?;
+        let (from, to) = match parse_line_range(&self.ai_lines) {
+            Some(r) => r,
+            None => (1, d.text.lines().count().max(1)),
+        };
+        let code = slice_by_lines(&d.text, from, to);
+        if code.trim().is_empty() {
+            return None;
+        }
+        let rel = d
+            .path
+            .strip_prefix(&self.root)
+            .unwrap_or(&d.path)
+            .display()
+            .to_string();
+        let system = match self.ai_task {
+            AiTask::Explain => {
+                "你在向一个正在学编程的开发者解释代码。用简体中文书面语，直接说这段代码在做什么、关键在哪、哪里可能出问题。不复述代码，不客套。"
+            }
+            AiTask::Annotate => {
+                "你在给代码补注释。只输出补好注释的完整代码，整段用 ``` 围起来，不要解释。注释用简体中文，写清为什么这么做，不要复述语句本身。"
+            }
+            AiTask::Edit => {
+                "你在按用户要求改一段代码。只输出改好的完整代码，整段用 ``` 围起来，不要解释。改动要最小，不要顺手重构无关的部分。"
+            }
+        };
+        let mut user = format!("文件：{rel}\n第 {from}–{to} 行\n\n```\n{code}\n```\n");
+        if self.ai_task == AiTask::Edit {
+            let inst = self.ai_inst.trim();
+            if inst.is_empty() {
+                return None;
+            }
+            user.push_str(&format!("\n要求：{inst}\n"));
+        }
+        Some((system.to_string(), user, from, to))
+    }
+
+    fn start_ai(&mut self, ctx: &egui::Context) {
+        if self.ai_stream.is_some() {
+            return;
+        }
+        let Some((system, user, _, _)) = self.ai_prompt() else {
+            self.ai_state = AiState::Failed(
+                "没有可处理的代码：先打开文件、确认行范围；修改模式下还要写清要求。".into(),
+            );
+            return;
+        };
+        let cfg = self.cfg.clone();
+        let key = self.api_key.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            ai::ask_stream(&cfg, &key, &system, &user, tx, stop2);
+        });
+        self.ai_out.clear();
+        self.ai_state = AiState::Streaming;
+        self.ai_stream = Some((rx, stop));
+        ctx.request_repaint();
+    }
+
+    fn stop_ai(&mut self) {
+        if let Some((_, stop)) = &self.ai_stream {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.ai_state = AiState::Stopped;
+    }
+
+    /// 把结果写进编辑器（不落盘）。优先取回复里的第一段代码块。
+    fn apply_ai(&mut self) {
+        let Some((from, to)) = parse_line_range(&self.ai_lines) else {
+            self.ai_state = AiState::Failed("行范围填得不对，没法替换。".into());
+            return;
+        };
+        let code = extract_code_block(&self.ai_out).unwrap_or_else(|| self.ai_out.clone());
+        if code.trim().is_empty() {
+            self.ai_state = AiState::Failed("还没有结果可应用。".into());
+            return;
+        }
+        let Some(d) = self.tabs.get_mut(self.active) else { return };
+        let new_text = replace_lines(&d.text, from, to, &code);
+        if new_text == d.text {
+            self.ai_state = AiState::Failed("替换后没有变化，检查一下行范围。".into());
+            return;
+        }
+        d.text = new_text;
+        d.dirty = d.text != d.saved;
+        self.status = format!("AI 结果已写进编辑器（第 {from}–{to} 行），Ctrl+S 才落盘");
     }
 
     fn exec(&mut self, cmd: &str) {
@@ -920,6 +1214,38 @@ impl eframe::App for App {
             self.ai_test_rx = None;
         }
 
+        if let Some((rx, stop)) = self.ai_stream.take() {
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(ai::StreamMsg::Delta(s)) => self.ai_out.push_str(&s),
+                    Ok(ai::StreamMsg::Done) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(ai::StreamMsg::Err(e)) => {
+                        self.ai_state = AiState::Failed(e);
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                if matches!(self.ai_state, AiState::Streaming) {
+                    self.ai_state = AiState::Done;
+                }
+                ctx.request_repaint();
+            } else {
+                self.ai_stream = Some((rx, stop));
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
+
         let mods = ctx.input(|i| i.modifiers.command);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save();
@@ -1019,6 +1345,13 @@ impl eframe::App for App {
                 }
                 if ui.button("设置").clicked() {
                     self.show_settings = true;
+                }
+                if ui.button(if self.ai_open { "关闭 AI" } else { "AI" }).clicked() {
+                    self.ai_open = !self.ai_open;
+                    if self.ai_open {
+                        self.map.open = false;
+                        self.outline = false;
+                    }
                 }
             });
         });
@@ -1303,6 +1636,123 @@ impl eframe::App for App {
             }
         }
 
+        // AI 面板
+        if self.ai_open {
+            let mut start = false;
+            let mut stop = false;
+            let mut apply = false;
+            let mut revert = false;
+            let mut use_sel = false;
+            egui::SidePanel::right("ai")
+                .resizable(true)
+                .default_width(430.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("AI");
+                        for (task, label) in [
+                            (AiTask::Explain, "解释"),
+                            (AiTask::Annotate, "注释"),
+                            (AiTask::Edit, "修改"),
+                        ] {
+                            if ui.selectable_label(self.ai_task == task, label).clicked() {
+                                self.ai_task = task;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("行范围");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ai_lines)
+                                .hint_text("如 10-25；留空用整个文件")
+                                .desired_width(180.0),
+                        );
+                        if ui.button("用当前选区").clicked() {
+                            use_sel = true;
+                        }
+                    });
+                    if self.ai_task == AiTask::Edit {
+                        ui.label("要求");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.ai_inst)
+                                .hint_text("例如：出错时直接返回，不要打印")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let running = matches!(self.ai_state, AiState::Streaming);
+                        if ui
+                            .add_enabled(!running, egui::Button::new("开始"))
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                        if ui.add_enabled(running, egui::Button::new("停止")).clicked() {
+                            stop = true;
+                        }
+                        if ui.button("应用到编辑器").clicked() {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.tabs
+                                    .get(self.active)
+                                    .map(|d| d.dirty)
+                                    .unwrap_or(false),
+                                egui::Button::new("还原为已保存"),
+                            )
+                            .clicked()
+                        {
+                            revert = true;
+                        }
+                        if ui.button("清空").clicked() {
+                            self.ai_out.clear();
+                            self.ai_state = AiState::Idle;
+                        }
+                    });
+                    let st = match &self.ai_state {
+                        AiState::Idle => "还没开始".to_string(),
+                        AiState::Streaming => "正在接收…".to_string(),
+                        AiState::Done => "写完了".to_string(),
+                        AiState::Stopped => "已停止，上面是停下之前收到的".to_string(),
+                        AiState::Failed(e) => format!("没成：{e}"),
+                    };
+                    let tone = match &self.ai_state {
+                        AiState::Failed(_) => egui::Color32::from_rgb(0xd9, 0x7a, 0x7a),
+                        _ => ui.style().visuals.weak_text_color(),
+                    };
+                    ui.label(egui::RichText::new(st).small().color(tone));
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.ai_out)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(24),
+                        );
+                    });
+                });
+            if use_sel {
+                self.fill_lines_from_sel();
+            }
+            if start {
+                self.start_ai(ctx);
+            }
+            if stop {
+                self.stop_ai();
+            }
+            if apply {
+                self.apply_ai();
+            }
+            if revert {
+                if let Some(d) = self.tabs.get_mut(self.active) {
+                    d.text = d.saved.clone();
+                    d.dirty = false;
+                    self.status = "已还原成上次保存的版本".into();
+                }
+            }
+        }
+
         // 左侧文件树
         egui::SidePanel::left("tree")
             .resizable(true)
@@ -1365,22 +1815,29 @@ impl eframe::App for App {
 
             let dark = self.dark_mode;
             let active = self.active;
+            let mut sel_range: Option<(usize, usize)> = None;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
                 let mut layouter = layouter_for(Some(d.path.clone()), dark);
                 egui::ScrollArea::both().show(ui, |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::multiline(&mut d.text)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(28)
-                            .layouter(&mut layouter),
-                    );
-                    if resp.changed() {
+                    let output = egui::TextEdit::multiline(&mut d.text)
+                        .font(egui::TextStyle::Monospace)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(28)
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    if output.response.changed() {
                         d.dirty = d.text != d.saved;
                     }
+                    if let Some(r) = output.cursor_range {
+                        let (a, b) = (r.primary.ccursor.index, r.secondary.ccursor.index);
+                        sel_range = Some((a.min(b), a.max(b)));
+                    }
                 });
+            }
+            if let Some(s) = sel_range {
+                self.last_sel = Some(s);
             }
         });
 
@@ -1595,6 +2052,33 @@ mod tests {
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_range_and_replace() {
+        assert_eq!(parse_line_range("10-25"), Some((10, 25)));
+        assert_eq!(parse_line_range("7"), Some((7, 7)));
+        assert_eq!(parse_line_range(" 3 - 4 "), Some((3, 4)));
+        assert_eq!(parse_line_range("25-10"), None);
+        assert_eq!(parse_line_range(""), None);
+        assert_eq!(parse_line_range("a-b"), None);
+
+        assert_eq!(replace_lines("a\nb\nc\nd", 2, 3, "X\nY"), "a\nX\nY\nd");
+        assert_eq!(replace_lines("a\nb\nc\n", 2, 2, "Z"), "a\nZ\nc\n");
+        assert_eq!(slice_by_lines("a\nb\nc\nd", 2, 3), "b\nc");
+        assert_eq!(slice_by_lines("a\nb", 5, 9), "", "起点越界就返回空，不硬凑");
+        assert_eq!(line_of_char("a\nbb\nc", 0), 1);
+        assert_eq!(line_of_char("a\nbb\nc", 2), 2);
+        assert_eq!(line_of_char("a\nbb\nc", 5), 3);
+    }
+
+    #[test]
+    fn extract_code_block_from_reply() {
+        let reply = "说明一句话\n```rust\nfn main() {}\n```\n后面还有话";
+        assert_eq!(extract_code_block(reply).unwrap(), "fn main() {}");
+        assert!(extract_code_block("没有围栏").is_none());
+        let opened = "```\nabc\n";
+        assert_eq!(extract_code_block(opened).unwrap(), "abc");
     }
 
     #[test]
