@@ -18,6 +18,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+/// 图标字体族名（Segoe MDL2 Assets）
+const ICON_FAMILY: &str = "icons";
+
+/// 画一个图标按钮：图标居中，悬停给出文字说明，长按不解释。
+fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
+    let text = egui::RichText::new(glyph)
+        .family(egui::FontFamily::Name(ICON_FAMILY.into()))
+        .size(15.0);
+    ui.add(egui::Button::new(text).min_size(egui::vec2(28.0, 26.0)))
+        .on_hover_text(tip)
+}
+
 fn main() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
 
@@ -651,6 +663,16 @@ impl App {
                     .or_default()
                     .insert(0, "msyh".to_owned());
             }
+        }
+        // 图标用系统自带的 Segoe MDL2 Assets，不引图片资源，也不依赖 emoji 字体配色。
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segmdl2.ttf") {
+            fonts
+                .font_data
+                .insert("icons".to_owned(), egui::FontData::from_owned(bytes).into());
+            fonts.families.insert(
+                egui::FontFamily::Name(ICON_FAMILY.into()),
+                vec!["icons".to_owned()],
+            );
         }
         cc.egui_ctx.set_fonts(fonts);
 
@@ -2080,23 +2102,19 @@ impl eframe::App for App {
         // 顶栏
         let mut jump_bracket = false;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("璧合");
-                if ui.button("保存 Ctrl+S").clicked() {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("璧合").strong().size(15.0));
+                ui.add_space(12.0);
+
+                // 文件
+                if icon_button(ui, "\u{E74E}", "保存（Ctrl+S）").clicked() {
                     self.save();
                 }
-                if ui.button("打开 Ctrl+P").clicked() {
+                if icon_button(ui, "\u{E8E5}", "打开（Ctrl+P）").clicked() {
                     self.quick_open = true;
                     self.quick_query.clear();
                 }
-                if ui.button(if self.search.open { "关闭全项目搜" } else { "全项目搜 Ctrl+Shift+F" }).clicked() {
-                    let was = self.search.open;
-                    self.search = SearchState {
-                        open: !was,
-                        ..SearchState::default()
-                    };
-                }
-                if ui.button("新建").clicked() {
+                if icon_button(ui, "\u{E710}", "新建文件").clicked() {
                     self.dialog = FileDialog {
                         open: true,
                         kind: DlgKind::New,
@@ -2104,7 +2122,7 @@ impl eframe::App for App {
                         hint: "相对路径，如 test.py".into(),
                     };
                 }
-                if ui.button("重命名").clicked() {
+                if icon_button(ui, "\u{E8AC}", "重命名当前文件").clicked() {
                     if let Some(d) = self.tabs.get(self.active) {
                         self.dialog = FileDialog {
                             open: true,
@@ -2119,24 +2137,28 @@ impl eframe::App for App {
                         };
                     }
                 }
-                if ui.button("删除").clicked() {
+                if icon_button(ui, "\u{E74D}", "删除当前文件").clicked() {
                     if let Some(d) = self.tabs.get(self.active) {
                         self.confirm_delete = Some(d.path.clone());
                     }
                 }
-                if ui.button(if self.outline { "关闭大纲" } else { "大纲" }).clicked() {
+                ui.separator();
+
+                // 查找与结构
+                if icon_button(ui, "\u{E721}", "全项目搜索（Ctrl+Shift+F）").clicked() {
+                    let was = self.search.open;
+                    self.search = SearchState {
+                        open: !was,
+                        ..SearchState::default()
+                    };
+                }
+                if icon_button(ui, "\u{E8FD}", "当前文件大纲").clicked() {
                     self.outline = !self.outline;
                     if self.outline {
                         self.map.open = false;
                     }
                 }
-                if ui.button("跳括号 Ctrl+M").clicked() {
-                    jump_bracket = true;
-                }
-                if ui
-                    .button(if self.map.open { "关闭项目地图" } else { "项目地图" })
-                    .clicked()
-                {
+                if icon_button(ui, "\u{E81E}", "项目地图").clicked() {
                     if self.map.open {
                         self.map.open = false;
                     } else {
@@ -2149,22 +2171,44 @@ impl eframe::App for App {
                         self.outline = false;
                     }
                 }
-                if ui.button(if self.show_run { "关闭运行" } else { "运行" }).clicked() {
-                    self.show_run = !self.show_run;
+                if ui
+                    .button("{}")
+                    .on_hover_text("跳到配对的括号（Ctrl+M）")
+                    .clicked()
+                {
+                    jump_bracket = true;
                 }
-                if ui.small_button("A-").clicked() {
-                    self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
-                    self.save_font();
-                }
-                if ui.small_button("A+").clicked() {
-                    self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
-                    self.save_font();
-                }
-                if ui.button(if self.dark_mode { "浅色" } else { "深色" }).clicked() {
+                ui.separator();
+
+                // 显示
+                if icon_button(
+                    ui,
+                    "\u{E706}",
+                    if self.dark_mode { "切换到浅色" } else { "切换到深色" },
+                )
+                .clicked()
+                {
                     self.dark_mode = !self.dark_mode;
                 }
                 if ui
-                    .button(if self.wrap_code { "折行：开" } else { "折行：关" })
+                    .small_button("A-")
+                    .on_hover_text("字号小一号")
+                    .clicked()
+                {
+                    self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
+                    self.save_font();
+                }
+                if ui
+                    .small_button("A+")
+                    .on_hover_text("字号大一号")
+                    .clicked()
+                {
+                    self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
+                    self.save_font();
+                }
+                if ui
+                    .selectable_label(self.wrap_code, "折行")
+                    .on_hover_text("开关长行折行")
                     .clicked()
                 {
                     self.wrap_code = !self.wrap_code;
@@ -2174,23 +2218,40 @@ impl eframe::App for App {
                         "长行不折，横向滚动；行号与内容一一对应".into()
                     };
                 }
-                if ui.button("刷新").clicked() {
+                if icon_button(ui, "\u{E72C}", "刷新文件树").clicked() {
                     self.refresh();
                     self.status = "文件树已刷新".into();
                 }
-                if ui.button("重读").clicked() {
+                if icon_button(ui, "\u{E777}", "从磁盘重读当前文件").clicked() {
                     self.reload();
                 }
-                if ui.button("设置").clicked() {
-                    self.show_settings = true;
+                ui.separator();
+
+                if ui
+                    .selectable_label(self.show_run, "运行")
+                    .on_hover_text("运行命令与项目命令")
+                    .clicked()
+                {
+                    self.show_run = !self.show_run;
                 }
-                if ui.button(if self.ai_open { "关闭 AI" } else { "AI" }).clicked() {
-                    self.ai_open = !self.ai_open;
-                    if self.ai_open {
-                        self.map.open = false;
-                        self.outline = false;
+
+                // 右端：AI 与设置
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, "\u{E713}", "设置").clicked() {
+                        self.show_settings = true;
                     }
-                }
+                    if ui
+                        .selectable_label(self.ai_open, "AI")
+                        .on_hover_text("AI 面板：解释、注释、修改")
+                        .clicked()
+                    {
+                        self.ai_open = !self.ai_open;
+                        if self.ai_open {
+                            self.map.open = false;
+                            self.outline = false;
+                        }
+                    }
+                });
             });
         });
 
@@ -2749,16 +2810,36 @@ impl eframe::App for App {
                 let root = self.root.clone();
                 let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
                 // 只渲染看得见的那几行：几千个文件的项目不该每帧铺几千个标签
-                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+                let row_h = 22.0;
                 let mut pick: Option<PathBuf> = None;
                 egui::ScrollArea::vertical().show_rows(ui, row_h, files.len(), |ui, range| {
                     for i in range {
                         let p = &files[i];
-                        let name = p.strip_prefix(&root).unwrap_or(p).display().to_string();
+                        let rel = p.strip_prefix(&root).unwrap_or(p);
+                        // 目录几层就缩进几格，文件名只显示末段，不再摊开整条路径
+                        let depth = rel.components().count().saturating_sub(1);
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("?");
                         let selected = active_path.as_deref() == Some(p.as_path());
-                        if ui.selectable_label(selected, name).clicked() {
-                            pick = Some(p.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.add_space(4.0 + depth as f32 * 12.0);
+                            ui.label(
+                                egui::RichText::new("\u{E7C3}")
+                                    .family(egui::FontFamily::Name(ICON_FAMILY.into()))
+                                    .size(12.0)
+                                    .weak(),
+                            );
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    egui::RichText::new(name).size(13.0),
+                                )
+                                .on_hover_text(rel.display().to_string())
+                                .clicked()
+                            {
+                                pick = Some(p.clone());
+                            }
+                        });
                     }
                 });
                 if let Some(p) = pick {
@@ -2773,11 +2854,13 @@ impl eframe::App for App {
                 return;
             }
 
-            // 标签条
+            // 标签条：窄标签，当前那个压在底色上；关闭叉常驻但平时是淡的
             let mut switch_to: Option<usize> = None;
             let mut close_idx: Option<usize> = None;
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
                 for i in 0..self.tabs.len() {
+                    let selected = i == self.active;
                     let label = format!(
                         "{}{}",
                         self.tabs[i]
@@ -2787,10 +2870,30 @@ impl eframe::App for App {
                             .unwrap_or("?"),
                         if self.tabs[i].dirty { " ●" } else { "" }
                     );
-                    if ui.selectable_label(i == self.active, label).clicked() {
+                    let text = egui::RichText::new(label).size(12.5);
+                    if ui
+                        .add(
+                            egui::Button::new(text)
+                                .selected(selected)
+                                .min_size(egui::vec2(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
                         switch_to = Some(i);
                     }
-                    if ui.small_button("×").clicked() {
+                    let mut x = egui::RichText::new("✕").size(10.0);
+                    if !selected {
+                        x = x.weak();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(x)
+                                .frame(false)
+                                .min_size(egui::vec2(16.0, 20.0)),
+                        )
+                        .on_hover_text("关掉这个标签")
+                        .clicked()
+                    {
                         close_idx = Some(i);
                     }
                 }
