@@ -2574,10 +2574,6 @@ impl eframe::App for App {
                         ..SearchState::default()
                     };
                 }
-                if icon_button(ui, if self.tree_collapsed { "\u{E76C}" } else { "\u{E76B}" }, if self.tree_collapsed { "展开文件栏" } else { "收起文件栏" }).clicked() {
-                    self.tree_collapsed = !self.tree_collapsed;
-                    ctx.request_repaint();
-                }
                 if icon_button(ui, "\u{E8FD}", "当前文件大纲").clicked() {
                     self.outline = !self.outline;
                     if self.outline {
@@ -3218,9 +3214,12 @@ impl eframe::App for App {
 
         // 左侧文件树（可整体收起：收起时只留一条窄边，点一下展开）
         if self.tree_collapsed {
+            // 窄边与面板同色、不描边：否则和编辑区之间会露出一条深色缝，看着像一道黑线
+            let fill = ctx.style().visuals.panel_fill;
             egui::SidePanel::left("tree_stub")
+                .frame(egui::Frame::none().fill(fill))
                 .resizable(false)
-                .exact_width(26.0)
+                .exact_width(24.0)
                 .show(ctx, |ui| {
                     ui.add_space(4.0);
                     if ui
@@ -3242,10 +3241,24 @@ impl eframe::App for App {
             .resizable(false)
             .exact_width(self.tree_w)
             .show(ctx, |ui| {
-                // 顶上一行：一个是计数，一个是筛选框。找文件靠打字，不靠翻。
+                // 顶上一行：计数在左，收起按钮在右，夹着筛选框。找文件靠打字，不靠翻。
                 ui.horizontal(|ui| {
                     ui.label("文件");
                     ui.label(egui::RichText::new(format!("{} 个", self.files.len())).weak().small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("\u{E76B}").size(13.0))
+                                    .frame(false)
+                                    .min_size(egui::vec2(20.0, 20.0)),
+                            )
+                            .on_hover_text("收起文件栏")
+                            .clicked()
+                        {
+                            self.tree_collapsed = true;
+                            ctx.request_repaint();
+                        }
+                    });
                 });
                 let filter = ui.add_sized(
                     [ui.available_width(), 24.0],
