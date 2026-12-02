@@ -38,8 +38,13 @@ fn set_dark_titlebar() -> bool {
         let r = DwmSetWindowAttribute(hwnd, 20, &on as *const i32 as *const _, 4);
         if r != 0 {
             let r2 = DwmSetWindowAttribute(hwnd, 19, &on as *const i32 as *const _, 4);
-            return r2 == 0;
+            if r2 != 0 {
+                return false;
+            }
         }
+        // 拆掉系统边框后还得让 DWM 把四角磨圆，否则是个直角方块
+        let round: i32 = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, 33, &round as *const i32 as *const _, 4);
         true
     }
 }
@@ -57,6 +62,19 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
         .size(14.0);
     ui.add(egui::Button::new(text).min_size(egui::vec2(28.0, 28.0)))
         .on_hover_text(tip)
+}
+
+/// 窗口右上角的最小化 / 最大化 / 关闭：系统标题栏拆掉后得自己画。
+fn window_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
+    let text = egui::RichText::new(glyph)
+        .family(egui::FontFamily::Name(ICON_FAMILY.into()))
+        .size(12.0);
+    ui.add(
+        egui::Button::new(text)
+            .frame(false)
+            .min_size(egui::vec2(34.0, 26.0)),
+    )
+    .on_hover_text(tip)
 }
 
 /// 一条菜单项：整行可点、悬停整行高亮、快捷键靠右。照 Windows 菜单的排法。
@@ -287,7 +305,10 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0])
-            .with_title("璧合"),
+            .with_title("璧合")
+            // 不要系统标题栏：它会跟自己的浅色主题，压一条白条在顶上。
+            // 代价是拖动窗口、最小化/最大化/关闭都得自己做，见顶栏。
+            .with_decorations(false),
         ..Default::default()
     };
 
@@ -2301,9 +2322,30 @@ impl eframe::App for App {
 
         // 顶栏
         let mut jump_bracket = false;
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        egui::TopBottomPanel::top("top")
+            .frame(
+                egui::Frame::none()
+                    .fill(if self.dark_mode {
+                        egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
+                    } else {
+                        egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
+                    })
+                    .inner_margin(egui::Margin::symmetric(8.0, 4.0)),
+            )
+            .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("璧合").strong().size(15.0));
+                // 品牌名兼做拖动区；双击切最大化
+                let brand = ui.add(
+                    egui::Label::new(egui::RichText::new("璧合").strong().size(15.0))
+                        .sense(egui::Sense::click_and_drag()),
+                );
+                if brand.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if brand.double_clicked() {
+                    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+                }
                 ui.add_space(12.0);
 
                 // 文件
@@ -2415,8 +2457,25 @@ impl eframe::App for App {
                     self.show_run = !self.show_run;
                 }
 
-                // 右端：AI 与设置
+                // 右端：窗口按钮、AI 与设置
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if window_button(ui, "\u{E8BB}", "关闭").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    if window_button(
+                        ui,
+                        if maxed { "\u{E923}" } else { "\u{E922}" },
+                        if maxed { "还原窗口" } else { "最大化" },
+                    )
+                    .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+                    }
+                    if window_button(ui, "\u{E921}", "最小化").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    ui.separator();
                     if icon_button(ui, "\u{E713}", "设置").clicked() {
                         self.show_settings = true;
                     }
