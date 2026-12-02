@@ -371,6 +371,8 @@ struct App {
         std::sync::mpsc::Receiver<ai::StreamMsg>,
         Arc<std::sync::atomic::AtomicBool>,
     )>,
+    /// 多文件改动：逐个等候确认，确认前不碰任何文件
+    proposals: Vec<Proposal>,
     /// 编辑器最近一次的选区（字符下标范围），用来把「选中哪几行」算出来。
     last_sel: Option<(usize, usize)>,
     prov_dirty: bool,
@@ -601,6 +603,7 @@ impl App {
             ai_out: String::new(),
             ai_state: AiState::Idle,
             ai_stream: None,
+            proposals: Vec::new(),
             last_sel: None,
             prov_dirty: true,
             prov_note: String::new(),
@@ -616,6 +619,11 @@ impl App {
             let (hits, info) = search_project(&app.files, "fn ");
             app.search.hits = hits;
             app.search.info = info;
+        }
+        if std::env::var("BIHE_PROPOSAL_DEMO").is_ok() {
+            app.ai_open = true;
+            app.ai_out = "### 文件: src/ai.rs\n```rust\n// 示例改动\n```\n### 文件: src/nope.rs\n```\n// 这个文件不存在\n```".to_string();
+            app.collect_proposals();
         }
         if std::env::var("BIHE_AI_DEMO").is_ok() {
             app.ai_open = true;
@@ -685,6 +693,48 @@ impl App {
                 self.active = self.tabs.len() - 1;
             }
         }
+    }
+
+    /// 流结束后解析多文件结果，并记下每个文件此刻的磁盘哈希当基线。
+    fn collect_proposals(&mut self) {
+        self.proposals = parse_proposals(&self.ai_out);
+        for p in &mut self.proposals {
+            if let Some(abs) = safe_rel_path(&self.root, &p.path) {
+                p.base = file_hash(&abs);
+            }
+        }
+    }
+
+    /// 应用其中一份。三道关：路径必须在工作区且已存在、基线必须没变、只写进编辑器不落盘。
+    fn apply_proposal(&mut self, idx: usize) {
+        let Some(p) = self.proposals.get(idx) else { return };
+        let (rel, code, base) = (p.path.clone(), p.code.clone(), p.base);
+        let Some(abs) = safe_rel_path(&self.root, &rel) else {
+            self.status = format!("{rel} 不在工作区里或不是已存在的文件，这一份不动");
+            return;
+        };
+        if let Some(b) = base {
+            if file_hash(&abs) != Some(b) {
+                self.status = format!("{rel} 在生成期间被别的程序改过，这一份不应用");
+                return;
+            }
+        }
+        self.open(abs.clone());
+        let Some(i) = self.tabs.iter().position(|d| d.path == abs) else {
+            self.status = format!("{rel} 打不开，这一份不动");
+            return;
+        };
+        self.tabs[i].text = code;
+        self.tabs[i].dirty = self.tabs[i].text != self.tabs[i].saved;
+        self.tabs[i].base = base;
+        self.active = i;
+        let lines = self.tabs[i].text.lines().count().max(1);
+        record_ai_lines(&self.root, &rel_key(&abs, &self.root), 1, lines);
+        if let Some(p) = self.proposals.get_mut(idx) {
+            p.applied = true;
+        }
+        self.prov_dirty = true;
+        self.status = format!("{rel} 已写进编辑器（未落盘，Ctrl+S 才存）");
     }
 
     /// 把光标挪到指定行（1 起）。行号是按字符算的，所以先把前面的行长度加起来。
@@ -930,7 +980,7 @@ impl App {
                 "你在给代码补注释。只输出补好注释的完整代码，整段用 ``` 围起来，不要解释。注释用简体中文，写清为什么这么做，不要复述语句本身。"
             }
             AiTask::Edit => {
-                "你在按用户要求改一段代码。只输出改好的完整代码，整段用 ``` 围起来，不要解释。改动要最小，不要顺手重构无关的部分。"
+                "你在按用户要求改代码。只输出结果，不要解释。每个要改的文件用一行「### 文件: 相对路径」开头，紧接着一个 ``` 围起来的完整文件内容；不要新建文件，不要把多个文件塞进同一个代码块。"
             }
         };
         let mut user = format!("文件：{rel}\n第 {from}–{to} 行\n\n```\n{code}\n```\n");
@@ -967,6 +1017,7 @@ impl App {
             ai::ask_stream(&cfg, &key, &system, &user, tx, stop2);
         });
         self.ai_out.clear();
+        self.proposals.clear();
         self.ai_state = AiState::Streaming;
         self.ai_stream = Some((rx, stop));
         ctx.request_repaint();
@@ -1145,6 +1196,77 @@ fn load_project_cmds(root: &Path) -> ProjectCmds {
             from_file: false,
             ..ProjectCmds::default()
         }
+    }
+}
+
+/// 多文件改动：模型回复里每个文件一块，逐块解析。
+struct Proposal {
+    /// 相对工作区的路径
+    path: String,
+    code: String,
+    /// 生成那一刻磁盘上这个文件的哈希；应用前用它做基线校验
+    base: Option<u64>,
+    applied: bool,
+}
+
+/// 解析多文件回复。格式是 `### 文件: 相对路径` 起头，紧跟一个 ``` 围起来的完整内容。
+/// 不合这个格式就返回空，调用方退回单文件那套，绝不猜哪段属于哪个文件。
+fn parse_proposals(reply: &str) -> Vec<Proposal> {
+    let mut out: Vec<Proposal> = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut body = String::new();
+    let mut in_code = false;
+
+    let flush = |cur: &mut Option<String>, body: &mut String, out: &mut Vec<Proposal>| {
+        if let Some(p) = cur.take() {
+            let code = body.trim_end().to_string();
+            if !code.trim().is_empty() {
+                out.push(Proposal {
+                    path: p,
+                    code,
+                    base: None,
+                    applied: false,
+                });
+            }
+        }
+        body.clear();
+    };
+
+    for line in reply.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("### 文件:") {
+            flush(&mut cur, &mut body, &mut out);
+            in_code = false;
+            cur = Some(rest.trim().to_string());
+            continue;
+        }
+        if cur.is_none() {
+            continue;
+        }
+        if t.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    flush(&mut cur, &mut body, &mut out);
+    out
+}
+
+/// 路径必须是工作区里的、已经存在的文件：不新建、不往外跳。
+fn safe_rel_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim().replace('\\', "/");
+    if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains(':') {
+        return None;
+    }
+    let p = root.join(&rel);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
     }
 }
 
@@ -1586,6 +1708,7 @@ impl eframe::App for App {
             if finished {
                 if matches!(self.ai_state, AiState::Streaming) {
                     self.ai_state = AiState::Done;
+                    self.collect_proposals();
                 }
                 ctx.request_repaint();
             } else {
@@ -2082,6 +2205,7 @@ impl eframe::App for App {
             let mut apply = false;
             let mut revert = false;
             let mut use_sel = false;
+            let mut apply_idx: Option<usize> = None;
             egui::SidePanel::right("ai")
                 .resizable(true)
                 .default_width(430.0)
@@ -2177,6 +2301,56 @@ impl eframe::App for App {
                                 .desired_rows(24),
                         );
                     });
+                    if !self.proposals.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "这次要改 {} 个文件：逐个确认，确认前一个都不动",
+                                self.proposals.len()
+                            ))
+                            .small()
+                            .strong(),
+                        );
+                        for (i, p) in self.proposals.iter().enumerate() {
+                            let exists = safe_rel_path(&self.root, &p.path).is_some();
+                            let tag = if p.applied {
+                                "已应用"
+                            } else if !exists {
+                                "文件不存在，不动"
+                            } else {
+                                "待确认"
+                            };
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        exists && !p.applied,
+                                        egui::Button::new("应用").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_idx = Some(i);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{} · {}", p.path, tag)).small(),
+                                );
+                            });
+                            egui::CollapsingHeader::new(format!(
+                                "看内容（{} 行）",
+                                p.code.lines().count()
+                            ))
+                            .id_source(("prop", i))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(180.0)
+                                    .id_source(("prop_scroll", i))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&p.code).monospace().small(),
+                                        );
+                                    });
+                            });
+                        }
+                    }
                 });
             if use_sel {
                 self.fill_lines_from_sel();
@@ -2189,6 +2363,9 @@ impl eframe::App for App {
             }
             if apply {
                 self.apply_ai();
+            }
+            if let Some(i) = apply_idx {
+                self.apply_proposal(i);
             }
             if revert {
                 if let Some(d) = self.tabs.get_mut(self.active) {
@@ -2529,6 +2706,30 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_multi_file_reply() {
+        let reply = "这是说明\n### 文件: src/a.rs\n```rust\nfn a() {}\n```\n中间的话\n### 文件: src/b.rs\n```\nfn b() {}\n```\n";
+        let ps = parse_proposals(reply);
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0].path, "src/a.rs");
+        assert_eq!(ps[0].code, "fn a() {}");
+        assert_eq!(ps[1].path, "src/b.rs");
+        assert_eq!(ps[1].code, "fn b() {}");
+        assert!(parse_proposals("没有标记的回复").is_empty(), "格式不对就不猜");
+    }
+
+    #[test]
+    fn refuses_paths_outside_workspace() {
+        let dir = tmpdir("paths");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "x").unwrap();
+        assert!(safe_rel_path(&dir, "src/a.rs").is_some());
+        assert!(safe_rel_path(&dir, "../escape.rs").is_none());
+        assert!(safe_rel_path(&dir, "C:/Windows/x.txt").is_none());
+        assert!(safe_rel_path(&dir, "src/none.rs").is_none(), "不存在的文件不新建");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
