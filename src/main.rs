@@ -158,6 +158,8 @@ struct Doc {
     text: String,
     saved: String,
     dirty: bool,
+    /// 开始生成时磁盘那份的哈希；落盘前用它确认文件没被别的程序动过。
+    base: Option<u64>,
 }
 
 impl Doc {
@@ -168,8 +170,101 @@ impl Doc {
             text,
             dirty: false,
             path,
+            base: None,
         })
     }
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
+fn file_hash(p: &Path) -> Option<u64> {
+    std::fs::read(p).ok().map(|b| hash_bytes(&b))
+}
+
+/// 来源记录里的键统一用正斜杠，免得 Windows 的反斜杠与文件里的写法对不上。
+fn rel_key(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+        .replace('\\', "/")
+}
+
+/// 改动来源记录：存在工作区的 `.beadlink\prov.json`，跟着工作区走，不进版本库。
+/// 现在只记「AI 写了哪几行」；人改的行还没法精确到行，界面上不假装有。
+fn prov_path(root: &Path) -> PathBuf {
+    root.join(".beadlink").join("prov.json")
+}
+
+fn load_prov(root: &Path) -> serde_json::Value {
+    std::fs::read_to_string(prov_path(root))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({ "files": {} }))
+}
+
+fn record_ai_lines(root: &Path, rel: &str, from: usize, to: usize) -> bool {
+    let mut v = load_prov(root);
+    let Some(files) = v.get_mut("files").and_then(|f| f.as_object_mut()) else {
+        return false;
+    };
+    let entry = files
+        .entry(rel.to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    let Some(arr) = entry.as_array_mut() else {
+        return false;
+    };
+    arr.push(serde_json::json!({ "from": from, "to": to, "by": "ai" }));
+    let p = prov_path(root);
+    if let Some(dir) = p.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default()).is_ok()
+}
+
+/// 把一个文件里 AI 改过的行合并成「20-25、30」这样的说明。
+fn ai_lines_of(root: &Path, rel: &str) -> String {
+    let v = load_prov(root);
+    let Some(arr) = v["files"][rel].as_array() else {
+        return String::new();
+    };
+    let mut segs: Vec<(usize, usize)> = arr
+        .iter()
+        .filter_map(|s| {
+            let f = s["from"].as_u64()? as usize;
+            let t = s["to"].as_u64()? as usize;
+            Some((f, t))
+        })
+        .collect();
+    if segs.is_empty() {
+        return String::new();
+    }
+    segs.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (f, t) in segs {
+        match merged.last_mut() {
+            Some(last) if f <= last.1 + 1 => last.1 = last.1.max(t),
+            _ => merged.push((f, t)),
+        }
+    }
+    merged
+        .iter()
+        .map(|(f, t)| {
+            if f == t {
+                format!("{f}")
+            } else {
+                format!("{f}-{t}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 struct Hit {
@@ -273,6 +368,8 @@ struct App {
     )>,
     /// 编辑器最近一次的选区（字符下标范围），用来把「选中哪几行」算出来。
     last_sel: Option<(usize, usize)>,
+    prov_dirty: bool,
+    prov_note: String,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Default)]
@@ -465,6 +562,8 @@ impl App {
             ai_state: AiState::Idle,
             ai_stream: None,
             last_sel: None,
+            prov_dirty: true,
+            prov_note: String::new(),
         };
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
@@ -520,6 +619,7 @@ impl App {
     }
 
     fn open(&mut self, path: PathBuf) {
+        self.prov_dirty = true;
         if let Some(i) = self.tabs.iter().position(|d| d.path == path) {
             self.active = i;
             return;
@@ -544,15 +644,26 @@ impl App {
         }
     }
 
+    /// 保存。带基线校验：如果这段内容是 AI 生成的，落盘前要确认磁盘上那份
+    /// 在生成期间没被别人改过——改过就拒绝，免得把别人的改动一键盖掉。
     fn save(&mut self) {
         let Some(d) = self.tabs.get_mut(self.active) else { return };
         let path = d.path.clone();
+        if let Some(base) = d.base {
+            if file_hash(&path) != Some(base) {
+                self.status =
+                    "文件在生成期间被别的程序改过，这次不落盘。点「重读」看清当前内容再决定。"
+                        .into();
+                return;
+            }
+        }
         if let Err(e) = std::fs::write(&path, &d.text) {
             self.status = format!("写不进去：{e}");
             return;
         }
         d.saved = d.text.clone();
         d.dirty = false;
+        d.base = None;
         self.check = run_check(&path);
         self.status = if !self.check.ran {
             "已保存（这种文件没有检查命令）".into()
@@ -561,6 +672,21 @@ impl App {
         } else {
             "已保存，但检查没通过".into()
         };
+    }
+
+    /// 从磁盘重读当前文件，丢掉编辑器里的改动。基线冲突时用它对齐。
+    fn reload(&mut self) {
+        let Some(d) = self.tabs.get_mut(self.active) else { return };
+        match std::fs::read_to_string(&d.path) {
+            Ok(t) => {
+                d.text = t.clone();
+                d.saved = t;
+                d.dirty = false;
+                d.base = None;
+                self.status = "已从磁盘重读".into();
+            }
+            Err(e) => self.status = format!("读不出来：{e}"),
+        }
     }
 
     /// 真正执行一条命令。调用前必须已经过 classify_cmd 的三档判断。
@@ -679,6 +805,10 @@ impl App {
         };
         let cfg = self.cfg.clone();
         let key = self.api_key.clone();
+        // 记下开始生成那一刻磁盘上的样子，落盘前拿它比对，防止盖掉别人的改动。
+        if let Some(d) = self.tabs.get_mut(self.active) {
+            d.base = file_hash(&d.path);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -715,9 +845,16 @@ impl App {
             self.ai_state = AiState::Failed("替换后没有变化，检查一下行范围。".into());
             return;
         }
+        let rel = rel_key(&d.path, &self.root);
         d.text = new_text;
         d.dirty = d.text != d.saved;
-        self.status = format!("AI 结果已写进编辑器（第 {from}–{to} 行），Ctrl+S 才落盘");
+        let recorded = record_ai_lines(&self.root, &rel, from, to);
+        self.prov_dirty = true;
+        self.status = if recorded {
+            format!("AI 结果已写进编辑器（第 {from}–{to} 行），Ctrl+S 才落盘")
+        } else {
+            format!("AI 结果已写进编辑器（第 {from}–{to} 行），但来源记录没存下，别忘了这一处是 AI 改的")
+        };
     }
 
     fn exec(&mut self, cmd: &str) {
@@ -1343,6 +1480,9 @@ impl eframe::App for App {
                     self.refresh();
                     self.status = "文件树已刷新".into();
                 }
+                if ui.button("重读").clicked() {
+                    self.reload();
+                }
                 if ui.button("设置").clicked() {
                     self.show_settings = true;
                 }
@@ -1722,6 +1862,26 @@ impl eframe::App for App {
                         _ => ui.style().visuals.weak_text_color(),
                     };
                     ui.label(egui::RichText::new(st).small().color(tone));
+                    if self.prov_dirty {
+                        let rel = self
+                            .tabs
+                            .get(self.active)
+                            .map(|d| rel_key(&d.path, &self.root))
+                            .unwrap_or_default();
+                        self.prov_note = if rel.is_empty() {
+                            String::new()
+                        } else {
+                            ai_lines_of(&self.root, &rel)
+                        };
+                        self.prov_dirty = false;
+                    }
+                    if !self.prov_note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("本文件 AI 改过：{}", self.prov_note))
+                                .small()
+                                .weak(),
+                        );
+                    }
                     ui.separator();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add(
@@ -2051,6 +2211,32 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prov_records_and_merges_ai_lines() {
+        let dir = tmpdir("prov");
+        assert!(record_ai_lines(&dir, "src/a.rs", 10, 12));
+        assert!(record_ai_lines(&dir, "src/a.rs", 13, 15));
+        assert_eq!(ai_lines_of(&dir, "src/a.rs"), "10-15", "相邻的段要合并");
+        assert!(record_ai_lines(&dir, "src/a.rs", 30, 30));
+        assert_eq!(ai_lines_of(&dir, "src/a.rs"), "10-15、30");
+        assert_eq!(ai_lines_of(&dir, "src/b.rs"), "", "没记过的文件不该编出段落");
+        let text = std::fs::read_to_string(prov_path(&dir)).unwrap();
+        assert!(text.contains("\"by\": \"ai\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_hash_detects_external_change() {
+        let dir = tmpdir("base");
+        let p = dir.join("a.txt");
+        std::fs::write(&p, "one").unwrap();
+        let h1 = file_hash(&p).unwrap();
+        assert_eq!(file_hash(&p), Some(h1));
+        std::fs::write(&p, "two").unwrap();
+        assert_ne!(file_hash(&p), Some(h1), "被外部改过哈希就变了，落盘该被拦");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
