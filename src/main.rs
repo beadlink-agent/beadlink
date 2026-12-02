@@ -31,6 +31,51 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
         .on_hover_text(tip)
 }
 
+/// 一条菜单项：整行可点、悬停整行高亮、快捷键靠右。照 Windows 菜单的排法。
+fn menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    width: f32,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 28.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    if !shortcut.is_empty() {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            egui::FontId::proportional(11.5),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    resp
+}
+
 /// 顶栏里的文字按钮：跟图标按钮同一个格子和高度，视觉上不打架。
 fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egui::Response {
     let text = egui::RichText::new(label).size(12.0);
@@ -646,6 +691,29 @@ fn extract_code_block(s: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 第 line 行（1 起）的字符范围，用来整行选中。
+fn line_char_range(text: &str, line: usize) -> (usize, usize) {
+    let mut idx = 0usize;
+    for (n, l) in text.split_inclusive('\n').enumerate() {
+        if n + 1 == line {
+            let body = l.trim_end_matches('\n');
+            return (idx, idx + body.chars().count());
+        }
+        idx += l.chars().count();
+    }
+    (idx, idx)
+}
+
+/// 从一段文本里截出 from..=to 行，右键菜单的「复制」用。
+fn slice_lines_for_copy(text: &str, from: usize, to: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || from == 0 || from > lines.len() {
+        return String::new();
+    }
+    let to = to.min(lines.len());
+    lines[from - 1..to].join("\n")
 }
 
 /// 字符下标 → 行号（1 起）。选区两端落在同一行时，取这一行。
@@ -1283,6 +1351,16 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// 按当前选区（没有选区就用整个文件）直接开一次 AI 任务。快捷键走这里。
+    fn start_ai_on_selection(&mut self, ctx: &egui::Context, task: AiTask) {
+        self.ai_open = true;
+        self.ai_task = task;
+        self.fill_lines_from_sel();
+        self.map.open = false;
+        self.outline = false;
+        self.start_ai(ctx);
+    }
+
     fn stop_ai(&mut self) {
         if let Some((_, stop)) = &self.ai_stream {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1601,6 +1679,19 @@ fn set_caret(ctx: &egui::Context, id: egui::Id, idx: usize) {
         .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
             idx,
         ))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// 选中 a..b 这段字符。
+fn set_caret_range(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(a),
+            egui::text::CCursor::new(b),
+        )));
     state.store(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
 }
@@ -2151,6 +2242,15 @@ impl eframe::App for App {
         }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::M)) {
             self.jump_to_bracket(ctx);
+        }
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+            self.start_ai_on_selection(ctx, AiTask::Explain);
+        }
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+            self.start_ai_on_selection(ctx, AiTask::Annotate);
+        }
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
+            self.start_ai_on_selection(ctx, AiTask::Edit);
         }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::P)) {
             self.quick_open = true;
@@ -2963,6 +3063,7 @@ impl eframe::App for App {
             let mut sel_range: Option<(usize, usize)> = None;
             let mut editor_id_out: Option<egui::Id> = None;
             let mut menu_at: Option<(egui::Pos2, usize, (usize, usize))> = None;
+            let mut gutter_pick: Option<(usize, usize)> = None;
             let prev_sel = self.last_sel;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
@@ -3049,6 +3150,7 @@ impl eframe::App for App {
                         };
                         let orange = egui::Color32::from_rgb(0xd9, 0x8a, 0x3d);
                         let num_font = egui::FontId::monospace(font_size);
+                        let mut row_hits: Vec<(usize, f32, f32)> = Vec::new();
                         let mut idx = 0usize;
                         let mut prev_line = 0usize;
                         let clip = ui.clip_rect();
@@ -3058,6 +3160,7 @@ impl eframe::App for App {
                             let doc_line = line_of_char(&d.text, start_idx);
                             let top = output.galley_pos.y + row.rect.top();
                             let h = row.rect.height();
+                            row_hits.push((doc_line, top, h));
                             // 只画看得见的那几行：几千行的文件不该每帧画几千个数字
                             let visible = clip.intersects(egui::Rect::from_min_size(
                                 egui::pos2(gutter_left, top),
@@ -3090,6 +3193,30 @@ impl eframe::App for App {
                                 prev_line = doc_line;
                             }
                         }
+
+                        // 点行号选中这一整行
+                        let gutter_rect = egui::Rect::from_min_max(
+                            egui::pos2(gutter_left, output.galley_pos.y),
+                            egui::pos2(
+                                gutter_left + gutter_w,
+                                output.galley_pos.y + output.galley.size().y,
+                            ),
+                        );
+                        let gresp = ui.interact(
+                            gutter_rect,
+                            egui::Id::new("editor_gutter"),
+                            egui::Sense::click(),
+                        );
+                        if gresp.clicked() {
+                            if let Some(p) = gresp.interact_pointer_pos() {
+                                for (dl, top, h) in &row_hits {
+                                    if p.y >= *top && p.y <= *top + *h {
+                                        gutter_pick = Some(line_char_range(&d.text, *dl));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     });
                         });
                 });
@@ -3103,6 +3230,11 @@ impl eframe::App for App {
             if let Some((p, l, r)) = menu_at {
                 self.ctx_menu = Some((p, l));
                 self.ctx_range = Some(r);
+            }
+            if let Some((a, b)) = gutter_pick {
+                if let Some(id) = self.editor_id {
+                    set_caret_range(ctx, id, a, b);
+                }
             }
         });
 
@@ -3297,44 +3429,56 @@ impl eframe::App for App {
         if let Some((pos, line)) = self.ctx_menu {
             let (from, to) = self.ctx_range.unwrap_or((line, line));
             let mut act: Option<AiTask> = None;
+            let mut do_copy = false;
             let mut close = false;
+            let w = 236.0;
             let area = egui::Area::new(egui::Id::new("editor_ctx"))
                 .fixed_pos(pos)
                 .constrain(true)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(210.0);
-                        let title = if from == to {
-                            format!("第 {from} 行")
-                        } else {
-                            format!("第 {from}–{to} 行（{} 行）", to - from + 1)
-                        };
-                        ui.label(egui::RichText::new(title).small().weak());
-                        ui.separator();
-                        let items: [(&str, &str, AiTask); 3] = [
-                            ("解释这段", "说明这段在做什么、关键在哪", AiTask::Explain),
-                            ("补注释", "补中文注释，不改逻辑", AiTask::Annotate),
-                            ("修改这段…", "写清要求，只给改好的代码", AiTask::Edit),
-                        ];
-                        for (label, tip, task) in items {
-                            if ui
-                                .add_sized(
-                                    egui::vec2(210.0, 28.0),
-                                    egui::Button::new(egui::RichText::new(label).size(13.0))
-                                        .frame(false),
-                                )
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                act = Some(task);
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(egui::Margin::same(4.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.set_min_width(w);
+                            ui.add_space(2.0);
+                            let title = if from == to {
+                                format!("第 {from} 行")
+                            } else {
+                                format!("第 {from}–{to} 行（{} 行）", to - from + 1)
+                            };
+                            ui.label(egui::RichText::new(title).size(11.5).weak());
+                            ui.add_space(2.0);
+                            ui.separator();
+                            if menu_item(ui, "解释这段", "Ctrl+1", w, true).clicked() {
+                                act = Some(AiTask::Explain);
                             }
-                        }
-                    });
+                            if menu_item(ui, "补注释", "Ctrl+2", w, true).clicked() {
+                                act = Some(AiTask::Annotate);
+                            }
+                            if menu_item(ui, "修改这段…", "Ctrl+3", w, true).clicked() {
+                                act = Some(AiTask::Edit);
+                            }
+                            ui.separator();
+                            if menu_item(ui, "复制这几行", "Ctrl+C", w, true).clicked() {
+                                do_copy = true;
+                            }
+                        });
                 });
             let clicked_outside =
                 ctx.input(|i| i.pointer.primary_clicked()) && !area.response.contains_pointer();
             let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if do_copy {
+                if let Some(d) = self.tabs.get(self.active) {
+                    let text = slice_lines_for_copy(&d.text, from, to);
+                    if !text.is_empty() {
+                        ctx.copy_text(text);
+                        self.status = format!("已复制第 {from}–{to} 行");
+                    }
+                }
+                close = true;
+            }
             if let Some(task) = act {
                 self.ai_open = true;
                 self.ai_task = task;
