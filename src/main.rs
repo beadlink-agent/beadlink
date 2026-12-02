@@ -306,6 +306,13 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0])
             .with_title("璧合")
+            // 窗口与任务栏图标：64×64 原始 RGBA，由 assets/icons/beadlink-1024.png 生成，
+            // 用原始字节而不是 PNG，是为了不多引一个解码依赖。
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("icon64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }))
             // 不要系统标题栏：它会跟自己的浅色主题，压一条白条在顶上。
             // 代价是拖动窗口、最小化/最大化/关闭都得自己做，见顶栏。
             .with_decorations(false),
