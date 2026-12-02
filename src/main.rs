@@ -342,6 +342,9 @@ struct App {
     /// 编辑器控件的 id，用来把光标挪到指定行。
     editor_id: Option<egui::Id>,
     find_demo_done: bool,
+    /// 右键菜单弹出的位置与它指向的行
+    ctx_menu: Option<(egui::Pos2, usize)>,
+    ctx_demo_done: bool,
 
     outline: bool,
     map: MapState,
@@ -582,6 +585,8 @@ impl App {
             find_idx: 0,
             editor_id: None,
             find_demo_done: false,
+            ctx_menu: None,
+            ctx_demo_done: false,
             outline: false,
             map: MapState::default(),
             dialog: FileDialog::default(),
@@ -1732,6 +1737,12 @@ impl eframe::App for App {
             self.prov_dirty = false;
         }
 
+        // 自检：设了 BIHE_CTX_DEMO 就假装在编辑器里右键了一次，确认菜单画得对。
+        if !self.ctx_demo_done && std::env::var("BIHE_CTX_DEMO").is_ok() {
+            self.ctx_demo_done = true;
+            self.ctx_menu = Some((egui::Pos2::new(460.0, 340.0), 21));
+        }
+
         // 自检：设了 BIHE_FIND_DEMO 就在第一帧之后自动查一次，确认光标真的跳了。
         if !self.find_demo_done && self.editor_id.is_some() && std::env::var("BIHE_FIND_DEMO").is_ok()
         {
@@ -2443,6 +2454,7 @@ impl eframe::App for App {
                 parse_line_range_any(&self.prov_note).into_iter().collect();
             let mut sel_range: Option<(usize, usize)> = None;
             let mut editor_id_out: Option<egui::Id> = None;
+            let mut menu_at: Option<(egui::Pos2, usize)> = None;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
                 let mut layouter = layouter_for(Some(d.path.clone()), dark, self.wrap_code, font_size);
@@ -2481,6 +2493,20 @@ impl eframe::App for App {
                             d.dirty = d.text != d.saved;
                         }
                         editor_id_out = Some(output.response.id);
+                        // 右键：落在编辑器里就记下位置和那一行，菜单在闭包外面画。
+                        if let Some(pos) = ui.input(|i| {
+                            if i.pointer.secondary_released() {
+                                i.pointer.interact_pos()
+                            } else {
+                                None
+                            }
+                        }) {
+                            if output.response.rect.contains(pos) {
+                                let c = output.galley.cursor_from_pos(pos - output.galley_pos);
+                                let line = line_of_char(&d.text, c.ccursor.index);
+                                menu_at = Some((pos, line));
+                            }
+                        }
                         if let Some(r) = output.cursor_range {
                             let (a, b) = (r.primary.ccursor.index, r.secondary.ccursor.index);
                             sel_range = Some((a.min(b), a.max(b)));
@@ -2493,6 +2519,9 @@ impl eframe::App for App {
             }
             if let Some(id) = editor_id_out {
                 self.editor_id = Some(id);
+            }
+            if let Some(m) = menu_at {
+                self.ctx_menu = Some(m);
             }
         });
 
@@ -2680,6 +2709,45 @@ impl eframe::App for App {
                 });
             if !open {
                 self.confirm_delete = None;
+            }
+        }
+
+        // 编辑器右键菜单：解释 / 补注释 / 修改这一行
+        if let Some((pos, line)) = self.ctx_menu {
+            let mut act: Option<AiTask> = None;
+            let mut close = false;
+            let area = egui::Area::new(egui::Id::new("editor_ctx"))
+                .fixed_pos(pos)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(150.0);
+                        ui.label(egui::RichText::new(format!("第 {line} 行")).small().weak());
+                        if ui.button("解释这段").clicked() {
+                            act = Some(AiTask::Explain);
+                        }
+                        if ui.button("补注释").clicked() {
+                            act = Some(AiTask::Annotate);
+                        }
+                        if ui.button("修改这段…").clicked() {
+                            act = Some(AiTask::Edit);
+                        }
+                    });
+                });
+            let clicked_outside = ctx.input(|i| i.pointer.primary_clicked())
+                && !area.response.contains_pointer();
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if let Some(task) = act {
+                self.ai_open = true;
+                self.ai_task = task;
+                self.ai_lines = line.to_string();
+                self.map.open = false;
+                self.outline = false;
+                self.start_ai(ctx);
+                close = true;
+            }
+            if close || clicked_outside || esc {
+                self.ctx_menu = None;
             }
         }
     }
