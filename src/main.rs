@@ -3311,11 +3311,15 @@ impl eframe::App for App {
                 });
                 if let Some(p) = pick {
                     self.open(p);
+                    // 状态是这一步才改的，而这一帧已经画完了；不主动要一帧，
+                    // 画面会停在旧状态，直到下一次输入（比如鼠标移进来）才刷新。
+                    ctx.request_repaint();
                 }
                 if let Some(d) = toggle {
                     if !self.collapsed_dirs.remove(&d) {
                         self.collapsed_dirs.insert(d);
                     }
+                    ctx.request_repaint();
                 }
             });
 
