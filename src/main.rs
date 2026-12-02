@@ -3224,7 +3224,7 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("\u{E76C}").size(14.0))
+                            egui::Button::new(egui::RichText::new("\u{E76C}").family(egui::FontFamily::Name(ICON_FAMILY.into())).size(14.0))
                                 .frame(false)
                                 .min_size(egui::vec2(20.0, 28.0)),
                         )
@@ -3248,7 +3248,7 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new("\u{E76B}").size(13.0))
+                                egui::Button::new(egui::RichText::new("\u{E76B}").family(egui::FontFamily::Name(ICON_FAMILY.into())).size(13.0))
                                     .frame(false)
                                     .min_size(egui::vec2(20.0, 20.0)),
                             )
