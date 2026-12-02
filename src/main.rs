@@ -563,6 +563,8 @@ struct App {
     status: String,
     check: CheckResult,
 
+    /// 顶栏左上角那枚标记（与窗口图标同图）
+    brand_tex: Option<egui::TextureHandle>,
     dark_visuals: Option<egui::Visuals>,
     light_visuals: Option<egui::Visuals>,
     dark_mode: bool,
@@ -1010,7 +1012,14 @@ impl App {
             wrap_code: false,
             collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
+            brand_tex: None,
         };
+        // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
+        app.brand_tex = Some(cc.egui_ctx.load_texture(
+            "brand",
+            egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("icon64.rgba")),
+            egui::TextureOptions::LINEAR,
+        ));
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
         // 这台机器上没法给 egui 窗口模拟点击，靠它确认面板能出来、结果对不对；平时不生效。
@@ -2404,9 +2413,12 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
             }
             ui.horizontal(|ui| {
-                ui.add(egui::Label::new(
-                    egui::RichText::new("璧合").strong().size(15.0),
-                ));
+                // 品牌标记：不再是「璧合」两个字，用程序自己的图标，和任务栏一致
+                if let Some(tex) = &self.brand_tex {
+                    let sz = 22.0;
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(sz, sz))));
+                    ui.add_space(8.0);
+                }
                 ui.add_space(12.0);
 
                 // 文件
