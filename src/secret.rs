@@ -50,7 +50,14 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(base).join("bihe")
 }
 
+/// 配置文件路径。默认 `%APPDATA%\bihe\config.json`；
+/// 环境变量 `BIHE_CONFIG` 可以指到别处（测试与自动化用）。
 pub fn config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("BIHE_CONFIG") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     config_dir().join("config.json")
 }
 

@@ -42,6 +42,16 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 
 珠联地址填了就按它找珠联，不填就单用。
 
+## 命令行
+
+```
+bihe.exe <工作区> [要打开的文件]
+bihe.exe --set-key     从标准输入读密钥，加密后存进配置（不回显，不经过命令行参数）
+bihe.exe --test-ai     按当前配置真发一次最小请求，打印 OK: … 或 FAIL: …
+```
+
+`--set-key` 与 `--test-ai` 是为脚本化与自动化验证准备的，日常用设置窗口即可。
+
 ## 自检开关
 
 设环境变量 `BIHE_SEARCH_DEMO=1` 或 `BIHE_MAP_DEMO=1` 启动，会直接打开全项目搜索 / 项目地图并跑一次。这台机器上没法给 egui 窗口模拟点击，靠它确认面板能正常显示；平时不生效。

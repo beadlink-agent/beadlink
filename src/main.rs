@@ -20,6 +20,58 @@ use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
+
+    // --set-key：从标准输入读密钥，DPAPI 加密后存进配置。密钥不经过命令行参数，
+    // 免得出现在进程列表里；也不回显。给脚本化配置用。
+    if argv.iter().any(|a| a == "--set-key") {
+        use std::io::Read;
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        let key = buf.trim().to_string();
+        if key.is_empty() {
+            eprintln!("没从标准输入读到密钥");
+            std::process::exit(2);
+        }
+        let mut cfg = secret::load();
+        match secret::protect(&key) {
+            Some(blob) => cfg.key_blob = blob,
+            None => {
+                eprintln!("密钥加密失败，没有保存");
+                std::process::exit(3);
+            }
+        }
+        match secret::save(&cfg) {
+            Ok(_) => {
+                println!("keysaved");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("配置存不下：{e}");
+                std::process::exit(4);
+            }
+        }
+    }
+
+    // --test-ai：按当前配置真发一次最小请求，结果打到标准输出。用于自动化验证通道。
+    if argv.iter().any(|a| a == "--test-ai") {
+        let cfg = secret::load();
+        let key = if cfg.key_blob.is_empty() {
+            String::new()
+        } else {
+            secret::unprotect(&cfg.key_blob).unwrap_or_default()
+        };
+        match ai::ask(&cfg, &key, "你在做连通性测试。", "只回一个字：好") {
+            Ok(s) => {
+                println!("OK: {}", s.trim());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                println!("FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let root = argv
         .get(1)
         .map(PathBuf::from)
