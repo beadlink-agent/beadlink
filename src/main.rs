@@ -21,6 +21,34 @@ use std::sync::Arc;
 /// 图标字体族名（Segoe MDL2 Assets）
 const ICON_FAMILY: &str = "icons";
 
+/// 把窗口标题栏也切成深色。Windows 自己不跟应用的主题走，
+/// 不调这一下，深色界面顶上会压一条白条。
+#[cfg(windows)]
+fn set_dark_titlebar() -> bool {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let title: Vec<u16> = "璧合\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        let on: i32 = 1;
+        // 20 = Windows 11 的 DWMWA_USE_IMMERSIVE_DARK_MODE，19 是 Win10 的旧编号
+        let r = DwmSetWindowAttribute(hwnd, 20, &on as *const i32 as *const _, 4);
+        if r != 0 {
+            let r2 = DwmSetWindowAttribute(hwnd, 19, &on as *const i32 as *const _, 4);
+            return r2 == 0;
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn set_dark_titlebar() -> bool {
+    true
+}
+
 /// 画一个图标按钮：所有图标统一 14 号字、28×28 的格子，
 /// 免得大小不一看起来像拼凑的。悬停给出中文说明。
 fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
@@ -534,6 +562,7 @@ struct App {
     ctx_range: Option<(usize, usize)>,
     ctx_demo_done: bool,
     sel_demo_done: bool,
+    titlebar_done: bool,
 
     outline: bool,
     map: MapState,
@@ -881,6 +910,7 @@ impl App {
             ctx_range: None,
             ctx_demo_done: false,
             sel_demo_done: false,
+            titlebar_done: false,
             outline: false,
             map: MapState::default(),
             dialog: FileDialog::default(),
@@ -2124,6 +2154,10 @@ fn layouter_for(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 窗口句柄要等系统建好窗口才有，前几帧找不到就下一帧再试
+        if !self.titlebar_done && set_dark_titlebar() {
+            self.titlebar_done = true;
+        }
         let want = if self.dark_mode {
             self.dark_visuals.clone()
         } else {
@@ -2133,8 +2167,7 @@ impl eframe::App for App {
             ctx.set_visuals(v);
         }
 
-        let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(r) = got {
+        let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());        if let Some(r) = got {
             self.ai_test_out = match r {
                 Ok(s) => format!("连接成功，模型回了：{}", s.trim()),
                 Err(e) => format!("没通：{e}"),
