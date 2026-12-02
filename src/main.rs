@@ -57,7 +57,9 @@ struct App {
     check: CheckResult,
 
     dark_visuals: Option<egui::Visuals>,
+    light_visuals: Option<egui::Visuals>,
     theme_applied: bool,
+    dark_mode: bool,
 
     // 快速打开
     quick_open: bool,
@@ -99,6 +101,12 @@ impl App {
         visuals.selection.bg_fill = egui::Color32::from_rgb(0x33, 0x37, 0x3f);
         cc.egui_ctx.set_visuals(visuals.clone());
         dark_visuals = Some(visuals);
+        let mut light = egui::Visuals::light();
+        light.panel_fill = egui::Color32::from_rgb(0xf7, 0xf4, 0xef);
+        light.window_fill = egui::Color32::from_rgb(0xff, 0xfd, 0xf9);
+        light.extreme_bg_color = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+        light.selection.bg_fill = egui::Color32::from_rgb(0xe4, 0xd9, 0xcb);
+        let light_visuals = Some(light);
         s_themed = true;
 
         let mut app = Self {
@@ -111,7 +119,9 @@ impl App {
             status: String::from("就绪"),
             check: CheckResult::default(),
             dark_visuals,
+            light_visuals,
             theme_applied: s_themed,
+            dark_mode: true,
             quick_open: false,
             quick_query: String::new(),
             show_run: false,
@@ -286,7 +296,7 @@ fn keywords_for(path: Option<&Path>) -> &'static [&'static str] {
     }
 }
 
-fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
+fn layouter_for(path: Option<PathBuf>, dark: bool) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
     move |ui: &egui::Ui, text: &str, wrap_width: f32| {
         let kws = keywords_for(path.as_deref());
         let hash_comment = path
@@ -297,11 +307,24 @@ fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<e
             .unwrap_or(false);
 
         let font = egui::FontId::monospace(13.0);
-        let color_def = egui::Color32::from_rgb(220, 223, 228);
-        let color_kw = egui::Color32::from_rgb(199, 146, 234);
-        let color_str = egui::Color32::from_rgb(152, 195, 121);
-        let color_num = egui::Color32::from_rgb(209, 154, 102);
-        let color_com = egui::Color32::from_rgb(127, 138, 153);
+        // 深浅两套配色：浅底时关键字与字符串必须压暗，否则白底上几乎看不见
+        let (color_def, color_kw, color_str, color_num, color_com) = if dark {
+            (
+                egui::Color32::from_rgb(220, 223, 228),
+                egui::Color32::from_rgb(199, 146, 234),
+                egui::Color32::from_rgb(152, 195, 121),
+                egui::Color32::from_rgb(209, 154, 102),
+                egui::Color32::from_rgb(127, 138, 153),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(0x1e, 0x1f, 0x22),
+                egui::Color32::from_rgb(0x8b, 0x2a, 0xc9),
+                egui::Color32::from_rgb(0x22, 0x7a, 0x33),
+                egui::Color32::from_rgb(0xb3, 0x50, 0x00),
+                egui::Color32::from_rgb(0x74, 0x7a, 0x84),
+            )
+        };
 
         let mut job = egui::text::LayoutJob::default();
         let fmt = |c: egui::Color32| egui::TextFormat {
@@ -376,12 +399,16 @@ fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<e
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.theme_applied {
-            if let Some(v) = &self.dark_visuals {
-                ctx.set_visuals(v.clone());
-            }
-            self.theme_applied = true;
+        // 每帧都套一次：eframe 启动后会按系统主题覆盖一次，只在首帧套会失效
+        let want = if self.dark_mode {
+            self.dark_visuals.clone()
+        } else {
+            self.light_visuals.clone()
+        };
+        if let Some(v) = want {
+            ctx.set_visuals(v);
         }
+        self.theme_applied = true;
 
         let mods = ctx.input(|i| i.modifiers.command);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
@@ -408,6 +435,9 @@ impl eframe::App for App {
                 }
                 if ui.button("运行").clicked() {
                     self.show_run = !self.show_run;
+                }
+                if ui.button(if self.dark_mode { "浅色" } else { "深色" }).clicked() {
+                    self.dark_mode = !self.dark_mode;
                 }
                 if ui.button("刷新").clicked() {
                     self.refresh();
@@ -546,7 +576,8 @@ impl eframe::App for App {
                 Some(p) => {
                     ui.label(egui::RichText::new(p.display().to_string()).weak().small());
                     ui.separator();
-                    let mut layouter = layouter_for(Some(p));
+                    let dark = self.dark_mode;
+                    let mut layouter = layouter_for(Some(p), dark);
                     egui::ScrollArea::both().show(ui, |ui| {
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut self.text)
