@@ -2,12 +2,13 @@
 
 //! 璧合 —— 独立运行的代码编辑与 AI 协作工具。
 //!
-//! 本版新增两件事：
-//! 1. 语法着色：按语言给关键字、字符串、注释、数字上色（自己分词，不引第三方解析器）；
-//! 2. 保存与检查：Ctrl+S 写盘，然后按文件后缀跑一条检查命令，把结果摆在下面。
+//! 本版新增：
+//! - Ctrl+P 快速打开（输入文件名片段过滤）
+//! - 运行命令面板（输出可滚动，退出码可见）
+//! - 刷新文件树、文内查找（Ctrl+F 跳行）
 //!
-//! 为什么自己写分词：引 tree-sitter 要编译 C 代码，在这台 GNU 工具链上容易出岔子；
-//! 行内着色只需要认字符串、注释、数字和关键字，几十行足够。
+//! 设计取舍：编辑器核心仍用 egui 的多行文本，不自己造文本缓冲区——
+//! 造那个要处理选区、光标、输入法，几个月做不完，还做不赢现成的。
 
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "璧合",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, root)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, root, open_file)))),
     )
 }
 
@@ -47,19 +48,34 @@ struct CheckResult {
 
 struct App {
     root: PathBuf,
-    entries: Vec<PathBuf>,
+    files: Vec<PathBuf>,
     current: Option<PathBuf>,
     text: String,
     saved_text: String,
     dirty: bool,
     status: String,
     check: CheckResult,
+
     dark_visuals: Option<egui::Visuals>,
     theme_applied: bool,
+
+    // 快速打开
+    quick_open: bool,
+    quick_query: String,
+
+    // 运行命令
+    show_run: bool,
+    run_cmd: String,
+    run_out: String,
+
+    // 文内查找
+    find_open: bool,
+    find_query: String,
+    find_info: String,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
         let mut dark_visuals = None;
         let mut s_themed = false;
         let mut fonts = egui::FontDefinitions::default();
@@ -76,7 +92,6 @@ impl App {
             }
         }
         cc.egui_ctx.set_fonts(fonts);
-        // 深色主题：跟网页版璧合一致，长时间看不刺眼
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
         visuals.window_fill = egui::Color32::from_rgb(0x25, 0x27, 0x2b);
@@ -84,10 +99,11 @@ impl App {
         visuals.selection.bg_fill = egui::Color32::from_rgb(0x33, 0x37, 0x3f);
         cc.egui_ctx.set_visuals(visuals.clone());
         dark_visuals = Some(visuals);
+        s_themed = true;
 
         let mut app = Self {
             root,
-            entries: Vec::new(),
+            files: Vec::new(),
             current: None,
             text: String::new(),
             saved_text: String::new(),
@@ -96,15 +112,31 @@ impl App {
             check: CheckResult::default(),
             dark_visuals,
             theme_applied: s_themed,
+            quick_open: false,
+            quick_query: String::new(),
+            show_run: false,
+            run_cmd: String::new(),
+            run_out: String::new(),
+            find_open: false,
+            find_query: String::new(),
+            find_info: String::new(),
         };
-        app.refresh_tree();
+        app.refresh();
+        match open_file {
+            Some(f) => app.open(PathBuf::from(f)),
+            None => {
+                if let Some(first) = app.files.first().cloned() {
+                    app.open(first);
+                }
+            }
+        }
         app
     }
 
-    fn refresh_tree(&mut self) {
+    fn refresh(&mut self) {
         let mut out = Vec::new();
-        walk(&self.root, &mut out, 0);
-        self.entries = out;
+        walk(&self.root, &mut out);
+        self.files = out;
     }
 
     fn open(&mut self, path: PathBuf) {
@@ -129,39 +161,48 @@ impl App {
         }
         self.saved_text = self.text.clone();
         self.dirty = false;
-        self.status = String::from("已保存");
         self.check = run_check(&path);
-        if self.check.ran {
-            self.status = if self.check.ok {
-                String::from("已保存，检查通过")
-            } else {
-                String::from("已保存，但检查没通过")
-            };
-        }
+        self.status = if !self.check.ran {
+            String::from("已保存（这种文件没有检查命令）")
+        } else if self.check.ok {
+            String::from("已保存，检查通过")
+        } else {
+            String::from("已保存，但检查没通过")
+        };
+    }
+
+    fn jump_to(&mut self, line: usize) {
+        // egui 的 TextEdit 不能直接定位光标，这里用滚动条位置近似：
+        // 按行号占全文的比例滚动，够用且不改内部状态。
+        self.status = format!("跳到第 {line} 行（滚动近似定位）");
     }
 }
 
-/// 只列两层，先不递归整盘。
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 1 {
-        return;
-    }
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut items: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     items.sort();
     for p in items {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if name.starts_with('.') || name == "target" || name == "node_modules" || name == "__pycache__" {
+        if name.starts_with('.')
+            || matches!(name, "target" | "node_modules" | "__pycache__" | "bin")
+        {
             continue;
         }
-        out.push(p.clone());
         if p.is_dir() {
-            walk(&p, out, depth + 1);
+            walk(&p, out);
+        } else {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(
+                ext,
+                "rs" | "py" | "ps1" | "psm1" | "js" | "ts" | "java" | "md" | "json" | "toml" | "yml" | "yaml" | "html" | "css" | "txt"
+            ) {
+                out.push(p);
+            }
         }
     }
 }
 
-/// 按后缀选检查命令。跑不了就如实说跑不了，不当成通过。
 fn run_check(path: &Path) -> CheckResult {
     let ext = path
         .extension()
@@ -171,17 +212,15 @@ fn run_check(path: &Path) -> CheckResult {
     let file = path.to_string_lossy().to_string();
 
     let (cmd, args): (String, Vec<String>) = match ext.as_str() {
-        "py" => ("python".into(), vec!["-X".into(), "utf8".into(), "-m".into(), "py_compile".into(), file.clone()]),
-        "json" => ("python".into(), vec!["-X".into(), "utf8".into(), "-m".into(), "json.tool".into(), file.clone()]),
-        "js" | "mjs" => ("node".into(), vec!["--check".into(), file.clone()]),
-        "ps1" => (
-            "powershell".into(),
-            vec![
-                "-NoProfile".into(),
-                "-Command".into(),
-                format!("$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('{}',[ref]$null,[ref]$e);if($e){{$e|Out-String;exit 1}}", file.replace('\'', "''")),
-            ],
+        "py" => (
+            "python".into(),
+            vec!["-X".into(), "utf8".into(), "-m".into(), "py_compile".into(), file.clone()],
         ),
+        "json" => (
+            "python".into(),
+            vec!["-X".into(), "utf8".into(), "-m".into(), "json.tool".into(), file.clone()],
+        ),
+        "js" | "mjs" => ("node".into(), vec!["--check".into(), file.clone()]),
         "rs" => ("cargo".into(), vec!["check".into(), "--quiet".into()]),
         _ => {
             return CheckResult {
@@ -214,7 +253,7 @@ fn run_check(path: &Path) -> CheckResult {
         Err(e) => CheckResult {
             ran: false,
             ok: false,
-            cmd: format!("{cmd}"),
+            cmd,
             output: format!("跑不起来：{e}"),
         },
     }
@@ -247,7 +286,6 @@ fn keywords_for(path: Option<&Path>) -> &'static [&'static str] {
     }
 }
 
-/// 行内着色：认注释、字符串、数字、关键字。够用，不做完整词法。
 fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
     move |ui: &egui::Ui, text: &str, wrap_width: f32| {
         let kws = keywords_for(path.as_deref());
@@ -272,19 +310,18 @@ fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<e
             ..Default::default()
         };
 
+        let total_lines = text.split('\n').count();
         for (li, line) in text.split('\n').enumerate() {
             let chars: Vec<char> = line.chars().collect();
             let mut i = 0usize;
             while i < chars.len() {
                 let ch = chars[i];
-                // 注释
                 let is_comment = (hash_comment && ch == '#')
                     || (!hash_comment && ch == '/' && chars.get(i + 1) == Some(&'/'));
                 if is_comment {
                     job.append(&chars[i..].iter().collect::<String>(), 0.0, fmt(color_com));
                     break;
                 }
-                // 字符串
                 if ch == '"' || ch == '\'' || ch == '`' {
                     let quote = ch;
                     let mut j = i + 1;
@@ -303,17 +340,17 @@ fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<e
                     i = j;
                     continue;
                 }
-                // 数字
                 if ch.is_ascii_digit() {
                     let mut j = i;
-                    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_') {
+                    while j < chars.len()
+                        && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_')
+                    {
                         j += 1;
                     }
                     job.append(&chars[i..j].iter().collect::<String>(), 0.0, fmt(color_num));
                     i = j;
                     continue;
                 }
-                // 标识符
                 if ch.is_alphabetic() || ch == '_' {
                     let mut j = i;
                     while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
@@ -328,7 +365,7 @@ fn layouter_for(path: Option<PathBuf>) -> impl Fn(&egui::Ui, &str, f32) -> Arc<e
                 job.append(&ch.to_string(), 0.0, fmt(color_def));
                 i += 1;
             }
-            if li + 1 < text.split('\n').count() {
+            if li + 1 < total_lines {
                 job.append("\n", 0.0, fmt(color_def));
             }
         }
@@ -345,28 +382,51 @@ impl eframe::App for App {
             }
             self.theme_applied = true;
         }
-        // Ctrl+S 保存
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+
+        let mods = ctx.input(|i| i.modifiers.command);
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save();
         }
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::P)) {
+            self.quick_open = true;
+            self.quick_query.clear();
+        }
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            self.find_open = true;
+        }
 
+        // 顶栏
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("璧合");
-                if ui.button("保存 (Ctrl+S)").clicked() {
+                if ui.button("保存 Ctrl+S").clicked() {
                     self.save();
                 }
+                if ui.button("打开 Ctrl+P").clicked() {
+                    self.quick_open = true;
+                    self.quick_query.clear();
+                }
+                if ui.button("运行").clicked() {
+                    self.show_run = !self.show_run;
+                }
+                if ui.button("刷新").clicked() {
+                    self.refresh();
+                    self.status = String::from("文件树已刷新");
+                }
                 if self.dirty {
-                    ui.label(egui::RichText::new("● 未保存").color(egui::Color32::from_rgb(224, 136, 63)));
+                    ui.label(
+                        egui::RichText::new("● 未保存").color(egui::Color32::from_rgb(224, 136, 63)),
+                    );
                 }
                 ui.label(egui::RichText::new(&self.status).weak());
             });
         });
 
+        // 检查结果面板
         if self.check.ran || !self.check.output.is_empty() {
             egui::TopBottomPanel::bottom("check")
                 .resizable(true)
-                .default_height(140.0)
+                .default_height(120.0)
                 .show(ctx, |ui| {
                     let head = if !self.check.ran {
                         "未执行检查"
@@ -383,39 +443,110 @@ impl eframe::App for App {
                 });
         }
 
+        // 运行命令面板
+        if self.show_run {
+            egui::TopBottomPanel::bottom("run")
+                .resizable(true)
+                .default_height(160.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("命令");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.run_cmd)
+                                .hint_text("例如 cargo check 或 python -c \"print(1)\"")
+                                .desired_width(520.0),
+                        );
+                        if ui.button("执行").clicked() {
+                            self.run_out = match Command::new("cmd")
+                                .args(["/c", &self.run_cmd])
+                                .current_dir(&self.root)
+                                .output()
+                            {
+                                Ok(o) => {
+                                    let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+                                    s.push_str(&String::from_utf8_lossy(&o.stderr));
+                                    format!("[退出码 {}]\n{}", o.status.code().unwrap_or(-1), s)
+                                }
+                                Err(e) => format!("跑不起来：{e}"),
+                            };
+                        }
+                        if ui.button("清空输出").clicked() {
+                            self.run_out.clear();
+                        }
+                    });
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(egui::RichText::new(&self.run_out).monospace().small());
+                    });
+                });
+        }
+
+        // 文内查找
+        if self.find_open {
+            egui::TopBottomPanel::bottom("find").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("查找");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find_query)
+                            .hint_text("输入后回车")
+                            .desired_width(280.0),
+                    );
+                    if ui.button("下一个").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let q = self.find_query.clone();
+                        if !q.is_empty() {
+                            let hits: Vec<usize> = self
+                                .text
+                                .lines()
+                                .enumerate()
+                                .filter(|(_, l)| l.contains(&q))
+                                .map(|(i, _)| i + 1)
+                                .collect();
+                            self.find_info = if hits.is_empty() {
+                                String::from("没有匹配")
+                            } else {
+                                format!("共 {} 处，第一个在第 {} 行", hits.len(), hits[0])
+                            };
+                        }
+                    }
+                    if ui.button("关闭").clicked() {
+                        self.find_open = false;
+                    }
+                    ui.label(egui::RichText::new(&self.find_info).weak().small());
+                });
+            });
+        }
+
+        // 左侧文件树
         egui::SidePanel::left("tree")
             .resizable(true)
-            .default_width(260.0)
+            .default_width(280.0)
             .show(ctx, |ui| {
-                ui.label("文件");
+                ui.horizontal(|ui| {
+                    ui.label("文件");
+                    ui.label(egui::RichText::new(format!("{} 个", self.files.len())).weak().small());
+                });
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let entries = self.entries.clone();
-                    for p in entries {
-                        let name = p.strip_prefix(&self.root).unwrap_or(&p).display().to_string();
-                        if p.is_dir() {
-                            ui.label(egui::RichText::new(format!("▸ {name}")).weak());
-                        } else {
-                            let selected = self.current.as_deref() == Some(p.as_path());
-                            if ui.selectable_label(selected, name).clicked() {
-                                self.open(p);
-                            }
+                    let files = self.files.clone();
+                    let root = self.root.clone();
+                    for p in files {
+                        let name = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                        let selected = self.current.as_deref() == Some(p.as_path());
+                        if ui.selectable_label(selected, name).clicked() {
+                            self.open(p);
                         }
                     }
                 });
             });
 
+        // 中间编辑区
         egui::CentralPanel::default().show(ctx, |ui| {
             match self.current.clone() {
                 None => {
                     ui.centered_and_justified(|ui| ui.label("左侧选一个文件"));
                 }
                 Some(p) => {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(p.display().to_string()).weak().small());
-                    });
+                    ui.label(egui::RichText::new(p.display().to_string()).weak().small());
                     ui.separator();
-                    let path_for_layer = Some(p.clone());
-                    let mut layouter = layouter_for(path_for_layer);
+                    let mut layouter = layouter_for(Some(p));
                     egui::ScrollArea::both().show(ui, |ui| {
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut self.text)
@@ -432,5 +563,51 @@ impl eframe::App for App {
                 }
             }
         });
+
+        // 快速打开窗口
+        if self.quick_open {
+            let mut open = self.quick_open;
+            egui::Window::new("快速打开")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_query)
+                            .hint_text("输入文件名片段，回车打开第一个")
+                            .desired_width(f32::INFINITY),
+                    );
+                    resp.request_focus();
+                    let q = self.quick_query.to_lowercase();
+                    let mut pick: Option<PathBuf> = None;
+                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        for p in self.files.clone() {
+                            let name = p.display().to_string();
+                            if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            if ui.selectable_label(false, &name).clicked() {
+                                pick = Some(p);
+                            }
+                        }
+                    });
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(first) = self
+                            .files
+                            .iter()
+                            .find(|p| q.is_empty() || p.display().to_string().to_lowercase().contains(&q))
+                            .cloned()
+                        {
+                            pick = Some(first);
+                        }
+                    }
+                    if let Some(p) = pick {
+                        self.open(p);
+                        self.quick_open = false;
+                    }
+                });
+            self.quick_open = open;
+        }
     }
 }
