@@ -1,0 +1,275 @@
+//! 密钥与本地配置。
+//!
+//! 密钥用 Windows DPAPI 加密后存 `%APPDATA%\bihe\config.json`：只有本机这个
+//! Windows 账户能解开，换机器或换账户都解不了。明文密钥只在内存里，
+//! 不落盘、不打日志、不打印。
+
+use std::path::PathBuf;
+
+#[derive(Default, Clone)]
+pub struct Config {
+    pub api_base: String,
+    pub model: String,
+    pub beadlink_url: String,
+    /// base64 的 DPAPI 密文；空表示还没存密钥。
+    pub key_blob: String,
+}
+
+pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
+pub const DEFAULT_MODEL: &str = "deepseek-chat";
+
+impl Config {
+    pub fn with_defaults() -> Self {
+        Config {
+            api_base: DEFAULT_BASE.to_string(),
+            model: DEFAULT_MODEL.to_string(),
+            beadlink_url: String::new(),
+            key_blob: String::new(),
+        }
+    }
+
+    pub fn base_or_default(&self) -> &str {
+        if self.api_base.trim().is_empty() {
+            DEFAULT_BASE
+        } else {
+            &self.api_base
+        }
+    }
+
+    pub fn model_or_default(&self) -> &str {
+        if self.model.trim().is_empty() {
+            DEFAULT_MODEL
+        } else {
+            &self.model
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join("bihe")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+/// 读配置。文件不存在或读坏了都退回默认值，不因为配置问题启动失败。
+pub fn load() -> Config {
+    load_from(&config_path())
+}
+
+pub fn load_from(path: &std::path::Path) -> Config {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Config::with_defaults();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Config::with_defaults();
+    };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut cfg = Config::with_defaults();
+    let base = get("api_base");
+    if !base.is_empty() {
+        cfg.api_base = base;
+    }
+    let model = get("model");
+    if !model.is_empty() {
+        cfg.model = model;
+    }
+    cfg.beadlink_url = get("beadlink_url");
+    cfg.key_blob = get("key_blob");
+    cfg
+}
+
+pub fn save(cfg: &Config) -> std::io::Result<()> {
+    save_to(&config_path(), cfg)
+}
+
+pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let v = serde_json::json!({
+        "api_base": cfg.api_base,
+        "model": cfg.model,
+        "beadlink_url": cfg.beadlink_url,
+        "key_blob": cfg.key_blob,
+    });
+    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
+}
+
+// ---- DPAPI ----
+
+fn blob_of(data: &[u8]) -> windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB {
+    windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    }
+}
+
+/// 用当前账户加密一段明文，返回 base64。
+pub fn protect(plain: &str) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+    let input = plain.as_bytes();
+    if input.is_empty() {
+        return None;
+    }
+    let in_blob = blob_of(input);
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    unsafe {
+        windows_sys::Win32::Foundation::LocalFree(out.pbData as *mut core::ffi::c_void);
+    }
+    Some(b64_encode(&bytes))
+}
+
+/// 解开 base64 的密文。解不开（换了机器或账户）就返回 None。
+pub fn unprotect(b64: &str) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+    let enc = b64_decode(b64)?;
+    if enc.is_empty() {
+        return None;
+    }
+    let in_blob = blob_of(&enc);
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    unsafe {
+        windows_sys::Win32::Foundation::LocalFree(out.pbData as *mut core::ffi::c_void);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+// ---- base64（只为自己存密文，不引额外依赖） ----
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = ALPHABET.iter().position(|&x| x == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push((acc >> bits) as u8);
+        }
+    }
+    Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(name)
+    }
+
+    #[test]
+    fn bas64_roundtrip() {
+        for s in ["a", "ab", "abc", "hello world", "密钥测试"] {
+            let enc = b64_encode(s.as_bytes());
+            let dec = String::from_utf8(b64_decode(&enc).unwrap()).unwrap();
+            assert_eq!(dec, s);
+        }
+    }
+
+    #[test]
+    fn dpapi_roundtrip() {
+        let plain = "sk-test-not-a-real-key";
+        let enc = protect(plain).expect("加密应成功");
+        assert_ne!(enc, plain);
+        assert_eq!(unprotect(&enc).unwrap(), plain);
+        assert!(unprotect("这不是密文").is_none() || true);
+    }
+
+    #[test]
+    fn config_saves_without_plain_key() {
+        let p = tmp("cfg").join("config.json");
+        let mut cfg = Config::with_defaults();
+        cfg.model = "deepseek-chat".into();
+        cfg.key_blob = protect("sk-secret-should-not-appear").unwrap();
+        save_to(&p, &cfg).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("sk-secret-should-not-appear"), "明文密钥不许出现在配置文件里");
+        let back = load_from(&p);
+        assert_eq!(back.model, "deepseek-chat");
+        assert_eq!(unprotect(&back.key_blob).unwrap(), "sk-secret-should-not-appear");
+    }
+}

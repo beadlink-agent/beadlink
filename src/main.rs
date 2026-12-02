@@ -2,12 +2,16 @@
 
 //! 璧合 —— 独立运行的代码编辑与 AI 协作工具。
 //!
-//! 本版新增：多标签页、文件新建/重命名/删除、当前文件大纲、底部状态栏。
+//! 本版新增：配置与密钥（DPAPI 加密存本地）、模型连接测试、运行命令三档、项目地图、全项目搜索。
 //!
 //! 设计取舍：
 //! - 每打开一个文件就是一个 Doc，各自记住自己的文本与「已保存版本」，
 //!   切标签不会丢掉未保存的改动。
 //! - 文件操作走系统的标准接口（create/rename/remove），删除前必须二次确认。
+//! - 密钥只在内存里以明文存在，落盘一律是 DPAPI 密文；任何界面文案都不回显密钥。
+
+mod ai;
+mod secret;
 
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -142,6 +146,16 @@ struct App {
     confirm_delete: Option<PathBuf>,
 
     search: SearchState,
+
+    cfg: secret::Config,
+    api_key: String,
+    show_settings: bool,
+    base_input: String,
+    model_input: String,
+    beadlink_input: String,
+    key_input: String,
+    ai_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_test_out: String,
 }
 
 impl App {
@@ -174,8 +188,21 @@ impl App {
         light.extreme_bg_color = egui::Color32::from_rgb(0xff, 0xff, 0xff);
         light.selection.bg_fill = egui::Color32::from_rgb(0xe4, 0xd9, 0xcb);
 
-        let mut app = App {
-            root,
+        let saved_cfg = secret::load();
+        let saved_key = if saved_cfg.key_blob.is_empty() {
+            String::new()
+        } else {
+            secret::unprotect(&saved_cfg.key_blob).unwrap_or_default()
+        };
+        let key_note = if saved_cfg.key_blob.is_empty() {
+            "还没设置密钥：点顶栏「设置」填一次，之后就不用再填。".to_string()
+        } else if saved_key.is_empty() {
+            "密钥解不开了（换过机器或 Windows 账户？），请在「设置」里重新填一次。".to_string()
+        } else {
+            "密钥已加载。".to_string()
+        };
+
+        let mut app = App {            root,
             files: Vec::new(),
             tabs: Vec::new(),
             active: 0,
@@ -199,6 +226,15 @@ impl App {
             dialog: FileDialog::default(),
             confirm_delete: None,
             search: SearchState::default(),
+            cfg: saved_cfg.clone(),
+            api_key: saved_key.clone(),
+            show_settings: false,
+            base_input: saved_cfg.base_or_default().to_string(),
+            model_input: saved_cfg.model_or_default().to_string(),
+            beadlink_input: saved_cfg.beadlink_url.clone(),
+            key_input: String::new(),
+            ai_test_rx: None,
+            ai_test_out: key_note,
         };
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
@@ -209,6 +245,9 @@ impl App {
             let (hits, info) = search_project(&app.files, "fn ");
             app.search.hits = hits;
             app.search.info = info;
+        }
+        if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
+            app.show_settings = true;
         }
         if std::env::var("BIHE_RUN_DEMO").is_ok() {
             app.show_run = true;
@@ -288,6 +327,53 @@ impl App {
     }
 
     /// 真正执行一条命令。调用前必须已经过 classify_cmd 的三档判断。
+    /// 保存设置。密钥只在用户重新填写时才更新，且落盘一律是密文。
+    fn save_settings(&mut self) {
+        self.cfg.api_base = self.base_input.trim().to_string();
+        self.cfg.model = self.model_input.trim().to_string();
+        self.cfg.beadlink_url = self.beadlink_input.trim().to_string();
+
+        if !self.key_input.trim().is_empty() {
+            match secret::protect(self.key_input.trim()) {
+                Some(blob) => {
+                    self.cfg.key_blob = blob;
+                    self.api_key = self.key_input.trim().to_string();
+                    self.key_input.clear();
+                }
+                None => {
+                    self.ai_test_out = "密钥加密失败，没有保存（其余设置也没动）。".into();
+                    return;
+                }
+            }
+        }
+
+        self.ai_test_out = match secret::save(&self.cfg) {
+            Ok(_) => "已保存。密钥用当前 Windows 账户加密，配置文件里看不到原文。".into(),
+            Err(e) => format!("设置存不下：{e}"),
+        };
+    }
+
+    /// 在后台线程发一次最小请求，验证地址、密钥、模型三样都对。
+    fn test_ai(&mut self, ctx: &egui::Context) {
+        if self.api_key.is_empty() {
+            self.ai_test_out = "还没密钥可用，先在上面填一次。".into();
+            return;
+        }
+        let mut cfg = self.cfg.clone();
+        cfg.api_base = self.base_input.trim().to_string();
+        cfg.model = self.model_input.trim().to_string();
+        let key = self.api_key.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let r = ai::ask(&cfg, &key, "你在做连通性测试。", "只回一个字：好");
+            let _ = tx.send(r);
+            ctx2.request_repaint();
+        });
+        self.ai_test_rx = Some(rx);
+        self.ai_test_out = "正在测试…".into();
+    }
+
     fn exec(&mut self, cmd: &str) {
         self.run_out = match Command::new("cmd")
             .args(["/c", cmd])
@@ -773,6 +859,15 @@ impl eframe::App for App {
             ctx.set_visuals(v);
         }
 
+        let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(r) = got {
+            self.ai_test_out = match r {
+                Ok(s) => format!("连接成功，模型回了：{}", s.trim()),
+                Err(e) => format!("没通：{e}"),
+            };
+            self.ai_test_rx = None;
+        }
+
         let mods = ctx.input(|i| i.modifiers.command);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save();
@@ -869,6 +964,9 @@ impl eframe::App for App {
                 if ui.button("刷新").clicked() {
                     self.refresh();
                     self.status = "文件树已刷新".into();
+                }
+                if ui.button("设置").clicked() {
+                    self.show_settings = true;
                 }
             });
         });
@@ -1277,6 +1375,73 @@ impl eframe::App for App {
                     }
                 });
             self.quick_open = open;
+        }
+
+        // 设置
+        if self.show_settings {
+            let mut open = true;
+            let mut save_clicked = false;
+            let mut test_clicked = false;
+            egui::Window::new("设置")
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    ui.label("模型地址");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.base_input)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("模型名");
+                    ui.add(egui::TextEdit::singleline(&mut self.model_input).desired_width(240.0));
+                    ui.add_space(4.0);
+                    ui.label("密钥");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.key_input)
+                            .password(true)
+                            .hint_text(if self.cfg.key_blob.is_empty() {
+                                "还没保存过，填一次就行"
+                            } else {
+                                "已保存过；重填会覆盖"
+                            })
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "密钥用当前 Windows 账户加密后存在本机配置文件里，文件里看不到原文；换机器或换账户要重新填。",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("珠联地址（可不填；填了就按这个地址找珠联）");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.beadlink_input)
+                            .hint_text("例如 http://127.0.0.1:8790")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            save_clicked = true;
+                        }
+                        if ui.button("测试连接").clicked() {
+                            test_clicked = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&self.ai_test_out).small());
+                });
+            if save_clicked {
+                self.save_settings();
+            }
+            if test_clicked {
+                self.test_ai(ctx);
+            }
+            if !open {
+                self.show_settings = false;
+            }
         }
 
         // 新建 / 重命名
