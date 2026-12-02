@@ -2895,21 +2895,27 @@ impl eframe::App for App {
                         .add(
                             egui::Button::new(text)
                                 .selected(selected)
+                                .rounding(5.0)
                                 .min_size(egui::vec2(0.0, 26.0)),
                         )
                         .clicked()
                     {
                         switch_to = Some(i);
                     }
-                    let mut x = egui::RichText::new("✕").size(10.0);
-                    if !selected {
-                        x = x.weak();
-                    }
+                    // 关闭叉：不在当前标签上也看得见，只比正文淡一档
+                    let xcolor = if selected {
+                        ui.visuals().weak_text_color()
+                    } else {
+                        ui.visuals().gray_out(ui.visuals().weak_text_color())
+                    };
                     if ui
                         .add(
-                            egui::Button::new(x)
-                                .frame(false)
-                                .min_size(egui::vec2(16.0, 20.0)),
+                            egui::Button::new(
+                                egui::RichText::new("×").size(14.0).color(xcolor),
+                            )
+                            .frame(false)
+                            .rounding(3.0)
+                            .min_size(egui::vec2(18.0, 20.0)),
                         )
                         .on_hover_text("关掉这个标签")
                         .clicked()
@@ -2946,6 +2952,24 @@ impl eframe::App for App {
                 egui::ScrollArea::both().show(ui, |ui| {
                     // 行号按「显示行」画（Zed 的做法）：先留出左侧一条固定宽度的槽，
                     // 编辑器排版出来后，照着 galley 的每个视觉行画号；折行产生的续行不编号。
+                    // 整块（行号槽 + 代码）包在同一个框里，行号才落在代码框内。
+                    let (code_bg, code_border) = if dark {
+                        (
+                            egui::Color32::from_rgb(0x1a, 0x1d, 0x23),
+                            egui::Color32::from_rgb(0x33, 0x38, 0x42),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(0xff, 0xff, 0xff),
+                            egui::Color32::from_rgb(0xdd, 0xd5, 0xc8),
+                        )
+                    };
+                    egui::Frame::none()
+                        .fill(code_bg)
+                        .stroke(egui::Stroke::new(1.0, code_border))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::same(4.0))
+                        .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         let gutter_w = 40.0;
                         let gutter_left = ui.cursor().min.x;
@@ -2953,6 +2977,7 @@ impl eframe::App for App {
                         let output = egui::TextEdit::multiline(&mut d.text)
                             .font(egui::TextStyle::Monospace)
                             .code_editor()
+                            .frame(false)
                             .desired_width(f32::INFINITY)
                             .desired_rows(28)
                             .layouter(&mut layouter)
@@ -3030,6 +3055,7 @@ impl eframe::App for App {
                             }
                         }
                     });
+                        });
                 });
             }
             if let Some(s) = sel_range {
