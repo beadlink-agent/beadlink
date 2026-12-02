@@ -64,6 +64,22 @@ impl Doc {
     }
 }
 
+struct Hit {
+    path: PathBuf,
+    line: usize,
+    text: String,
+}
+
+/// 全项目搜索的状态。范围、预算、排序口径与网页版一致：
+/// 代码文件排前、文档排后，同组按修改时间倒序；超预算就停并明说结果不全。
+#[derive(Default)]
+struct SearchState {
+    open: bool,
+    query: String,
+    hits: Vec<Hit>,
+    info: String,
+}
+
 #[derive(Default)]
 struct FileDialog {
     open: bool,
@@ -106,6 +122,8 @@ struct App {
 
     dialog: FileDialog,
     confirm_delete: Option<PathBuf>,
+
+    search: SearchState,
 }
 
 impl App {
@@ -159,8 +177,18 @@ impl App {
             outline: false,
             dialog: FileDialog::default(),
             confirm_delete: None,
+            search: SearchState::default(),
         };
         app.refresh();
+        // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
+        // 这台机器上没法给 egui 窗口模拟点击，靠它确认面板能出来、结果对不对；平时不生效。
+        if std::env::var("BIHE_SEARCH_DEMO").is_ok() {
+            app.search.open = true;
+            app.search.query = "fn ".to_string();
+            let (hits, info) = search_project(&app.files, "fn ");
+            app.search.hits = hits;
+            app.search.info = info;
+        }
         match open_file {
             Some(f) => app.open(PathBuf::from(f)),
             None => {
@@ -328,8 +356,89 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn run_check(path: &Path) -> CheckResult {
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+fn is_code_file(p: &Path) -> bool {
+    matches!(
+        p.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+            .as_str(),
+        "rs" | "py" | "ps1" | "psm1" | "js" | "ts" | "java" | "html" | "css" | "c" | "h" | "cpp"
+            | "go" | "sh"
+    )
+}
+
+/// 全项目搜索。三条硬规则：代码优先、单文件 1 MB 上限、3 秒 / 6000 文件 / 500 条封顶；
+/// 封顶时如实告诉人「结果可能不全」，不许装作搜全了。
+fn search_project(files: &[PathBuf], q: &str) -> (Vec<Hit>, String) {
+    let needle = q.to_lowercase();
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(3);
+    const MAX_FILES: usize = 6000;
+    const MAX_HITS: usize = 500;
+    const PER_FILE: usize = 50;
+    const MAX_BYTES: u64 = 1024 * 1024;
+
+    let mut order: Vec<PathBuf> = files.to_vec();
+    order.sort_by(|a, b| {
+        let ca = (!is_code_file(a)) as u8;
+        let cb = (!is_code_file(b)) as u8;
+        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+        ca.cmp(&cb).then_with(|| mb.cmp(&ma))
+    });
+
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut scanned = 0usize;
+    let mut skipped_big = 0usize;
+    let mut truncated = false;
+
+    for p in &order {
+        if scanned >= MAX_FILES || started.elapsed() > budget || hits.len() >= MAX_HITS {
+            truncated = true;
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(p) else { continue };
+        if meta.len() > MAX_BYTES {
+            skipped_big += 1;
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(p) else { continue };
+        scanned += 1;
+        let mut per = 0usize;
+        for (i, line) in text.lines().enumerate() {
+            if per >= PER_FILE {
+                break;
+            }
+            if line.to_lowercase().contains(&needle) {
+                hits.push(Hit {
+                    path: p.clone(),
+                    line: i + 1,
+                    text: line.trim().chars().take(160).collect(),
+                });
+                per += 1;
+                if hits.len() >= MAX_HITS {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut info = format!("扫了 {scanned} 个文件，{} 处匹配（每个文件最多列 {PER_FILE} 条）", hits.len());
+    if skipped_big > 0 {
+        info.push_str(&format!("；{skipped_big} 个文件超过 1 MB，没扫"));
+    }
+    if truncated {
+        info.push_str("；到上限就停了，结果可能不全");
+    }
+    if hits.is_empty() {
+        info = format!("没有匹配（{info}）");
+    }
+    (hits, info)
+}
+
+fn run_check(path: &Path) -> CheckResult {    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
     let file = path.to_string_lossy().to_string();
 
     let (cmd, args): (String, Vec<String>) = match ext.as_str() {
@@ -527,12 +636,19 @@ impl eframe::App for App {
             self.quick_query.clear();
         }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-            self.find_open = true;
+            if ctx.input(|i| i.modifiers.shift) {
+                self.search = SearchState {
+                    open: true,
+                    ..SearchState::default()
+                };
+            } else {
+                self.find_open = true;
+            }
         }
 
         // 顶栏
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("璧合");
                 if ui.button("保存 Ctrl+S").clicked() {
                     self.save();
@@ -540,6 +656,13 @@ impl eframe::App for App {
                 if ui.button("打开 Ctrl+P").clicked() {
                     self.quick_open = true;
                     self.quick_query.clear();
+                }
+                if ui.button(if self.search.open { "关闭全项目搜" } else { "全项目搜 Ctrl+Shift+F" }).clicked() {
+                    let was = self.search.open;
+                    self.search = SearchState {
+                        open: !was,
+                        ..SearchState::default()
+                    };
                 }
                 if ui.button("新建").clicked() {
                     self.dialog = FileDialog {
@@ -582,7 +705,6 @@ impl eframe::App for App {
                     self.refresh();
                     self.status = "文件树已刷新".into();
                 }
-                ui.label(egui::RichText::new(&self.status).weak());
             });
         });
 
@@ -612,6 +734,8 @@ impl eframe::App for App {
                 } else {
                     ui.label(egui::RichText::new("没有打开的文件").small().weak());
                 }
+                ui.separator();
+                ui.label(egui::RichText::new(&self.status).small().weak());
             });
         });
 
@@ -706,6 +830,75 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new(&self.find_info).weak().small());
                 });
             });
+        }
+
+        // 全项目搜索
+        if self.search.open {
+            let mut close = false;
+            let mut run_query: Option<String> = None;
+            let mut pick: Option<(PathBuf, usize)> = None;
+            egui::TopBottomPanel::bottom("search")
+                .resizable(true)
+                .default_height(240.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("全项目搜");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.search.query)
+                                .hint_text("输入关键词，回车搜索")
+                                .desired_width(300.0),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button("搜索").clicked() || enter {
+                            run_query = Some(self.search.query.clone());
+                        }
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                        ui.label(egui::RichText::new(&self.search.info).weak().small());
+                    });
+                    ui.separator();
+                    let root = self.root.clone();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for h in &self.search.hits {
+                            let rel = h
+                                .path
+                                .strip_prefix(&root)
+                                .unwrap_or(&h.path)
+                                .display()
+                                .to_string();
+                            let label = format!("{rel}:{}  {}", h.line, h.text);
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(label).monospace().small(),
+                                )
+                                .clicked()
+                            {
+                                pick = Some((h.path.clone(), h.line));
+                            }
+                        }
+                        if self.search.hits.is_empty() && !self.search.info.is_empty() {
+                            ui.label(egui::RichText::new("没有结果").weak().small());
+                        }
+                    });
+                });
+            if let Some(q) = run_query {
+                let q = q.trim().to_string();
+                if !q.is_empty() {
+                    let (hits, info) = search_project(&self.files, &q);
+                    self.search.hits = hits;
+                    self.search.info = info;
+                }
+            }
+            if let Some((p, line)) = pick {
+                self.open(p);
+                self.status = format!("第 {line} 行（文内跳光标还没做，先按行号找）");
+            }
+            if close {
+                self.search.open = false;
+            }
         }
 
         // 大纲
@@ -924,5 +1117,41 @@ impl eframe::App for App {
                 self.confirm_delete = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-tmp");let p = base.join(format!("bihe-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn code_before_docs_and_case_insensitive() {
+        let dir = tmpdir("order");
+        std::fs::write(dir.join("a.md"), "needle in doc\n").unwrap();
+        std::fs::write(dir.join("b.rs"), "let Needle = 1;\n").unwrap();
+        let files = vec![dir.join("a.md"), dir.join("b.rs")];
+        let (hits, info) = search_project(&files, "needle");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
+        assert!(info.contains("2 处匹配"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_no_match_honestly() {
+        let dir = tmpdir("nomatch");
+        std::fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
+        let files = vec![dir.join("a.rs")];
+        let (hits, info) = search_project(&files, "zzz");
+        assert!(hits.is_empty());
+        assert!(info.starts_with("没有匹配"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
