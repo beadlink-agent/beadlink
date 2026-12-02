@@ -13,10 +13,13 @@ pub struct Config {
     pub beadlink_url: String,
     /// base64 的 DPAPI 密文；空表示还没存密钥。
     pub key_blob: String,
+    /// 代码字号。0 表示没设过，用默认。
+    pub font_size: f32,
 }
 
 pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
+pub const DEFAULT_FONT: f32 = 13.0;
 
 impl Config {
     pub fn with_defaults() -> Self {
@@ -25,6 +28,15 @@ impl Config {
             model: DEFAULT_MODEL.to_string(),
             beadlink_url: String::new(),
             key_blob: String::new(),
+            font_size: DEFAULT_FONT,
+        }
+    }
+
+    pub fn font_or_default(&self) -> f32 {
+        if self.font_size >= 8.0 && self.font_size <= 40.0 {
+            self.font_size
+        } else {
+            DEFAULT_FONT
         }
     }
 
@@ -90,6 +102,11 @@ pub fn load_from(path: &std::path::Path) -> Config {
     }
     cfg.beadlink_url = get("beadlink_url");
     cfg.key_blob = get("key_blob");
+    cfg.font_size = v
+        .get("font_size")
+        .and_then(|x| x.as_f64())
+        .map(|x| x as f32)
+        .unwrap_or(DEFAULT_FONT);
     cfg
 }
 
@@ -106,6 +123,7 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "model": cfg.model,
         "beadlink_url": cfg.beadlink_url,
         "key_blob": cfg.key_blob,
+        "font_size": cfg.font_size,
     });
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
 }

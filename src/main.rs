@@ -337,6 +337,11 @@ struct App {
     find_open: bool,
     find_query: String,
     find_info: String,
+    find_hits: Vec<usize>,
+    find_idx: usize,
+    /// 编辑器控件的 id，用来把光标挪到指定行。
+    editor_id: Option<egui::Id>,
+    find_demo_done: bool,
 
     outline: bool,
     map: MapState,
@@ -571,6 +576,10 @@ impl App {
             find_open: false,
             find_query: String::new(),
             find_info: String::new(),
+            find_hits: Vec::new(),
+            find_idx: 0,
+            editor_id: None,
+            find_demo_done: false,
             outline: false,
             map: MapState::default(),
             dialog: FileDialog::default(),
@@ -675,6 +684,75 @@ impl App {
             if self.active >= self.tabs.len() && !self.tabs.is_empty() {
                 self.active = self.tabs.len() - 1;
             }
+        }
+    }
+
+    /// 把光标挪到指定行（1 起）。行号是按字符算的，所以先把前面的行长度加起来。
+    fn jump_to_line(&mut self, ctx: &egui::Context, line: usize) {
+        let Some(id) = self.editor_id else {
+            self.status = "先点一下编辑器，再跳行".into();
+            return;
+        };
+        let Some(d) = self.tabs.get(self.active) else { return };
+        let mut idx = 0usize;
+        for (n, l) in d.text.split_inclusive('\n').enumerate() {
+            if n + 1 >= line {
+                break;
+            }
+            idx += l.chars().count();
+        }
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+                idx,
+            ))));
+        state.store(ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        self.status = format!("已跳到第 {line} 行");
+    }
+
+    fn do_find(&mut self, ctx: &egui::Context) {
+        let q = self.find_query.clone();
+        self.find_hits.clear();
+        self.find_idx = 0;
+        if q.is_empty() {
+            self.find_info.clear();
+            return;
+        }
+        let Some(d) = self.tabs.get(self.active) else { return };
+        self.find_hits = d
+            .text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(&q))
+            .map(|(i, _)| i + 1)
+            .collect();
+        self.find_info = if self.find_hits.is_empty() {
+            "没有匹配".into()
+        } else {
+            format!("共 {} 处", self.find_hits.len())
+        };
+        if let Some(&line) = self.find_hits.first() {
+            self.jump_to_line(ctx, line);
+        }
+    }
+
+    fn next_hit(&mut self, ctx: &egui::Context) {
+        if self.find_hits.is_empty() {
+            return;
+        }
+        self.find_idx = (self.find_idx + 1) % self.find_hits.len();
+        let line = self.find_hits[self.find_idx];
+        self.jump_to_line(ctx, line);
+        self.find_info = format!("第 {}/{} 处（第 {line} 行）", self.find_idx + 1, self.find_hits.len());
+    }
+
+    /// 字号改了立刻存进配置，下次打开还是这个大小。
+    fn save_font(&mut self) {
+        match secret::save(&self.cfg) {
+            Ok(_) => self.status = format!("字号 {}", self.cfg.font_or_default()),
+            Err(e) => self.status = format!("字号改了，但没存进配置：{e}"),
         }
     }
 
@@ -1361,6 +1439,7 @@ fn layouter_for(
     path: Option<PathBuf>,
     dark: bool,
     wrap: bool,
+    font_size: f32,
 ) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
     move |ui: &egui::Ui, text: &str, wrap_width: f32| {
         let kws = keywords_for(path.as_deref());
@@ -1371,7 +1450,7 @@ fn layouter_for(
             .map(|e| matches!(e.to_lowercase().as_str(), "py" | "ps1" | "psm1" | "sh"))
             .unwrap_or(false);
 
-        let font = egui::FontId::monospace(13.0);
+        let font = egui::FontId::monospace(font_size);
         let (color_def, color_kw, color_str, color_num, color_com) = if dark {
             (
                 egui::Color32::from_rgb(220, 223, 228),
@@ -1530,6 +1609,15 @@ impl eframe::App for App {
             self.prov_dirty = false;
         }
 
+        // 自检：设了 BIHE_FIND_DEMO 就在第一帧之后自动查一次，确认光标真的跳了。
+        if !self.find_demo_done && self.editor_id.is_some() && std::env::var("BIHE_FIND_DEMO").is_ok()
+        {
+            self.find_demo_done = true;
+            self.find_open = true;
+            self.find_query = "fn ".to_string();
+            self.do_find(ctx);
+        }
+
         let mods = ctx.input(|i| i.modifiers.command);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save();
@@ -1619,6 +1707,14 @@ impl eframe::App for App {
                 }
                 if ui.button(if self.show_run { "关闭运行" } else { "运行" }).clicked() {
                     self.show_run = !self.show_run;
+                }
+                if ui.small_button("A-").clicked() {
+                    self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
+                    self.save_font();
+                }
+                if ui.small_button("A+").clicked() {
+                    self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
+                    self.save_font();
                 }
                 if ui.button(if self.dark_mode { "浅色" } else { "深色" }).clicked() {
                     self.dark_mode = !self.dark_mode;
@@ -1810,33 +1906,26 @@ impl eframe::App for App {
         }
 
         if self.find_open {
+            let mut do_find = false;
+            let mut next = false;
+            let has_hits = !self.find_hits.is_empty();
             egui::TopBottomPanel::bottom("find").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("查找");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.find_query)
-                            .hint_text("输入后回车")
+                            .hint_text("输入后回车，光标会跳过去")
                             .desired_width(260.0),
                     );
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if ui.button("查找").clicked() || enter {
-                        let q = self.find_query.clone();
-                        if !q.is_empty() {
-                            if let Some(d) = self.tabs.get(self.active) {
-                                let hits: Vec<usize> = d
-                                    .text
-                                    .lines()
-                                    .enumerate()
-                                    .filter(|(_, l)| l.contains(&q))
-                                    .map(|(i, _)| i + 1)
-                                    .collect();
-                                self.find_info = if hits.is_empty() {
-                                    "没有匹配".into()
-                                } else {
-                                    format!("共 {} 处，第一个在第 {} 行", hits.len(), hits[0])
-                                };
-                            }
-                        }
+                        do_find = true;
+                    }
+                    if ui
+                        .add_enabled(has_hits, egui::Button::new("下一处"))
+                        .clicked()
+                    {
+                        next = true;
                     }
                     if ui.button("关闭").clicked() {
                         self.find_open = false;
@@ -1844,6 +1933,12 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new(&self.find_info).weak().small());
                 });
             });
+            if do_find {
+                self.do_find(ctx);
+            }
+            if next {
+                self.next_hit(ctx);
+            }
         }
 
         // 全项目搜索
@@ -2166,12 +2261,14 @@ impl eframe::App for App {
 
             let dark = self.dark_mode;
             let active = self.active;
+            let font_size = self.cfg.font_or_default();
             let marked: std::collections::HashSet<usize> =
                 parse_line_range_any(&self.prov_note).into_iter().collect();
             let mut sel_range: Option<(usize, usize)> = None;
+            let mut editor_id_out: Option<egui::Id> = None;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
-                let mut layouter = layouter_for(Some(d.path.clone()), dark, self.wrap_code);
+                let mut layouter = layouter_for(Some(d.path.clone()), dark, self.wrap_code, font_size);
                 egui::ScrollArea::both().show(ui, |ui| {
                     // 行号栏和编辑器放在同一个滚动区域里，滚动天然同步。
                     // 代码不自动换行（宽度无限），所以行号与内容行一一对应。
@@ -2187,7 +2284,7 @@ impl eframe::App for App {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for i in 1..=line_count {
                                 let mut t = egui::RichText::new(format!("{i:>4}"))
-                                    .font(egui::FontId::monospace(13.0))
+                                    .font(egui::FontId::monospace(font_size))
                                     .color(num_color);
                                 if marked.contains(&i) {
                                     // AI 写过的行，行号变橙，一眼看得出是哪几行。
@@ -2206,6 +2303,7 @@ impl eframe::App for App {
                         if output.response.changed() {
                             d.dirty = d.text != d.saved;
                         }
+                        editor_id_out = Some(output.response.id);
                         if let Some(r) = output.cursor_range {
                             let (a, b) = (r.primary.ccursor.index, r.secondary.ccursor.index);
                             sel_range = Some((a.min(b), a.max(b)));
@@ -2215,6 +2313,9 @@ impl eframe::App for App {
             }
             if let Some(s) = sel_range {
                 self.last_sel = Some(s);
+            }
+            if let Some(id) = editor_id_out {
+                self.editor_id = Some(id);
             }
         });
 
