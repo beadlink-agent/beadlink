@@ -725,6 +725,10 @@ impl App {
         if std::env::var("BIHE_CHECK_DEMO").is_ok() {
             app.save();
         }
+        // 自检：打开折行，看行号还对不对得上。
+        if std::env::var("BIHE_WRAP_DEMO").is_ok() {
+            app.wrap_code = true;
+        }
         app
     }
 
@@ -2669,44 +2673,12 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
                 let mut layouter = layouter_for(Some(d.path.clone()), dark, self.wrap_code, font_size);
                 egui::ScrollArea::both().show(ui, |ui| {
-                    // 行号栏和编辑器放在同一个滚动区域里，滚动天然同步。
-                    // 代码不自动换行（宽度无限），所以行号与内容行一一对应。
+                    // 行号按「显示行」画（Zed 的做法）：先留出左侧一条固定宽度的槽，
+                    // 编辑器排版出来后，照着 galley 的每个视觉行画号；折行产生的续行不编号。
                     ui.horizontal_top(|ui| {
-                        let line_count = d.text.lines().count().max(1);
-                        let num_color = if dark {
-                            egui::Color32::from_rgb(0x6a, 0x6a, 0x6e)
-                        } else {
-                            egui::Color32::from_rgb(0x9a, 0x94, 0x8a)
-                        };
-                        ui.add_space(2.0);
-                        let row_h = ui.fonts(|f| f.row_height(&egui::FontId::monospace(font_size)));
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            for i in 1..=line_count {
-                                ui.horizontal(|ui| {
-                                    // 行号左边 3 像素的来源条：AI 改过的行是橙色
-                                    let (bar, _) = ui.allocate_exact_size(
-                                        egui::vec2(3.0, row_h),
-                                        egui::Sense::hover(),
-                                    );
-                                    if marked.contains(&i) {
-                                        ui.painter().rect_filled(
-                                            bar,
-                                            0.0,
-                                            egui::Color32::from_rgb(0xd9, 0x8a, 0x3d),
-                                        );
-                                    }
-                                    let mut t = egui::RichText::new(format!("{i:>4}"))
-                                        .font(egui::FontId::monospace(font_size))
-                                        .color(num_color);
-                                    if marked.contains(&i) {
-                                        t = t.color(egui::Color32::from_rgb(0xd9, 0x8a, 0x3d));
-                                    }
-                                    ui.label(t);
-                                });
-                            }
-                        });
+                        let gutter_w = 40.0;
+                        let gutter_left = ui.cursor().min.x;
+                        ui.allocate_space(egui::vec2(gutter_w, 0.0));
                         let output = egui::TextEdit::multiline(&mut d.text)
                             .font(egui::TextStyle::Monospace)
                             .code_editor()
@@ -2735,6 +2707,48 @@ impl eframe::App for App {
                         if let Some(r) = output.cursor_range {
                             let (a, b) = (r.primary.ccursor.index, r.secondary.ccursor.index);
                             sel_range = Some((a.min(b), a.max(b)));
+                        }
+
+                        let painter = ui.painter();
+                        let num_color = if dark {
+                            egui::Color32::from_rgb(0x6a, 0x6a, 0x6e)
+                        } else {
+                            egui::Color32::from_rgb(0x9a, 0x94, 0x8a)
+                        };
+                        let orange = egui::Color32::from_rgb(0xd9, 0x8a, 0x3d);
+                        let num_font = egui::FontId::monospace(font_size);
+                        let mut idx = 0usize;
+                        let mut prev_line = 0usize;
+                        for row in output.galley.rows.iter() {
+                            let start_idx = idx;
+                            idx += row.glyphs.len() + usize::from(row.ends_with_newline);
+                            let doc_line = line_of_char(&d.text, start_idx);
+                            let top = output.galley_pos.y + row.rect.top();
+                            let h = row.rect.height();
+                            if marked.contains(&doc_line) {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(gutter_left, top),
+                                        egui::vec2(3.0, h),
+                                    ),
+                                    0.0,
+                                    orange,
+                                );
+                            }
+                            if doc_line != prev_line {
+                                painter.text(
+                                    egui::pos2(gutter_left + gutter_w - 4.0, top + h / 2.0),
+                                    egui::Align2::RIGHT_CENTER,
+                                    doc_line.to_string(),
+                                    num_font.clone(),
+                                    if marked.contains(&doc_line) {
+                                        orange
+                                    } else {
+                                        num_color
+                                    },
+                                );
+                                prev_line = doc_line;
+                            }
                         }
                     });
                 });
