@@ -667,6 +667,8 @@ struct App {
     tree_w: f32,
     /// 文件树的筛选词：打字即过滤
     tree_filter: String,
+    /// 整个文件栏是否收起
+    tree_collapsed: bool,
     dark_visuals: Option<egui::Visuals>,
     light_visuals: Option<egui::Visuals>,
     dark_mode: bool,
@@ -1117,6 +1119,7 @@ impl App {
             brand_tex: None,
             tree_w: 370.0,
             tree_filter: String::new(),
+            tree_collapsed: false,
         };
         // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
         app.brand_tex = Some(cc.egui_ctx.load_texture(
@@ -2571,6 +2574,10 @@ impl eframe::App for App {
                         ..SearchState::default()
                     };
                 }
+                if icon_button(ui, if self.tree_collapsed { "\u{E76C}" } else { "\u{E76B}" }, if self.tree_collapsed { "展开文件栏" } else { "收起文件栏" }).clicked() {
+                    self.tree_collapsed = !self.tree_collapsed;
+                    ctx.request_repaint();
+                }
                 if icon_button(ui, "\u{E8FD}", "当前文件大纲").clicked() {
                     self.outline = !self.outline;
                     if self.outline {
@@ -3209,7 +3216,27 @@ impl eframe::App for App {
             }
         }
 
-        // 左侧文件树
+        // 左侧文件树（可整体收起：收起时只留一条窄边，点一下展开）
+        if self.tree_collapsed {
+            egui::SidePanel::left("tree_stub")
+                .resizable(false)
+                .exact_width(26.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("\u{E76C}").size(14.0))
+                                .frame(false)
+                                .min_size(egui::vec2(20.0, 28.0)),
+                        )
+                        .on_hover_text("展开文件栏")
+                        .clicked()
+                    {
+                        self.tree_collapsed = false;
+                        ctx.request_repaint();
+                    }
+                });
+        } else {
         egui::SidePanel::left("tree")
             // 宽度固定，不跟内容走。滚轮不再参与调宽——它归列表。
             .resizable(false)
@@ -3288,17 +3315,30 @@ impl eframe::App for App {
                         let text_w = (row_w - indent - 8.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            // 层级引导线：每往里一层画一条竖线
+                            // 层级引导线：每往里一层一条竖线，最后一级收成拐角，
+                            // 像资源管理器那样指到这一行上。
                             let cur = ui.cursor();
                             let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                            let top = cur.top();
-                            let bottom = top + row_h;
+                            let top = cur.top() - 2.0;              // 往上多画一点，与上一行接上
+                            let bottom = cur.top() + row_h + 2.0;
+                            let mid = cur.top() + row_h / 2.0;
                             for lvl in 0..depth {
-                                let x = cur.left() + 4.0 + lvl as f32 * 12.0 + 5.0;
-                                painter.add(egui::Shape::line_segment(
-                                    [egui::pos2(x, top), egui::pos2(x, bottom)],
-                                    egui::Stroke::new(1.5, guide),
-                                ));
+                                let x = cur.left() + 6.0 + lvl as f32 * 12.0;
+                                if lvl + 1 == depth {
+                                    painter.add(egui::Shape::line(
+                                        vec![
+                                            egui::pos2(x, top),
+                                            egui::pos2(x, mid),
+                                            egui::pos2(x + 6.0, mid),
+                                        ],
+                                        egui::Stroke::new(1.2, guide),
+                                    ));
+                                } else {
+                                    painter.add(egui::Shape::line_segment(
+                                        [egui::pos2(x, top), egui::pos2(x, bottom)],
+                                        egui::Stroke::new(1.2, guide),
+                                    ));
+                                }
                             }
                             ui.add_space(indent);
                             let name_font = egui::FontId::proportional(13.0);
@@ -3410,6 +3450,7 @@ impl eframe::App for App {
                     ctx.request_repaint();
                 }
             });
+        }
 
         // 编辑区（含标签页）
         egui::CentralPanel::default().show(ctx, |ui| {
