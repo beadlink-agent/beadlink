@@ -712,6 +712,26 @@ impl App {
         dark.widgets.active.fg_stroke = egui::Stroke::new(1.0, accent);
         dark.widgets.open.bg_fill = panel2;
         dark.widgets.open.bg_stroke = egui::Stroke::new(1.0, border);
+        // 圆角克制：控件 4、浮层 6。代码工具的边角该是方的，只把尖角磨掉一点点。
+        let r4 = egui::Rounding::same(4.0);
+        let r6 = egui::Rounding::same(6.0);
+        dark.widgets.noninteractive.rounding = r4;
+        dark.widgets.inactive.rounding = r4;
+        dark.widgets.hovered.rounding = r4;
+        dark.widgets.active.rounding = r4;
+        dark.widgets.open.rounding = r4;
+        dark.window_rounding = r6;
+        dark.menu_rounding = r6;
+        dark.window_stroke = egui::Stroke::new(1.0, border);
+        // 阴影只留一层很浅的，用来把浮层跟底分开，不拿它当装饰
+        let soft = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 2.0),
+            blur: 8.0,
+            spread: 0.0,
+            color: egui::Color32::from_black_alpha(60),
+        };
+        dark.popup_shadow = soft;
+        dark.window_shadow = soft;
         cc.egui_ctx.set_visuals(dark.clone());
 
         // 字号阶梯与间距按规范：26/19/15/14/13/12，间距 4/8/13/21/34 那一档。
