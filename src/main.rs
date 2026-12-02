@@ -3046,6 +3046,11 @@ impl eframe::App for App {
                 let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
                 // 只渲染看得见的那几行：几千个文件的项目不该每帧铺几千个标签
                 let row_h = 22.0;
+                let guide = if self.dark_mode {
+                    egui::Color32::from_rgb(0x5a, 0x63, 0x73)
+                } else {
+                    egui::Color32::from_rgb(0xc8, 0xbe, 0xae)
+                };
                 let mut pick: Option<PathBuf> = None;
                 egui::ScrollArea::vertical().show_rows(ui, row_h, files.len(), |ui, range| {
                     for i in range {
@@ -3057,6 +3062,18 @@ impl eframe::App for App {
                         let selected = active_path.as_deref() == Some(p.as_path());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
+                            // 层级引导线：每往里一层画一条竖线，用来看清这个文件属于哪一层
+                            let cur = ui.cursor();
+                            let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                            let top = cur.top();
+                            let bottom = top + row_h;
+                            for lvl in 0..depth {
+                                let x = cur.left() + 4.0 + lvl as f32 * 12.0 + 5.0;
+                                painter.add(egui::Shape::line_segment(
+                                    [egui::pos2(x, top), egui::pos2(x, bottom)],
+                                    egui::Stroke::new(1.5, guide),
+                                ));
+                            }
                             ui.add_space(4.0 + depth as f32 * 12.0);
                             ui.label(
                                 egui::RichText::new("\u{E7C3}")
