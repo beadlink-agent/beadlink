@@ -2376,19 +2376,30 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(8.0, 4.0)),
             )
             .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // 品牌名兼做拖动区；双击切最大化
-                let brand = ui.add(
-                    egui::Label::new(egui::RichText::new("璧合").strong().size(15.0))
-                        .sense(egui::Sense::click_and_drag()),
-                );
-                if brand.drag_started() {
+            // 无边框窗口的拖动要自己实现：整条顶栏先铺一层拖动感应区，
+            // 按钮在这之后添加，位置重叠时 egui 让后加的控件优先，按钮照旧可点。
+            let bar = ui.interact(
+                ui.max_rect(),
+                ui.id().with("topbar_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if bar.drag_started() {
+                let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if maxed {
+                    // 最大化时先把窗口还原；本帧不发拖动，松手再拖一次即可移动
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                } else {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if brand.double_clicked() {
-                    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
-                }
+            }
+            if bar.double_clicked() {
+                let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(
+                    egui::RichText::new("璧合").strong().size(15.0),
+                ));
                 ui.add_space(12.0);
 
                 // 文件
