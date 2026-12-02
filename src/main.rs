@@ -80,6 +80,21 @@ struct SearchState {
     info: String,
 }
 
+struct MapEntry {
+    path: PathBuf,
+    line: usize,
+    name: String,
+}
+
+/// 项目地图的状态。与「当前文件大纲」共用同一套识别口径，但范围是全项目，
+/// 所以界面上必须分开写，两个数字口径不同。
+#[derive(Default)]
+struct MapState {
+    open: bool,
+    entries: Vec<MapEntry>,
+    info: String,
+}
+
 #[derive(Default)]
 struct FileDialog {
     open: bool,
@@ -119,6 +134,7 @@ struct App {
     find_info: String,
 
     outline: bool,
+    map: MapState,
 
     dialog: FileDialog,
     confirm_delete: Option<PathBuf>,
@@ -175,6 +191,7 @@ impl App {
             find_query: String::new(),
             find_info: String::new(),
             outline: false,
+            map: MapState::default(),
             dialog: FileDialog::default(),
             confirm_delete: None,
             search: SearchState::default(),
@@ -188,6 +205,14 @@ impl App {
             let (hits, info) = search_project(&app.files, "fn ");
             app.search.hits = hits;
             app.search.info = info;
+        }
+        if std::env::var("BIHE_MAP_DEMO").is_ok() {
+            let (entries, info) = build_map(&app.files);
+            app.map = MapState {
+                open: true,
+                entries,
+                info,
+            };
         }
         match open_file {
             Some(f) => app.open(PathBuf::from(f)),
@@ -256,38 +281,7 @@ impl App {
 
     fn outline_lines(&self) -> Vec<(usize, String)> {
         let Some(d) = self.tabs.get(self.active) else { return Vec::new() };
-        let ext = d
-            .path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let mut out = Vec::new();
-        for (i, line) in d.text.lines().enumerate() {
-            let t = line.trim_start();
-            let hit = match ext.as_str() {
-                "rs" => t.starts_with("fn ")
-                    || t.starts_with("pub fn ")
-                    || t.starts_with("pub async fn ")
-                    || t.starts_with("struct ")
-                    || t.starts_with("pub struct ")
-                    || t.starts_with("enum ")
-                    || t.starts_with("impl ")
-                    || t.starts_with("trait "),
-                "py" => t.starts_with("def ") || t.starts_with("class "),
-                "ps1" | "psm1" => t.to_lowercase().starts_with("function "),
-                "js" | "ts" | "mjs" => {
-                    t.starts_with("function ") || t.starts_with("class ") || t.starts_with("export ")
-                }
-                "java" => t.contains("class ") || t.contains("interface ") || t.contains("void "),
-                _ => false,
-            };
-            if hit {
-                let name: String = t.chars().take(60).collect();
-                out.push((i + 1, name));
-            }
-        }
-        out
+        outline_of(&d.path, &d.text)
     }
 
     fn create_file(&mut self, name: &str) {
@@ -356,8 +350,86 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn is_code_file(p: &Path) -> bool {
-    matches!(
+/// 从一个文件里认出函数与类。当前文件大纲和项目地图共用这一套口径，
+/// 免得同一个词在两处判断不一样，让人对着两个数字犯疑。
+fn outline_of(path: &Path, text: &str) -> Vec<(usize, String)> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let t = line.trim_start();
+        let hit = match ext.as_str() {
+            "rs" => {
+                t.starts_with("fn ")
+                    || t.starts_with("pub fn ")
+                    || t.starts_with("pub async fn ")
+                    || t.starts_with("struct ")
+                    || t.starts_with("pub struct ")
+                    || t.starts_with("enum ")
+                    || t.starts_with("impl ")
+                    || t.starts_with("trait ")
+            }
+            "py" => t.starts_with("def ") || t.starts_with("class "),
+            "ps1" | "psm1" => t.to_lowercase().starts_with("function "),
+            "js" | "ts" | "mjs" => {
+                t.starts_with("function ") || t.starts_with("class ") || t.starts_with("export ")
+            }
+            "java" => t.contains("class ") || t.contains("interface ") || t.contains("void "),
+            _ => false,
+        };
+        if hit {
+            let name: String = t.chars().take(60).collect();
+            out.push((i + 1, name));
+        }
+    }
+    out
+}
+
+/// 扫全项目建一张函数与类的清单。只认代码文件，同样有 2 秒 / 3000 文件 / 1 MB 的预算，
+/// 到上限就停并说明不全。
+fn build_map(files: &[PathBuf]) -> (Vec<MapEntry>, String) {
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(2);
+    const MAX_FILES: usize = 3000;
+    const MAX_BYTES: u64 = 1024 * 1024;
+
+    let mut entries: Vec<MapEntry> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+
+    let mut order: Vec<&PathBuf> = files.iter().filter(|p| is_code_file(p)).collect();
+    order.sort();
+    for p in order {
+        if scanned >= MAX_FILES || started.elapsed() > budget {
+            truncated = true;
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(p) else { continue };
+        if meta.len() > MAX_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(p) else { continue };
+        scanned += 1;
+        for (line, name) in outline_of(p, &text) {
+            entries.push(MapEntry {
+                path: p.clone(),
+                line,
+                name,
+            });
+        }
+    }
+
+    let mut info = format!("{scanned} 个代码文件，{} 项（函数与类）", entries.len());
+    if truncated {
+        info.push_str("；到上限就停了，可能不全");
+    }
+    (entries, info)
+}
+
+fn is_code_file(p: &Path) -> bool {    matches!(
         p.extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
@@ -694,6 +766,25 @@ impl eframe::App for App {
                 }
                 if ui.button(if self.outline { "关闭大纲" } else { "大纲" }).clicked() {
                     self.outline = !self.outline;
+                    if self.outline {
+                        self.map.open = false;
+                    }
+                }
+                if ui
+                    .button(if self.map.open { "关闭项目地图" } else { "项目地图" })
+                    .clicked()
+                {
+                    if self.map.open {
+                        self.map.open = false;
+                    } else {
+                        let (entries, info) = build_map(&self.files);
+                        self.map = MapState {
+                            open: true,
+                            entries,
+                            info,
+                        };
+                        self.outline = false;
+                    }
                 }
                 if ui.button(if self.show_run { "关闭运行" } else { "运行" }).clicked() {
                     self.show_run = !self.show_run;
@@ -915,6 +1006,55 @@ impl eframe::App for App {
                         }
                     });
                 });
+        }
+
+        // 项目地图（全项目）
+        if self.map.open {
+            let mut pick: Option<(PathBuf, usize)> = None;
+            let mut rebuild = false;
+            egui::SidePanel::right("map")
+                .resizable(true)
+                .default_width(320.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("项目地图（全项目）");
+                        if ui.button("重扫").clicked() {
+                            rebuild = true;
+                        }
+                    });
+                    ui.label(egui::RichText::new(&self.map.info).weak().small());
+                    ui.separator();
+                    let root = self.root.clone();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for e in &self.map.entries {
+                            let rel = e
+                                .path
+                                .strip_prefix(&root)
+                                .unwrap_or(&e.path)
+                                .display()
+                                .to_string();
+                            let label = format!("{rel}:{}  {}", e.line, e.name);
+                            if ui
+                                .selectable_label(false, egui::RichText::new(label).small())
+                                .clicked()
+                            {
+                                pick = Some((e.path.clone(), e.line));
+                            }
+                        }
+                    });
+                });
+            if rebuild {
+                let (entries, info) = build_map(&self.files);
+                self.map = MapState {
+                    open: true,
+                    entries,
+                    info,
+                };
+            }
+            if let Some((p, line)) = pick {
+                self.open(p);
+                self.status = format!("项目地图：第 {line} 行");
+            }
         }
 
         // 左侧文件树
@@ -1141,6 +1281,19 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_finds_functions_and_skips_docs() {
+        let dir = tmpdir("map");
+        std::fs::write(dir.join("a.rs"), "fn one() {}\nstruct Two;\n").unwrap();
+        std::fs::write(dir.join("b.py"), "def three():\n    pass\n").unwrap();
+        std::fs::write(dir.join("c.md"), "# fn fake\n").unwrap();
+        let files = vec![dir.join("a.rs"), dir.join("b.py"), dir.join("c.md")];
+        let (entries, info) = build_map(&files);
+        assert_eq!(entries.len(), 3, "只算代码文件里的定义，md 里的不算");
+        assert!(info.contains("2 个代码文件"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
