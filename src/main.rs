@@ -295,6 +295,12 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // 这是窗口程序，没有控制台：崩了也必须留下痕迹，否则「打不开」只能靠猜。
+    std::panic::set_hook(Box::new(|info| {
+        let path = std::env::temp_dir().join("bihe-panic.log");
+        let _ = std::fs::write(path, format!("{info}\n"));
+    }));
+
     let root = argv
         .get(1)
         .map(PathBuf::from)
