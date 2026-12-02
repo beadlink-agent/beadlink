@@ -485,7 +485,10 @@ struct App {
     find_demo_done: bool,
     /// 右键菜单弹出的位置与它指向的行
     ctx_menu: Option<(egui::Pos2, usize)>,
+    /// 右键时要作用的行范围（有选中就用选中的范围，否则就是那一行）
+    ctx_range: Option<(usize, usize)>,
     ctx_demo_done: bool,
+    sel_demo_done: bool,
 
     outline: bool,
     map: MapState,
@@ -703,8 +706,9 @@ impl App {
         dark.extreme_bg_color = bg;
         dark.override_text_color = Some(fg);
         dark.hyperlink_color = accent;
-        dark.selection.bg_fill = accent.gamma_multiply(0.25);
-        dark.selection.stroke = egui::Stroke::new(1.0, accent);
+        // 选区要看得见：半透明蓝压在深底上会糊掉，这里给一个实色底 + 亮边框
+        dark.selection.bg_fill = egui::Color32::from_rgb(0x2c, 0x4a, 0x7c);
+        dark.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8f, 0xb8, 0xff));
         dark.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
         dark.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, fg);
         dark.widgets.inactive.bg_fill = panel2;
@@ -806,7 +810,9 @@ impl App {
             editor_id: None,
             find_demo_done: false,
             ctx_menu: None,
+            ctx_range: None,
             ctx_demo_done: false,
+            sel_demo_done: false,
             outline: false,
             map: MapState::default(),
             dialog: FileDialog::default(),
@@ -2093,10 +2099,41 @@ impl eframe::App for App {
             self.prov_dirty = false;
         }
 
+        // 自检：设了 BIHE_SEL_DEMO 就选中第 10–14 行，确认选区高亮看得见。
+        if !self.sel_demo_done
+            && self.editor_id.is_some()
+            && std::env::var("BIHE_SEL_DEMO").is_ok()
+        {
+            self.sel_demo_done = true;
+            if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get(self.active)) {
+                let mut idx = 0usize;
+                let (mut a, mut b) = (0usize, 0usize);
+                for (n, l) in d.text.split_inclusive('\n').enumerate() {
+                    if n + 1 == 10 {
+                        a = idx;
+                    }
+                    if n + 1 == 15 {
+                        b = idx;
+                        break;
+                    }
+                    idx += l.chars().count();
+                }
+                let mut state =
+                    egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(a),
+                    egui::text::CCursor::new(b),
+                )));
+                state.store(ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+
         // 自检：设了 BIHE_CTX_DEMO 就假装在编辑器里右键了一次，确认菜单画得对。
         if !self.ctx_demo_done && std::env::var("BIHE_CTX_DEMO").is_ok() {
             self.ctx_demo_done = true;
             self.ctx_menu = Some((egui::Pos2::new(460.0, 340.0), 21));
+            self.ctx_range = Some((12, 16));
         }
 
         // 自检：设了 BIHE_FIND_DEMO 就在第一帧之后自动查一次，确认光标真的跳了。
@@ -2925,7 +2962,8 @@ impl eframe::App for App {
                 parse_line_range_any(&self.prov_note).into_iter().collect();
             let mut sel_range: Option<(usize, usize)> = None;
             let mut editor_id_out: Option<egui::Id> = None;
-            let mut menu_at: Option<(egui::Pos2, usize)> = None;
+            let mut menu_at: Option<(egui::Pos2, usize, (usize, usize))> = None;
+            let prev_sel = self.last_sel;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
                 let mut layouter = layouter_for(
@@ -2982,8 +3020,20 @@ impl eframe::App for App {
                         }) {
                             if output.response.rect.contains(pos) {
                                 let c = output.galley.cursor_from_pos(pos - output.galley_pos);
-                                let line = line_of_char(&d.text, c.ccursor.index);
-                                menu_at = Some((pos, line));
+                                let click_line = line_of_char(&d.text, c.ccursor.index);
+                                // 右键会把光标挪到点击处、选区就没了；所以用上一帧的选区判断：
+                                // 点在选区内就整段处理，点在选区外就只处理这一行。
+                                let mut range = (click_line, click_line);
+                                if let Some((a, b)) = prev_sel {
+                                    if b > a {
+                                        let f = line_of_char(&d.text, a);
+                                        let t = line_of_char(&d.text, b);
+                                        if click_line >= f && click_line <= t {
+                                            range = (f, t);
+                                        }
+                                    }
+                                }
+                                menu_at = Some((pos, click_line, range));
                             }
                         }
                         if let Some(r) = output.cursor_range {
@@ -3050,8 +3100,9 @@ impl eframe::App for App {
             if let Some(id) = editor_id_out {
                 self.editor_id = Some(id);
             }
-            if let Some(m) = menu_at {
-                self.ctx_menu = Some(m);
+            if let Some((p, l, r)) = menu_at {
+                self.ctx_menu = Some((p, l));
+                self.ctx_range = Some(r);
             }
         });
 
@@ -3242,35 +3293,56 @@ impl eframe::App for App {
             }
         }
 
-        // 编辑器右键菜单：解释 / 补注释 / 修改这一行
+        // 编辑器右键菜单：作用范围是「有选中就整段、没选中就这一行」
         if let Some((pos, line)) = self.ctx_menu {
+            let (from, to) = self.ctx_range.unwrap_or((line, line));
             let mut act: Option<AiTask> = None;
             let mut close = false;
             let area = egui::Area::new(egui::Id::new("editor_ctx"))
                 .fixed_pos(pos)
+                .constrain(true)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(150.0);
-                        ui.label(egui::RichText::new(format!("第 {line} 行")).small().weak());
-                        if ui.button("解释这段").clicked() {
-                            act = Some(AiTask::Explain);
-                        }
-                        if ui.button("补注释").clicked() {
-                            act = Some(AiTask::Annotate);
-                        }
-                        if ui.button("修改这段…").clicked() {
-                            act = Some(AiTask::Edit);
+                        ui.set_min_width(210.0);
+                        let title = if from == to {
+                            format!("第 {from} 行")
+                        } else {
+                            format!("第 {from}–{to} 行（{} 行）", to - from + 1)
+                        };
+                        ui.label(egui::RichText::new(title).small().weak());
+                        ui.separator();
+                        let items: [(&str, &str, AiTask); 3] = [
+                            ("解释这段", "说明这段在做什么、关键在哪", AiTask::Explain),
+                            ("补注释", "补中文注释，不改逻辑", AiTask::Annotate),
+                            ("修改这段…", "写清要求，只给改好的代码", AiTask::Edit),
+                        ];
+                        for (label, tip, task) in items {
+                            if ui
+                                .add_sized(
+                                    egui::vec2(210.0, 28.0),
+                                    egui::Button::new(egui::RichText::new(label).size(13.0))
+                                        .frame(false),
+                                )
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                act = Some(task);
+                            }
                         }
                     });
                 });
-            let clicked_outside = ctx.input(|i| i.pointer.primary_clicked())
-                && !area.response.contains_pointer();
+            let clicked_outside =
+                ctx.input(|i| i.pointer.primary_clicked()) && !area.response.contains_pointer();
             let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             if let Some(task) = act {
                 self.ai_open = true;
                 self.ai_task = task;
-                self.ai_lines = line.to_string();
+                self.ai_lines = if from == to {
+                    from.to_string()
+                } else {
+                    format!("{from}-{to}")
+                };
                 self.map.open = false;
                 self.outline = false;
                 self.start_ai(ctx);
@@ -3278,6 +3350,7 @@ impl eframe::App for App {
             }
             if close || clicked_outside || esc {
                 self.ctx_menu = None;
+                self.ctx_range = None;
             }
         }
     }
