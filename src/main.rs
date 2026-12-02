@@ -151,6 +151,67 @@ struct CheckResult {
     ok: bool,
     cmd: String,
     output: String,
+    /// 从输出里认出「第几行出了什么」，点一下能跳过去
+    items: Vec<(usize, String)>,
+}
+
+/// 从检查命令的输出里找出「第几行、什么毛病」。
+/// 只认三种常见写法：Python 的 `File "x.py", line 12`、node 的 `x.js:12:5`、
+/// cargo 的 `--> src/x.rs:12:5`。认不出就留空，绝不硬凑行号。
+fn parse_diagnostics(output: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut pending_msg = String::new();
+
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("error") || t.starts_with("warning") || t.starts_with("错误") {
+            pending_msg = t.chars().take(160).collect();
+        }
+
+        // cargo: --> src/main.rs:12:5
+        if let Some(rest) = t.strip_prefix("-->") {
+            if let Some((n, _)) = split_line_col(rest.trim()) {
+                out.push((n, pending_msg.clone()));
+                pending_msg.clear();
+                continue;
+            }
+        }
+
+        // python: File "x.py", line 12
+        if t.starts_with("File \"") {
+            if let Some(idx) = t.find(", line ") {
+                if let Ok(n) = t[idx + 7..].trim().parse::<usize>() {
+                    out.push((n, String::new()));
+                    continue;
+                }
+            }
+        }
+
+        // node: /path/x.js:12:5 或 x.js:12
+        if t.contains(".js:") || t.contains(".ts:") || t.contains(".mjs:") {
+            if let Some((n, _)) = split_line_col(t) {
+                out.push((n, String::new()));
+            }
+        }
+    }
+    // 同一条消息后面紧跟的行号已经配上；没配到消息的留空。
+    out.dedup_by(|a, b| a.0 == b.0);
+    out.truncate(200);
+    out
+}
+
+/// 从 `x.rs:12:5` / `x.js:12` 里取出行号。有列号时返回 (行, 列)，没有就是 (行, 0)。
+fn split_line_col(s: &str) -> Option<(usize, usize)> {
+    let mut parts = s.rsplitn(3, ':');
+    let last = parts.next()?.trim();
+    let mid = parts.next();
+    let n: usize = last.parse().ok()?;
+    if let Some(m) = mid {
+        if let Ok(line) = m.trim().parse::<usize>() {
+            return Some((line, n));
+        }
+    }
+    Some((n, 0))
 }
 
 struct Doc {
@@ -659,6 +720,10 @@ impl App {
                     app.open(first);
                 }
             }
+        }
+        // 自检：打开文件之后再跑一次保存+检查，看问题面板能不能列出毛病。
+        if std::env::var("BIHE_CHECK_DEMO").is_ok() {
+            app.save();
         }
         app
     }
@@ -1484,7 +1549,8 @@ fn classify_cmd(cmd: &str) -> (Risk, String) {
     (worst, reason)
 }
 
-fn run_check(path: &Path) -> CheckResult {    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+fn run_check(path: &Path) -> CheckResult {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
     let file = path.to_string_lossy().to_string();
 
     let (cmd, args): (String, Vec<String>) = match ext.as_str() {
@@ -1504,6 +1570,7 @@ fn run_check(path: &Path) -> CheckResult {    let ext = path.extension().and_the
                 ok: false,
                 cmd: String::new(),
                 output: "这种后缀没有对应的检查命令，无法验证。".into(),
+                items: Vec::new(),
             }
         }
     };
@@ -1519,11 +1586,13 @@ fn run_check(path: &Path) -> CheckResult {    let ext = path.extension().and_the
         Ok(o) => {
             let mut out = String::from_utf8_lossy(&o.stdout).to_string();
             out.push_str(&String::from_utf8_lossy(&o.stderr));
+            let items = parse_diagnostics(&out);
             CheckResult {
                 ran: true,
                 ok: o.status.success(),
                 cmd: format!("{} {}", cmd, args.join(" ")),
                 output: out.trim().to_string(),
+                items,
             }
         }
         Err(e) => CheckResult {
@@ -1531,6 +1600,7 @@ fn run_check(path: &Path) -> CheckResult {    let ext = path.extension().and_the
             ok: false,
             cmd,
             output: format!("跑不起来：{e}"),
+            items: Vec::new(),
         },
     }
 }
@@ -1916,9 +1986,10 @@ impl eframe::App for App {
         });
 
         if self.check.ran || !self.check.output.is_empty() {
+            let mut jump: Option<usize> = None;
             egui::TopBottomPanel::bottom("check")
                 .resizable(true)
-                .default_height(110.0)
+                .default_height(140.0)
                 .show(ctx, |ui| {
                     let head = if !self.check.ran {
                         "未执行检查"
@@ -1927,12 +1998,47 @@ impl eframe::App for App {
                     } else {
                         "检查未通过"
                     };
-                    ui.label(egui::RichText::new(head).strong());
-                    ui.label(egui::RichText::new(&self.check.cmd).weak().small());
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(egui::RichText::new(&self.check.output).monospace().small());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(head).strong());
+                        ui.label(egui::RichText::new(&self.check.cmd).weak().small());
+                        if !self.check.items.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("{} 处，点一行跳过去", self.check.items.len()))
+                                    .weak()
+                                    .small(),
+                            );
+                        }
                     });
+                    if !self.check.items.is_empty() {
+                        egui::ScrollArea::vertical().max_height(96.0).show(ui, |ui| {
+                            for (line, msg) in &self.check.items {
+                                let label = if msg.is_empty() {
+                                    format!("第 {line} 行")
+                                } else {
+                                    format!("第 {line} 行 · {msg}")
+                                };
+                                if ui
+                                    .selectable_label(false, egui::RichText::new(label).small())
+                                    .clicked()
+                                {
+                                    jump = Some(*line);
+                                }
+                            }
+                        });
+                    }
+                    egui::CollapsingHeader::new("原始输出")
+                        .id_source("check_raw")
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&self.check.output).monospace().small(),
+                                );
+                            });
+                        });
                 });
+            if let Some(line) = jump {
+                self.jump_to_line(ctx, line);
+            }
         }
 
         if self.show_run {
@@ -2790,6 +2896,22 @@ mod tests {
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_check_output_into_lines() {
+        let py = "Traceback (most recent call last):\n  File \"C:\\x\\a.py\", line 3\n    def foo(\n";
+        assert_eq!(parse_diagnostics(py)[0].0, 3);
+
+        let cargo = "error[E0308]: mismatched types\n --> src/main.rs:12:5\n  |\n";
+        let d = parse_diagnostics(cargo);
+        assert_eq!(d[0].0, 12);
+        assert!(d[0].1.contains("mismatched"), "消息要跟着行号走");
+
+        let node = "C:\\x\\a.js:7\n  bad token\n";
+        assert_eq!(parse_diagnostics(node)[0].0, 7);
+
+        assert!(parse_diagnostics("all good here").is_empty(), "没问题就返回空，不硬凑");
     }
 
     #[test]
