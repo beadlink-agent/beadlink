@@ -654,12 +654,59 @@ impl App {
         }
         cc.egui_ctx.set_fonts(fonts);
 
+        // 深色主题按 docs\界面规范落地.md 的色板：底 #1a1d23、面板 #22262e、
+        // 边框 #333842、正文 #e6e9ee、次文字 #9aa3b2、主色 #4f8cff。
+        // 橙色 #d98a3d 只用于「AI 改过」这个语义，不当强调色用。
         let mut dark = egui::Visuals::dark();
-        dark.panel_fill = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
-        dark.window_fill = egui::Color32::from_rgb(0x25, 0x27, 0x2b);
-        dark.extreme_bg_color = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
-        dark.selection.bg_fill = egui::Color32::from_rgb(0x33, 0x37, 0x3f);
+        let bg = egui::Color32::from_rgb(0x1a, 0x1d, 0x23);
+        let panel = egui::Color32::from_rgb(0x22, 0x26, 0x2e);
+        let panel2 = egui::Color32::from_rgb(0x2a, 0x2f, 0x38);
+        let border = egui::Color32::from_rgb(0x33, 0x38, 0x42);
+        let fg = egui::Color32::from_rgb(0xe6, 0xe9, 0xee);
+        let fg2 = egui::Color32::from_rgb(0x9a, 0xa3, 0xb2);
+        let accent = egui::Color32::from_rgb(0x4f, 0x8c, 0xff);
+        dark.panel_fill = bg;
+        dark.window_fill = panel;
+        dark.faint_bg_color = panel2;
+        dark.extreme_bg_color = bg;
+        dark.override_text_color = Some(fg);
+        dark.hyperlink_color = accent;
+        dark.selection.bg_fill = accent.gamma_multiply(0.25);
+        dark.selection.stroke = egui::Stroke::new(1.0, accent);
+        dark.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+        dark.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, fg);
+        dark.widgets.inactive.bg_fill = panel2;
+        dark.widgets.inactive.weak_bg_fill = panel2;
+        dark.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+        dark.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, fg2);
+        dark.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x34, 0x3a, 0x45);
+        dark.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x34, 0x3a, 0x45);
+        dark.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x44, 0x4b, 0x58));
+        dark.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, fg);
+        dark.widgets.active.bg_fill = accent.gamma_multiply(0.25);
+        dark.widgets.active.weak_bg_fill = accent.gamma_multiply(0.25);
+        dark.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+        dark.widgets.active.fg_stroke = egui::Stroke::new(1.0, accent);
+        dark.widgets.open.bg_fill = panel2;
+        dark.widgets.open.bg_stroke = egui::Stroke::new(1.0, border);
         cc.egui_ctx.set_visuals(dark.clone());
+
+        // 字号阶梯与间距按规范：26/19/15/14/13/12，间距 4/8/13/21/34 那一档。
+        let mut style = (*cc.egui_ctx.style()).clone();
+        use egui::{FontFamily::Proportional, FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(26.0, Proportional)),
+            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Small, FontId::new(12.0, Proportional)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.spacing.interact_size.y = 24.0;
+        cc.egui_ctx.set_style(style);
 
         let mut light = egui::Visuals::light();
         light.panel_fill = egui::Color32::from_rgb(0xf7, 0xf4, 0xef);
@@ -2521,7 +2568,7 @@ impl eframe::App for App {
             let mut apply_idx: Option<usize> = None;
             egui::SidePanel::right("ai")
                 .resizable(true)
-                .default_width(430.0)
+                .default_width(440.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("AI");
@@ -2692,7 +2739,7 @@ impl eframe::App for App {
         // 左侧文件树
         egui::SidePanel::left("tree")
             .resizable(true)
-            .default_width(270.0)
+            .default_width(288.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("文件");
@@ -2812,7 +2859,7 @@ impl eframe::App for App {
 
                         let painter = ui.painter();
                         let num_color = if dark {
-                            egui::Color32::from_rgb(0x6a, 0x6a, 0x6e)
+                            egui::Color32::from_rgb(0x6b, 0x73, 0x82)
                         } else {
                             egui::Color32::from_rgb(0x9a, 0x94, 0x8a)
                         };
