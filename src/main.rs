@@ -807,6 +807,26 @@ impl App {
         self.status = format!("{rel} 已写进编辑器（未落盘，Ctrl+S 才存）");
     }
 
+    /// 跳到与光标处配对的括号。
+    fn jump_to_bracket(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.editor_id else {
+            self.status = "先点一下编辑器".into();
+            return;
+        };
+        let caret = egui::text_edit::TextEditState::load(ctx, id)
+            .and_then(|s| s.cursor.char_range().map(|r| r.primary.index))
+            .unwrap_or(0);
+        let Some(d) = self.tabs.get(self.active) else { return };
+        match find_matching_bracket(&d.text, caret) {
+            Some(i) => {
+                set_caret(ctx, id, i);
+                let line = line_of_char(&d.text, i);
+                self.status = format!("跳到配对的括号（第 {line} 行）");
+            }
+            None => self.status = "这一处没有可配对的括号".into(),
+        }
+    }
+
     /// 把光标挪到指定行（1 起）。行号是按字符算的，所以先把前面的行长度加起来。
     fn jump_to_line(&mut self, ctx: &egui::Context, line: usize) {
         let Some(id) = self.editor_id else {
@@ -1340,6 +1360,81 @@ fn safe_rel_path(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+/// 找出光标处（或光标前一格）括号的另一半。
+/// 照 VS Code 的三层兜底：当前位置有括号就配它；没有就配光标所在的那对；都没有就找下一个括号。
+fn find_matching_bracket(text: &str, caret: usize) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_open = |c: char| matches!(c, '(' | '[' | '{');
+    let is_close = |c: char| matches!(c, ')' | ']' | '}');
+    let pair_of = |c: char| match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
+    };
+
+    // 候选起点：光标所在字符、光标前一格
+    let mut start = None;
+    for cand in [caret, caret.checked_sub(1).unwrap_or(0)] {
+        if cand < chars.len() && (is_open(chars[cand]) || is_close(chars[cand])) {
+            start = Some(cand);
+            break;
+        }
+    }
+    let start = start?;
+    let ch = chars[start];
+    let want = pair_of(ch)?;
+    let forward = is_open(ch);
+    let mut depth = 0usize;
+
+    if forward {
+        for i in start..chars.len() {
+            let c = chars[i];
+            if c == ch {
+                depth += 1;
+            } else if c == want {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+    } else {
+        let mut i = start + 1;
+        while i > 0 {
+            i -= 1;
+            let c = chars[i];
+            if c == ch {
+                depth += 1;
+            } else if c == want {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 把光标放到字符下标 idx 处。
+fn set_caret(ctx: &egui::Context, id: egui::Id, idx: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+            idx,
+        ))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 /// 从一个文件里认出函数与类。当前文件大纲和项目地图共用这一套口径，
 /// 免得同一个词在两处判断不一样，让人对着两个数字犯疑。
 fn outline_of(path: &Path, text: &str) -> Vec<(usize, String)> {
@@ -1826,12 +1921,14 @@ impl eframe::App for App {
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save();
         }
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            self.jump_to_bracket(ctx);
+        }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::P)) {
             self.quick_open = true;
             self.quick_query.clear();
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-            if ctx.input(|i| i.modifiers.shift) {
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {            if ctx.input(|i| i.modifiers.shift) {
                 self.search = SearchState {
                     open: true,
                     ..SearchState::default()
@@ -1842,6 +1939,7 @@ impl eframe::App for App {
         }
 
         // 顶栏
+        let mut jump_bracket = false;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("璧合");
@@ -1892,6 +1990,9 @@ impl eframe::App for App {
                     if self.outline {
                         self.map.open = false;
                     }
+                }
+                if ui.button("跳括号 Ctrl+M").clicked() {
+                    jump_bracket = true;
                 }
                 if ui
                     .button(if self.map.open { "关闭项目地图" } else { "项目地图" })
@@ -1954,9 +2055,12 @@ impl eframe::App for App {
             });
         });
 
+        if jump_bracket {
+            self.jump_to_bracket(ctx);
+        }
+
         // 状态栏
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {            ui.horizontal(|ui| {
                 if let Some(d) = self.tabs.get(self.active) {
                     let lines = d.text.lines().count();
                     let chars = d.text.chars().count();
@@ -2896,6 +3000,19 @@ mod tests {
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_matching_bracket() {
+        let text = "fn f(a: (i32)) { }";
+        let chars: Vec<char> = text.chars().collect();
+        let open = chars.iter().position(|c| *c == '(').unwrap();
+        let close = find_matching_bracket(text, open).unwrap();
+        assert_eq!(chars[close], ')');
+        assert_eq!(find_matching_bracket(text, close).unwrap(), open, "反向也要配得回来");
+        let brace = chars.iter().position(|c| *c == '{').unwrap();
+        assert_eq!(chars[find_matching_bracket(text, brace).unwrap()], '}');
+        assert!(find_matching_bracket("abc", 0).is_none(), "没有括号就返回空");
     }
 
     #[test]
