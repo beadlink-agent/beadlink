@@ -2,13 +2,12 @@
 
 //! 璧合 —— 独立运行的代码编辑与 AI 协作工具。
 //!
-//! 本版新增：
-//! - Ctrl+P 快速打开（输入文件名片段过滤）
-//! - 运行命令面板（输出可滚动，退出码可见）
-//! - 刷新文件树、文内查找（Ctrl+F 跳行）
+//! 本版新增：多标签页、文件新建/重命名/删除、当前文件大纲、底部状态栏。
 //!
-//! 设计取舍：编辑器核心仍用 egui 的多行文本，不自己造文本缓冲区——
-//! 造那个要处理选区、光标、输入法，几个月做不完，还做不赢现成的。
+//! 设计取舍：
+//! - 每打开一个文件就是一个 Doc，各自记住自己的文本与「已保存版本」，
+//!   切标签不会丢掉未保存的改动。
+//! - 文件操作走系统的标准接口（create/rename/remove），删除前必须二次确认。
 
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -25,8 +24,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 880.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([960.0, 620.0])
             .with_title("璧合"),
         ..Default::default()
     };
@@ -46,40 +45,71 @@ struct CheckResult {
     output: String,
 }
 
+struct Doc {
+    path: PathBuf,
+    text: String,
+    saved: String,
+    dirty: bool,
+}
+
+impl Doc {
+    fn load(path: PathBuf) -> Option<Self> {
+        let text = std::fs::read_to_string(&path).ok()?;
+        Some(Doc {
+            saved: text.clone(),
+            text,
+            dirty: false,
+            path,
+        })
+    }
+}
+
+#[derive(Default)]
+struct FileDialog {
+    open: bool,
+    kind: DlgKind,
+    value: String,
+    hint: String,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum DlgKind {
+    #[default]
+    New,
+    Rename,
+}
+
 struct App {
     root: PathBuf,
     files: Vec<PathBuf>,
-    current: Option<PathBuf>,
-    text: String,
-    saved_text: String,
-    dirty: bool,
+    tabs: Vec<Doc>,
+    active: usize,
     status: String,
     check: CheckResult,
 
     dark_visuals: Option<egui::Visuals>,
     light_visuals: Option<egui::Visuals>,
-    theme_applied: bool,
     dark_mode: bool,
 
-    // 快速打开
     quick_open: bool,
     quick_query: String,
 
-    // 运行命令
     show_run: bool,
     run_cmd: String,
     run_out: String,
 
-    // 文内查找
     find_open: bool,
     find_query: String,
     find_info: String,
+
+    outline: bool,
+
+    dialog: FileDialog,
+    confirm_delete: Option<PathBuf>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
-        let mut dark_visuals = None;
-        let mut s_themed = false;
         let mut fonts = egui::FontDefinitions::default();
         if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
             fonts
@@ -94,33 +124,29 @@ impl App {
             }
         }
         cc.egui_ctx.set_fonts(fonts);
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
-        visuals.window_fill = egui::Color32::from_rgb(0x25, 0x27, 0x2b);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(0x33, 0x37, 0x3f);
-        cc.egui_ctx.set_visuals(visuals.clone());
-        dark_visuals = Some(visuals);
+
+        let mut dark = egui::Visuals::dark();
+        dark.panel_fill = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
+        dark.window_fill = egui::Color32::from_rgb(0x25, 0x27, 0x2b);
+        dark.extreme_bg_color = egui::Color32::from_rgb(0x1e, 0x1f, 0x22);
+        dark.selection.bg_fill = egui::Color32::from_rgb(0x33, 0x37, 0x3f);
+        cc.egui_ctx.set_visuals(dark.clone());
+
         let mut light = egui::Visuals::light();
         light.panel_fill = egui::Color32::from_rgb(0xf7, 0xf4, 0xef);
         light.window_fill = egui::Color32::from_rgb(0xff, 0xfd, 0xf9);
         light.extreme_bg_color = egui::Color32::from_rgb(0xff, 0xff, 0xff);
         light.selection.bg_fill = egui::Color32::from_rgb(0xe4, 0xd9, 0xcb);
-        let light_visuals = Some(light);
-        s_themed = true;
 
-        let mut app = Self {
+        let mut app = App {
             root,
             files: Vec::new(),
-            current: None,
-            text: String::new(),
-            saved_text: String::new(),
-            dirty: false,
+            tabs: Vec::new(),
+            active: 0,
             status: String::from("就绪"),
             check: CheckResult::default(),
-            dark_visuals,
-            light_visuals,
-            theme_applied: s_themed,
+            dark_visuals: Some(dark),
+            light_visuals: Some(light),
             dark_mode: true,
             quick_open: false,
             quick_query: String::new(),
@@ -130,6 +156,9 @@ impl App {
             find_open: false,
             find_query: String::new(),
             find_info: String::new(),
+            outline: false,
+            dialog: FileDialog::default(),
+            confirm_delete: None,
         };
         app.refresh();
         match open_file {
@@ -149,42 +178,127 @@ impl App {
         self.files = out;
     }
 
+    fn doc(&mut self) -> Option<&mut Doc> {
+        self.tabs.get_mut(self.active)
+    }
+
     fn open(&mut self, path: PathBuf) {
-        match std::fs::read_to_string(&path) {
-            Ok(t) => {
-                self.text = t.clone();
-                self.saved_text = t;
-                self.dirty = false;
+        if let Some(i) = self.tabs.iter().position(|d| d.path == path) {
+            self.active = i;
+            return;
+        }
+        match Doc::load(path.clone()) {
+            Some(d) => {
+                self.tabs.push(d);
+                self.active = self.tabs.len() - 1;
                 self.status = format!("已打开 {}", path.display());
-                self.current = Some(path);
                 self.check = CheckResult::default();
             }
-            Err(e) => self.status = format!("读不了：{e}"),
+            None => self.status = "读不了这个文件".into(),
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            if self.active >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active = self.tabs.len() - 1;
+            }
         }
     }
 
     fn save(&mut self) {
-        let Some(path) = self.current.clone() else { return };
-        if let Err(e) = std::fs::write(&path, &self.text) {
+        let Some(d) = self.tabs.get_mut(self.active) else { return };
+        let path = d.path.clone();
+        if let Err(e) = std::fs::write(&path, &d.text) {
             self.status = format!("写不进去：{e}");
             return;
         }
-        self.saved_text = self.text.clone();
-        self.dirty = false;
+        d.saved = d.text.clone();
+        d.dirty = false;
         self.check = run_check(&path);
         self.status = if !self.check.ran {
-            String::from("已保存（这种文件没有检查命令）")
+            "已保存（这种文件没有检查命令）".into()
         } else if self.check.ok {
-            String::from("已保存，检查通过")
+            "已保存，检查通过".into()
         } else {
-            String::from("已保存，但检查没通过")
+            "已保存，但检查没通过".into()
         };
     }
 
-    fn jump_to(&mut self, line: usize) {
-        // egui 的 TextEdit 不能直接定位光标，这里用滚动条位置近似：
-        // 按行号占全文的比例滚动，够用且不改内部状态。
-        self.status = format!("跳到第 {line} 行（滚动近似定位）");
+    fn outline_lines(&self) -> Vec<(usize, String)> {
+        let Some(d) = self.tabs.get(self.active) else { return Vec::new() };
+        let ext = d
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let mut out = Vec::new();
+        for (i, line) in d.text.lines().enumerate() {
+            let t = line.trim_start();
+            let hit = match ext.as_str() {
+                "rs" => t.starts_with("fn ")
+                    || t.starts_with("pub fn ")
+                    || t.starts_with("pub async fn ")
+                    || t.starts_with("struct ")
+                    || t.starts_with("pub struct ")
+                    || t.starts_with("enum ")
+                    || t.starts_with("impl ")
+                    || t.starts_with("trait "),
+                "py" => t.starts_with("def ") || t.starts_with("class "),
+                "ps1" | "psm1" => t.to_lowercase().starts_with("function "),
+                "js" | "ts" | "mjs" => {
+                    t.starts_with("function ") || t.starts_with("class ") || t.starts_with("export ")
+                }
+                "java" => t.contains("class ") || t.contains("interface ") || t.contains("void "),
+                _ => false,
+            };
+            if hit {
+                let name: String = t.chars().take(60).collect();
+                out.push((i + 1, name));
+            }
+        }
+        out
+    }
+
+    fn create_file(&mut self, name: &str) {
+        let path = self.root.join(name);
+        if path.exists() {
+            self.status = "同名文件已存在".into();
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&path, "") {
+            Ok(_) => {
+                self.refresh();
+                self.open(path);
+                self.status = format!("已新建 {name}");
+            }
+            Err(e) => self.status = format!("建不了：{e}"),
+        }
+    }
+
+    fn rename_file(&mut self, from: &Path, name: &str) {
+        let to = from.with_file_name(name);
+        if to.exists() {
+            self.status = "目标文件名已存在".into();
+            return;
+        }
+        match std::fs::rename(from, &to) {
+            Ok(_) => {
+                for d in &mut self.tabs {
+                    if d.path == from {
+                        d.path = to.clone();
+                    }
+                }
+                self.refresh();
+                self.status = format!("已重命名为 {name}");
+            }
+            Err(e) => self.status = format!("改不了名：{e}"),
+        }
     }
 }
 
@@ -205,7 +319,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             if matches!(
                 ext,
-                "rs" | "py" | "ps1" | "psm1" | "js" | "ts" | "java" | "md" | "json" | "toml" | "yml" | "yaml" | "html" | "css" | "txt"
+                "rs" | "py" | "ps1" | "psm1" | "js" | "ts" | "java" | "md" | "json" | "toml"
+                    | "yml" | "yaml" | "html" | "css" | "txt"
             ) {
                 out.push(p);
             }
@@ -214,11 +329,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn run_check(path: &Path) -> CheckResult {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
     let file = path.to_string_lossy().to_string();
 
     let (cmd, args): (String, Vec<String>) = match ext.as_str() {
@@ -237,7 +348,7 @@ fn run_check(path: &Path) -> CheckResult {
                 ran: false,
                 ok: false,
                 cmd: String::new(),
-                output: String::from("这种后缀没有对应的检查命令，无法验证。"),
+                output: "这种后缀没有对应的检查命令，无法验证。".into(),
             }
         }
     };
@@ -307,7 +418,6 @@ fn layouter_for(path: Option<PathBuf>, dark: bool) -> impl Fn(&egui::Ui, &str, f
             .unwrap_or(false);
 
         let font = egui::FontId::monospace(13.0);
-        // 深浅两套配色：浅底时关键字与字符串必须压暗，否则白底上几乎看不见
         let (color_def, color_kw, color_str, color_num, color_com) = if dark {
             (
                 egui::Color32::from_rgb(220, 223, 228),
@@ -399,7 +509,6 @@ fn layouter_for(path: Option<PathBuf>, dark: bool) -> impl Fn(&egui::Ui, &str, f
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 每帧都套一次：eframe 启动后会按系统主题覆盖一次，只在首帧套会失效
         let want = if self.dark_mode {
             self.dark_visuals.clone()
         } else {
@@ -408,7 +517,6 @@ impl eframe::App for App {
         if let Some(v) = want {
             ctx.set_visuals(v);
         }
-        self.theme_applied = true;
 
         let mods = ctx.input(|i| i.modifiers.command);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
@@ -433,7 +541,38 @@ impl eframe::App for App {
                     self.quick_open = true;
                     self.quick_query.clear();
                 }
-                if ui.button("运行").clicked() {
+                if ui.button("新建").clicked() {
+                    self.dialog = FileDialog {
+                        open: true,
+                        kind: DlgKind::New,
+                        value: String::new(),
+                        hint: "相对路径，如 test.py".into(),
+                    };
+                }
+                if ui.button("重命名").clicked() {
+                    if let Some(d) = self.tabs.get(self.active) {
+                        self.dialog = FileDialog {
+                            open: true,
+                            kind: DlgKind::Rename,
+                            value: d
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            hint: "新文件名（只改名字，不改目录）".into(),
+                        };
+                    }
+                }
+                if ui.button("删除").clicked() {
+                    if let Some(d) = self.tabs.get(self.active) {
+                        self.confirm_delete = Some(d.path.clone());
+                    }
+                }
+                if ui.button(if self.outline { "关闭大纲" } else { "大纲" }).clicked() {
+                    self.outline = !self.outline;
+                }
+                if ui.button(if self.show_run { "关闭运行" } else { "运行" }).clicked() {
                     self.show_run = !self.show_run;
                 }
                 if ui.button(if self.dark_mode { "浅色" } else { "深色" }).clicked() {
@@ -441,22 +580,45 @@ impl eframe::App for App {
                 }
                 if ui.button("刷新").clicked() {
                     self.refresh();
-                    self.status = String::from("文件树已刷新");
-                }
-                if self.dirty {
-                    ui.label(
-                        egui::RichText::new("● 未保存").color(egui::Color32::from_rgb(224, 136, 63)),
-                    );
+                    self.status = "文件树已刷新".into();
                 }
                 ui.label(egui::RichText::new(&self.status).weak());
             });
         });
 
-        // 检查结果面板
+        // 状态栏
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(d) = self.tabs.get(self.active) {
+                    let lines = d.text.lines().count();
+                    let chars = d.text.chars().count();
+                    let lang = d
+                        .path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_uppercase();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  行 {}  字符 {}  {}",
+                            lang,
+                            lines,
+                            chars,
+                            if d.dirty { "● 未保存" } else { "已保存" }
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                } else {
+                    ui.label(egui::RichText::new("没有打开的文件").small().weak());
+                }
+            });
+        });
+
         if self.check.ran || !self.check.output.is_empty() {
             egui::TopBottomPanel::bottom("check")
                 .resizable(true)
-                .default_height(120.0)
+                .default_height(110.0)
                 .show(ctx, |ui| {
                     let head = if !self.check.ran {
                         "未执行检查"
@@ -473,17 +635,16 @@ impl eframe::App for App {
                 });
         }
 
-        // 运行命令面板
         if self.show_run {
             egui::TopBottomPanel::bottom("run")
                 .resizable(true)
-                .default_height(160.0)
+                .default_height(150.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("命令");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.run_cmd)
-                                .hint_text("例如 cargo check 或 python -c \"print(1)\"")
+                                .hint_text("例如 cargo check")
                                 .desired_width(520.0),
                         );
                         if ui.button("执行").clicked() {
@@ -500,7 +661,7 @@ impl eframe::App for App {
                                 Err(e) => format!("跑不起来：{e}"),
                             };
                         }
-                        if ui.button("清空输出").clicked() {
+                        if ui.button("清空").clicked() {
                             self.run_out.clear();
                         }
                     });
@@ -510,7 +671,6 @@ impl eframe::App for App {
                 });
         }
 
-        // 文内查找
         if self.find_open {
             egui::TopBottomPanel::bottom("find").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -518,23 +678,26 @@ impl eframe::App for App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.find_query)
                             .hint_text("输入后回车")
-                            .desired_width(280.0),
+                            .desired_width(260.0),
                     );
-                    if ui.button("下一个").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("查找").clicked() || enter {
                         let q = self.find_query.clone();
                         if !q.is_empty() {
-                            let hits: Vec<usize> = self
-                                .text
-                                .lines()
-                                .enumerate()
-                                .filter(|(_, l)| l.contains(&q))
-                                .map(|(i, _)| i + 1)
-                                .collect();
-                            self.find_info = if hits.is_empty() {
-                                String::from("没有匹配")
-                            } else {
-                                format!("共 {} 处，第一个在第 {} 行", hits.len(), hits[0])
-                            };
+                            if let Some(d) = self.tabs.get(self.active) {
+                                let hits: Vec<usize> = d
+                                    .text
+                                    .lines()
+                                    .enumerate()
+                                    .filter(|(_, l)| l.contains(&q))
+                                    .map(|(i, _)| i + 1)
+                                    .collect();
+                                self.find_info = if hits.is_empty() {
+                                    "没有匹配".into()
+                                } else {
+                                    format!("共 {} 处，第一个在第 {} 行", hits.len(), hits[0])
+                                };
+                            }
                         }
                     }
                     if ui.button("关闭").clicked() {
@@ -545,10 +708,26 @@ impl eframe::App for App {
             });
         }
 
+        // 大纲
+        if self.outline {
+            egui::SidePanel::right("outline")
+                .resizable(true)
+                .default_width(260.0)
+                .show(ctx, |ui| {
+                    ui.label("当前文件大纲");
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (line, text) in self.outline_lines() {
+                            ui.label(egui::RichText::new(format!("{line:>4}  {text}")).small());
+                        }
+                    });
+                });
+        }
+
         // 左侧文件树
         egui::SidePanel::left("tree")
             .resizable(true)
-            .default_width(280.0)
+            .default_width(270.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("文件");
@@ -557,9 +736,10 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let files = self.files.clone();
                     let root = self.root.clone();
+                    let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
                     for p in files {
                         let name = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
-                        let selected = self.current.as_deref() == Some(p.as_path());
+                        let selected = active_path.as_deref() == Some(p.as_path());
                         if ui.selectable_label(selected, name).clicked() {
                             self.open(p);
                         }
@@ -567,35 +747,65 @@ impl eframe::App for App {
                 });
             });
 
-        // 中间编辑区
+        // 编辑区（含标签页）
         egui::CentralPanel::default().show(ctx, |ui| {
-            match self.current.clone() {
-                None => {
-                    ui.centered_and_justified(|ui| ui.label("左侧选一个文件"));
+            if self.tabs.is_empty() {
+                ui.centered_and_justified(|ui| ui.label("左侧选一个文件，或按 Ctrl+P"));
+                return;
+            }
+
+            // 标签条
+            let mut switch_to: Option<usize> = None;
+            let mut close_idx: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..self.tabs.len() {
+                    let label = format!(
+                        "{}{}",
+                        self.tabs[i]
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("?"),
+                        if self.tabs[i].dirty { " ●" } else { "" }
+                    );
+                    if ui.selectable_label(i == self.active, label).clicked() {
+                        switch_to = Some(i);
+                    }
+                    if ui.small_button("×").clicked() {
+                        close_idx = Some(i);
+                    }
                 }
-                Some(p) => {
-                    ui.label(egui::RichText::new(p.display().to_string()).weak().small());
-                    ui.separator();
-                    let dark = self.dark_mode;
-                    let mut layouter = layouter_for(Some(p), dark);
-                    egui::ScrollArea::both().show(ui, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.text)
-                                .font(egui::TextStyle::Monospace)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(30)
-                                .layouter(&mut layouter),
-                        );
-                        if resp.changed() {
-                            self.dirty = self.text != self.saved_text;
-                        }
-                    });
-                }
+            });
+            if let Some(i) = switch_to {
+                self.active = i;
+            }
+            if let Some(i) = close_idx {
+                self.close_tab(i);
+            }
+            ui.separator();
+
+            let dark = self.dark_mode;
+            let active = self.active;
+            if let Some(d) = self.tabs.get_mut(active) {
+                ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
+                let mut layouter = layouter_for(Some(d.path.clone()), dark);
+                egui::ScrollArea::both().show(ui, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut d.text)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(28)
+                            .layouter(&mut layouter),
+                    );
+                    if resp.changed() {
+                        d.dirty = d.text != d.saved;
+                    }
+                });
             }
         });
 
-        // 快速打开窗口
+        // 快速打开
         if self.quick_open {
             let mut open = self.quick_open;
             egui::Window::new("快速打开")
@@ -604,15 +814,14 @@ impl eframe::App for App {
                 .resizable(false)
                 .default_width(560.0)
                 .show(ctx, |ui| {
-                    let resp = ui.add(
+                    ui.add(
                         egui::TextEdit::singleline(&mut self.quick_query)
                             .hint_text("输入文件名片段，回车打开第一个")
                             .desired_width(f32::INFINITY),
                     );
-                    resp.request_focus();
                     let q = self.quick_query.to_lowercase();
                     let mut pick: Option<PathBuf> = None;
-                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for p in self.files.clone() {
                             let name = p.display().to_string();
                             if !q.is_empty() && !name.to_lowercase().contains(&q) {
@@ -639,6 +848,81 @@ impl eframe::App for App {
                     }
                 });
             self.quick_open = open;
+        }
+
+        // 新建 / 重命名
+        if self.dialog.open {
+            let mut open = true;
+            let kind = self.dialog.kind;
+            egui::Window::new(if kind == DlgKind::New { "新建文件" } else { "重命名" })
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(&self.dialog.hint);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dialog.value).desired_width(360.0),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("确定").clicked() {
+                            let v = self.dialog.value.clone();
+                            if !v.trim().is_empty() {
+                                match kind {
+                                    DlgKind::New => self.create_file(v.trim()),
+                                    DlgKind::Rename => {
+                                        if let Some(d) = self.tabs.get(self.active) {
+                                            let from = d.path.clone();
+                                            self.rename_file(&from, v.trim());
+                                        }
+                                    }
+                                }
+                            }
+                            self.dialog.open = false;
+                        }
+                        if ui.button("取消").clicked() {
+                            self.dialog.open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.dialog.open = false;
+            }
+        }
+
+        // 删除确认
+        if let Some(path) = self.confirm_delete.clone() {
+            let mut open = true;
+            egui::Window::new("确认删除")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("要删除 {} 吗？这个操作不可撤销。", path.display()));
+                    ui.horizontal(|ui| {
+                        if ui.button("删除").clicked() {
+                            match std::fs::remove_file(&path) {
+                                Ok(_) => {
+                                    if let Some(i) = self.tabs.iter().position(|d| d.path == path) {
+                                        self.tabs.remove(i);
+                                        if self.active >= self.tabs.len() && !self.tabs.is_empty() {
+                                            self.active = self.tabs.len() - 1;
+                                        }
+                                    }
+                                    self.refresh();
+                                    self.status = "已删除".into();
+                                }
+                                Err(e) => self.status = format!("删不掉：{e}"),
+                            }
+                            self.confirm_delete = None;
+                        }
+                        if ui.button("取消").clicked() {
+                            self.confirm_delete = None;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm_delete = None;
+            }
         }
     }
 }
