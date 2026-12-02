@@ -371,6 +371,7 @@ struct App {
     prov_dirty: bool,
     prov_note: String,
     cmds: ProjectCmds,
+    wrap_code: bool,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Default)]
@@ -389,6 +390,33 @@ enum AiState {
     Done,
     Stopped,
     Failed(String),
+}
+
+/// 把「10-15、30」这种说明解析成行号集合。行号显示用它给 AI 改过的行上色。
+fn parse_line_range_any(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in s.split(['、', ',', '，']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) else {
+                    continue;
+                };
+                for i in a..=b.min(a + 5000) {
+                    out.push(i);
+                }
+            }
+            None => {
+                if let Ok(a) = part.parse::<usize>() {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 把 "10-25" / "10" 解析成 1 起止的行号。写错就返回 None，不猜。
@@ -568,6 +596,7 @@ impl App {
             prov_dirty: true,
             prov_note: String::new(),
             cmds,
+            wrap_code: false,
         };
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
@@ -1328,7 +1357,11 @@ fn keywords_for(path: Option<&Path>) -> &'static [&'static str] {
     }
 }
 
-fn layouter_for(path: Option<PathBuf>, dark: bool) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
+fn layouter_for(
+    path: Option<PathBuf>,
+    dark: bool,
+    wrap: bool,
+) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
     move |ui: &egui::Ui, text: &str, wrap_width: f32| {
         let kws = keywords_for(path.as_deref());
         let hash_comment = path
@@ -1423,7 +1456,9 @@ fn layouter_for(path: Option<PathBuf>, dark: bool) -> impl Fn(&egui::Ui, &str, f
                 job.append("\n", 0.0, fmt(color_def));
             }
         }
-        job.wrap.max_width = wrap_width;
+        // 不折行时长行横向滚动：视觉行与逻辑行一一对应，左边行号才准。
+        // 折行交给使用者自己开——开了以后行号仍按逻辑行算，长行折出来的续行没有编号。
+        job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
         ui.fonts(|f| f.layout_job(job))
     }
 }
@@ -1478,6 +1513,21 @@ impl eframe::App for App {
                 self.ai_stream = Some((rx, stop));
                 ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
+        }
+
+        // 来源说明：切换文件或应用 AI 结果后重算一次，行号上色和面板文字都用它。
+        if self.prov_dirty {
+            let rel = self
+                .tabs
+                .get(self.active)
+                .map(|d| rel_key(&d.path, &self.root))
+                .unwrap_or_default();
+            self.prov_note = if rel.is_empty() {
+                String::new()
+            } else {
+                ai_lines_of(&self.root, &rel)
+            };
+            self.prov_dirty = false;
         }
 
         let mods = ctx.input(|i| i.modifiers.command);
@@ -1572,6 +1622,17 @@ impl eframe::App for App {
                 }
                 if ui.button(if self.dark_mode { "浅色" } else { "深色" }).clicked() {
                     self.dark_mode = !self.dark_mode;
+                }
+                if ui
+                    .button(if self.wrap_code { "折行：开" } else { "折行：关" })
+                    .clicked()
+                {
+                    self.wrap_code = !self.wrap_code;
+                    self.status = if self.wrap_code {
+                        "长行折行了；折出来的续行没有行号".into()
+                    } else {
+                        "长行不折，横向滚动；行号与内容一一对应".into()
+                    };
                 }
                 if ui.button("刷新").clicked() {
                     self.refresh();
@@ -2005,19 +2066,6 @@ impl eframe::App for App {
                         _ => ui.style().visuals.weak_text_color(),
                     };
                     ui.label(egui::RichText::new(st).small().color(tone));
-                    if self.prov_dirty {
-                        let rel = self
-                            .tabs
-                            .get(self.active)
-                            .map(|d| rel_key(&d.path, &self.root))
-                            .unwrap_or_default();
-                        self.prov_note = if rel.is_empty() {
-                            String::new()
-                        } else {
-                            ai_lines_of(&self.root, &rel)
-                        };
-                        self.prov_dirty = false;
-                    }
                     if !self.prov_note.is_empty() {
                         ui.label(
                             egui::RichText::new(format!("本文件 AI 改过：{}", self.prov_note))
@@ -2118,25 +2166,51 @@ impl eframe::App for App {
 
             let dark = self.dark_mode;
             let active = self.active;
+            let marked: std::collections::HashSet<usize> =
+                parse_line_range_any(&self.prov_note).into_iter().collect();
             let mut sel_range: Option<(usize, usize)> = None;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
-                let mut layouter = layouter_for(Some(d.path.clone()), dark);
+                let mut layouter = layouter_for(Some(d.path.clone()), dark, self.wrap_code);
                 egui::ScrollArea::both().show(ui, |ui| {
-                    let output = egui::TextEdit::multiline(&mut d.text)
-                        .font(egui::TextStyle::Monospace)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(28)
-                        .layouter(&mut layouter)
-                        .show(ui);
-                    if output.response.changed() {
-                        d.dirty = d.text != d.saved;
-                    }
-                    if let Some(r) = output.cursor_range {
-                        let (a, b) = (r.primary.ccursor.index, r.secondary.ccursor.index);
-                        sel_range = Some((a.min(b), a.max(b)));
-                    }
+                    // 行号栏和编辑器放在同一个滚动区域里，滚动天然同步。
+                    // 代码不自动换行（宽度无限），所以行号与内容行一一对应。
+                    ui.horizontal_top(|ui| {
+                        let line_count = d.text.lines().count().max(1);
+                        let num_color = if dark {
+                            egui::Color32::from_rgb(0x6a, 0x6a, 0x6e)
+                        } else {
+                            egui::Color32::from_rgb(0x9a, 0x94, 0x8a)
+                        };
+                        ui.add_space(2.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for i in 1..=line_count {
+                                let mut t = egui::RichText::new(format!("{i:>4}"))
+                                    .font(egui::FontId::monospace(13.0))
+                                    .color(num_color);
+                                if marked.contains(&i) {
+                                    // AI 写过的行，行号变橙，一眼看得出是哪几行。
+                                    t = t.color(egui::Color32::from_rgb(0xd9, 0x8a, 0x3d));
+                                }
+                                ui.label(t);
+                            }
+                        });
+                        let output = egui::TextEdit::multiline(&mut d.text)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(28)
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        if output.response.changed() {
+                            d.dirty = d.text != d.saved;
+                        }
+                        if let Some(r) = output.cursor_range {
+                            let (a, b) = (r.primary.ccursor.index, r.secondary.ccursor.index);
+                            sel_range = Some((a.min(b), a.max(b)));
+                        }
+                    });
                 });
             }
             if let Some(s) = sel_range {
@@ -2355,6 +2429,14 @@ mod tests {
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_marks_for_numbering() {
+        assert_eq!(parse_line_range_any("3-5、30"), vec![3, 4, 5, 30]);
+        assert_eq!(parse_line_range_any("7"), vec![7]);
+        assert!(parse_line_range_any("").is_empty());
+        assert!(parse_line_range_any("abc").is_empty());
     }
 
     #[test]
