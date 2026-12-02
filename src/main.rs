@@ -2943,7 +2943,7 @@ impl eframe::App for App {
         // 左侧文件树
         egui::SidePanel::left("tree")
             .resizable(true)
-            .default_width(288.0)
+            .default_width(370.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("文件");
