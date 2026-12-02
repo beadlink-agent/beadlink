@@ -57,8 +57,6 @@ fn set_dark_titlebar() -> bool {
 /// 命中区 44×44、视觉 28×28。Apple HIG 的 44 是「点得准」的下限，不是「画得大」：
 /// 所以可点范围按 44 给，图标与鼠标悬停的底色仍按 28 画，界面不会因此变胖。
 const HIT: f32 = 44.0;
-const TREE_MIN: f32 = 200.0;
-const TREE_MAX: f32 = 560.0;
 const VIS: f32 = 28.0;
 
 /// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
@@ -665,8 +663,10 @@ struct App {
 
     /// 顶栏左上角那枚标记（与窗口图标同图）
     brand_tex: Option<egui::TextureHandle>,
-    /// 左侧文件栏宽度：只由滚轮改，不跟内容走
+    /// 左侧文件栏宽度：固定值，不跟内容走
     tree_w: f32,
+    /// 文件树的筛选词：打字即过滤
+    tree_filter: String,
     dark_visuals: Option<egui::Visuals>,
     light_visuals: Option<egui::Visuals>,
     dark_mode: bool,
@@ -1116,6 +1116,7 @@ impl App {
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
             tree_w: 370.0,
+            tree_filter: String::new(),
         };
         // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
         app.brand_tex = Some(cc.egui_ctx.load_texture(
@@ -3210,34 +3211,58 @@ impl eframe::App for App {
 
         // 左侧文件树
         egui::SidePanel::left("tree")
-            // 宽度只由 self.tree_w 决定：不跟内容走，也不靠拖边框；
-            // 鼠标在文件栏上滚轮时才改（见下面的 handle_tree_wheel）。
+            // 宽度固定，不跟内容走。滚轮不再参与调宽——它归列表。
             .resizable(false)
             .exact_width(self.tree_w)
             .show(ctx, |ui| {
-                // 滚轮归列表，Ctrl+滚轮才调宽。
-                // 早先让滚轮直接调宽，结果列表收起、没东西可翻的时候，
-                // 滚一下就改栏宽——那不该是滚轮的活儿。
-                let ctrl = ui.input(|i| i.modifiers.ctrl);
-                if ctrl && ui.rect_contains_pointer(ui.max_rect()) {
-                    let dy = ui.input(|i| i.raw_scroll_delta.y);
-                    if dy != 0.0 {
-                        self.tree_w = (self.tree_w + dy * 0.45).clamp(TREE_MIN, TREE_MAX);
-                        ui.input_mut(|i| {
-                            i.raw_scroll_delta = egui::Vec2::ZERO;
-                            i.smooth_scroll_delta = egui::Vec2::ZERO;
-                        });
-                        ctx.request_repaint();
-                    }
-                }
+                // 顶上一行：一个是计数，一个是筛选框。找文件靠打字，不靠翻。
                 ui.horizontal(|ui| {
                     ui.label("文件");
                     ui.label(egui::RichText::new(format!("{} 个", self.files.len())).weak().small());
                 });
-                let files = self.files.clone();
+                let filter = ui.add_sized(
+                    [ui.available_width(), 24.0],
+                    egui::TextEdit::singleline(&mut self.tree_filter)
+                        .hint_text("筛选：打字即过滤，回车打开第一条，Esc 清空")
+                        .desired_width(f32::INFINITY),
+                );
+                let filtering = !self.tree_filter.trim().is_empty();
+                if filter.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.tree_filter.clear();
+                }
+                // 筛选时把筛选框清掉的状态另算一遍，免得回车用旧值
+                let q = self.tree_filter.trim().to_lowercase();
+                // 只在名字上匹配：路径匹配会把整目录都带出来，反而更难找
+                let shown_files: Vec<PathBuf> = if q.is_empty() {
+                    self.files.clone()
+                } else {
+                    self.files
+                        .iter()
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| n.to_lowercase().contains(&q))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                // 筛选时忽略折叠状态，否则命中的文件藏在收起的目录里看不见
+                let collapsed = if filtering {
+                    std::collections::HashSet::new()
+                } else {
+                    self.collapsed_dirs.clone()
+                };
                 let root = self.root.clone();
                 let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
-                let rows = build_tree_rows(&self.root, &self.files, &self.collapsed_dirs);
+                let rows = build_tree_rows(&self.root, &shown_files, &collapsed);
+                if filter.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // 回车打开第一条命中的文件：打完字直接回车，手不离键盘
+                    if let Some(p) = shown_files.first().cloned() {
+                        self.open(p);
+                        ctx.request_repaint();
+                    }
+                }
                 // 只渲染看得见的那几行：几千个文件的项目不该每帧铺几千个标签
                 let row_h = 22.0;
                 let guide = if self.dark_mode {
