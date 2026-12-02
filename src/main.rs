@@ -2576,8 +2576,11 @@ impl eframe::App for App {
                 }
                 if icon_button(ui, "\u{E8FD}", "当前文件大纲").clicked() {
                     self.outline = !self.outline;
+                    // 右轨只留一种：两三个面板同时开，编辑区会被连续挤压两次，
+                    // 那就是最明显的偏移感。
                     if self.outline {
                         self.map.open = false;
+                        self.ai_open = false;
                     }
                 }
                 if icon_button(ui, "\u{E81E}", "项目地图").clicked() {
@@ -2591,6 +2594,7 @@ impl eframe::App for App {
                             info,
                         };
                         self.outline = false;
+                        self.ai_open = false;
                     }
                 }
                 if text_button(ui, "{}", "跳到配对的括号（Ctrl+M）", false).clicked() {
