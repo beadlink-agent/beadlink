@@ -370,6 +370,7 @@ struct App {
     last_sel: Option<(usize, usize)>,
     prov_dirty: bool,
     prov_note: String,
+    cmds: ProjectCmds,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Default)]
@@ -521,6 +522,8 @@ impl App {
             "密钥已加载。".to_string()
         };
 
+        let cmds = load_project_cmds(&root);
+
         let mut app = App {            root,
             files: Vec::new(),
             tabs: Vec::new(),
@@ -564,6 +567,7 @@ impl App {
             last_sel: None,
             prov_dirty: true,
             prov_note: String::new(),
+            cmds,
         };
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
@@ -587,7 +591,7 @@ impl App {
         }
         if std::env::var("BIHE_RUN_DEMO").is_ok() {
             app.show_run = true;
-            app.run_out = String::from("[退出码 0]\n（运行面板自检：这里显示命令输出）");
+            app.show_git();
         }
         if std::env::var("BIHE_MAP_DEMO").is_ok() {
             let (entries, info) = build_map(&app.files);
@@ -612,6 +616,7 @@ impl App {
         let mut out = Vec::new();
         walk(&self.root, &mut out);
         self.files = out;
+        self.cmds = load_project_cmds(&self.root);
     }
 
     fn doc(&mut self) -> Option<&mut Doc> {
@@ -687,6 +692,45 @@ impl App {
             }
             Err(e) => self.status = format!("读不出来：{e}"),
         }
+    }
+
+    /// 把当前仓库的状态、未暂存差异、已暂存差异一次抓出来，显示在运行面板里。
+    fn show_git(&mut self) {
+        let run = |args: &[&str]| -> String {
+            match Command::new("git")
+                .args(args)
+                .current_dir(&self.root)
+                .output()
+            {
+                Ok(o) => {
+                    let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+                    let e = String::from_utf8_lossy(&o.stderr);
+                    if !e.trim().is_empty() {
+                        s.push_str(&e);
+                    }
+                    s
+                }
+                Err(e) => format!("跑不起来：{e}\n"),
+            }
+        };
+        let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        let status = run(&["status", "--short"]);
+        let unstaged = run(&["diff", "--stat"]);
+        let staged = run(&["diff", "--cached", "--stat"]);
+        let or_none = |s: &str| {
+            if s.trim().is_empty() {
+                "（无）".to_string()
+            } else {
+                s.trim_end().to_string()
+            }
+        };
+        self.run_out = format!(
+            "分支：{}\n\n--- 改动清单 ---\n{}\n\n--- 未暂存 ---\n{}\n\n--- 已暂存 ---\n{}",
+            branch.trim(),
+            or_none(&status),
+            or_none(&unstaged),
+            or_none(&staged)
+        );
     }
 
     /// 真正执行一条命令。调用前必须已经过 classify_cmd 的三档判断。
@@ -940,6 +984,59 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             ) {
                 out.push(p);
             }
+        }
+    }
+}
+
+/// 项目里的三条常用命令：检查、测试、格式化。
+/// 优先读工作区 `.bihe\project.json`；没配置就按项目类型猜，界面上会说明是猜的。
+#[derive(Clone, Default)]
+struct ProjectCmds {
+    check: String,
+    test: String,
+    format: String,
+    from_file: bool,
+}
+
+fn load_project_cmds(root: &Path) -> ProjectCmds {
+    let p = root.join(".bihe").join("project.json");
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
+            let g = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
+            return ProjectCmds {
+                check: g("check"),
+                test: g("test"),
+                format: g("format"),
+                from_file: true,
+            };
+        }
+    }
+    let has = |n: &str| root.join(n).exists();
+    if has("Cargo.toml") {
+        ProjectCmds {
+            check: "cargo check".into(),
+            test: "cargo test".into(),
+            format: "cargo fmt".into(),
+            from_file: false,
+        }
+    } else if has("package.json") {
+        ProjectCmds {
+            check: "npm run build".into(),
+            test: "npm test".into(),
+            format: "npx prettier --write .".into(),
+            from_file: false,
+        }
+    } else if has("pytest.ini") || has("pyproject.toml") || has("requirements.txt") {
+        ProjectCmds {
+            check: String::new(),
+            test: "python -m pytest -q".into(),
+            format: String::new(),
+            from_file: false,
+        }
+    } else {
+        ProjectCmds {
+            from_file: false,
+            ..ProjectCmds::default()
         }
     }
 }
@@ -1548,10 +1645,50 @@ impl eframe::App for App {
         }
 
         if self.show_run {
+            let mut run_now: Option<String> = None;
+            let mut git_now = false;
             egui::TopBottomPanel::bottom("run")
                 .resizable(true)
-                .default_height(150.0)
+                .default_height(180.0)
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("项目");
+                        let (check, test, fmt) = (
+                            self.cmds.check.clone(),
+                            self.cmds.test.clone(),
+                            self.cmds.format.clone(),
+                        );
+                        if ui
+                            .add_enabled(!check.is_empty(), egui::Button::new("检查"))
+                            .clicked()
+                        {
+                            run_now = Some(check);
+                        }
+                        if ui
+                            .add_enabled(!test.is_empty(), egui::Button::new("测试"))
+                            .clicked()
+                        {
+                            run_now = Some(test);
+                        }
+                        if ui
+                            .add_enabled(!fmt.is_empty(), egui::Button::new("格式化"))
+                            .clicked()
+                        {
+                            run_now = Some(fmt);
+                        }
+                        if ui.button("git 状态").clicked() {
+                            git_now = true;
+                        }
+                        if self.cmds.from_file {
+                            ui.label(egui::RichText::new("命令来自 .bihe\\project.json").weak().small());
+                        } else {
+                            ui.label(
+                                egui::RichText::new("按项目类型猜的命令，可在 .bihe\\project.json 里改")
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label("命令");
                         ui.add(
@@ -1603,6 +1740,12 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new(&self.run_out).monospace().small());
                     });
                 });
+            if let Some(cmd) = run_now {
+                self.exec(&cmd);
+            }
+            if git_now {
+                self.show_git();
+            }
         }
 
         if self.find_open {
