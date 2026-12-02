@@ -104,6 +104,47 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // --bench <文件>：量一次语法着色排版要多久，冷（第一次）与热（缓存命中）各一次。
+    if let Some(pos) = argv.iter().position(|a| a == "--bench") {
+        let file = argv.get(pos + 1).cloned().unwrap_or_default();
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            println!("FAIL: 读不到 {file}");
+            std::process::exit(2);
+        };
+        let ctx = egui::Context::default();
+        let cache: GalleyCache = Arc::new(std::sync::Mutex::new(None));
+        let mut cold = 0.0f64;
+        let mut warm_total = 0.0f64;
+        let runs = 20;
+        for i in 0..=runs {
+            let t0 = std::time::Instant::now();
+            ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut l = layouter_for(
+                        Some(PathBuf::from(&file)),
+                        true,
+                        false,
+                        13.0,
+                        cache.clone(),
+                    );
+                    let _ = l(ui, &text, 1200.0);
+                });
+            });
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if i == 0 {
+                cold = ms;
+            } else {
+                warm_total += ms;
+            }
+        }
+        println!(
+            "{} 行：第一次排版 {cold:.1} ms，之后每次平均 {:.2} ms",
+            text.lines().count(),
+            warm_total / runs as f64
+        );
+        std::process::exit(0);
+    }
+
     // --test-ai：按当前配置真发一次最小请求，结果打到标准输出。用于自动化验证通道。
     if argv.iter().any(|a| a == "--test-ai") {
         let cfg = secret::load();
@@ -443,6 +484,8 @@ struct App {
     prov_note: String,
     cmds: ProjectCmds,
     wrap_code: bool,
+    /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
+    galley_cache: GalleyCache,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug, Default)]
@@ -675,6 +718,7 @@ impl App {
             prov_note: String::new(),
             cmds,
             wrap_code: false,
+            galley_cache: Arc::new(std::sync::Mutex::new(None)),
         };
         app.refresh();
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
@@ -1731,13 +1775,36 @@ fn keywords_for(path: Option<&Path>) -> &'static [&'static str] {
     }
 }
 
+type GalleyCache = Arc<std::sync::Mutex<Option<(u64, Arc<egui::Galley>)>>>;
+
+fn galley_key(text: &str, dark: bool, font_size: f32, wrap: bool, wrap_width: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    dark.hash(&mut h);
+    font_size.to_bits().hash(&mut h);
+    wrap.hash(&mut h);
+    wrap_width.to_bits().hash(&mut h);
+    h.finish()
+}
+
 fn layouter_for(
     path: Option<PathBuf>,
     dark: bool,
     wrap: bool,
     font_size: f32,
-) -> impl Fn(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
+    cache: GalleyCache,
+) -> impl FnMut(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
+    // 文本没变就直接还上一帧算好的那份：静态阅读时不该每帧重新分词、重新排版。
     move |ui: &egui::Ui, text: &str, wrap_width: f32| {
+        let key = galley_key(text, dark, font_size, wrap, wrap_width);
+        if let Ok(guard) = cache.lock() {
+            if let Some((k, g)) = guard.as_ref() {
+                if *k == key {
+                    return g.clone();
+                }
+            }
+        }
         let kws = keywords_for(path.as_deref());
         let hash_comment = path
             .as_deref()
@@ -1834,7 +1901,11 @@ fn layouter_for(
         // 不折行时长行横向滚动：视觉行与逻辑行一一对应，左边行号才准。
         // 折行交给使用者自己开——开了以后行号仍按逻辑行算，长行折出来的续行没有编号。
         job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
-        ui.fonts(|f| f.layout_job(job))
+        let g = ui.fonts(|f| f.layout_job(job));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((key, g.clone()));
+        }
+        g
     }
 }
 
@@ -2610,18 +2681,25 @@ impl eframe::App for App {
                     ui.label("文件");
                     ui.label(egui::RichText::new(format!("{} 个", self.files.len())).weak().small());
                 });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let files = self.files.clone();
-                    let root = self.root.clone();
-                    let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
-                    for p in files {
-                        let name = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                let files = self.files.clone();
+                let root = self.root.clone();
+                let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
+                // 只渲染看得见的那几行：几千个文件的项目不该每帧铺几千个标签
+                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+                let mut pick: Option<PathBuf> = None;
+                egui::ScrollArea::vertical().show_rows(ui, row_h, files.len(), |ui, range| {
+                    for i in range {
+                        let p = &files[i];
+                        let name = p.strip_prefix(&root).unwrap_or(p).display().to_string();
                         let selected = active_path.as_deref() == Some(p.as_path());
                         if ui.selectable_label(selected, name).clicked() {
-                            self.open(p);
+                            pick = Some(p.clone());
                         }
                     }
                 });
+                if let Some(p) = pick {
+                    self.open(p);
+                }
             });
 
         // 编辑区（含标签页）
@@ -2671,7 +2749,13 @@ impl eframe::App for App {
             let mut menu_at: Option<(egui::Pos2, usize)> = None;
             if let Some(d) = self.tabs.get_mut(active) {
                 ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
-                let mut layouter = layouter_for(Some(d.path.clone()), dark, self.wrap_code, font_size);
+                let mut layouter = layouter_for(
+                    Some(d.path.clone()),
+                    dark,
+                    self.wrap_code,
+                    font_size,
+                    self.galley_cache.clone(),
+                );
                 egui::ScrollArea::both().show(ui, |ui| {
                     // 行号按「显示行」画（Zed 的做法）：先留出左侧一条固定宽度的槽，
                     // 编辑器排版出来后，照着 galley 的每个视觉行画号；折行产生的续行不编号。
@@ -2719,13 +2803,19 @@ impl eframe::App for App {
                         let num_font = egui::FontId::monospace(font_size);
                         let mut idx = 0usize;
                         let mut prev_line = 0usize;
+                        let clip = ui.clip_rect();
                         for row in output.galley.rows.iter() {
                             let start_idx = idx;
                             idx += row.glyphs.len() + usize::from(row.ends_with_newline);
                             let doc_line = line_of_char(&d.text, start_idx);
                             let top = output.galley_pos.y + row.rect.top();
                             let h = row.rect.height();
-                            if marked.contains(&doc_line) {
+                            // 只画看得见的那几行：几千行的文件不该每帧画几千个数字
+                            let visible = clip.intersects(egui::Rect::from_min_size(
+                                egui::pos2(gutter_left, top),
+                                egui::vec2(gutter_w, h),
+                            ));
+                            if visible && marked.contains(&doc_line) {
                                 painter.rect_filled(
                                     egui::Rect::from_min_size(
                                         egui::pos2(gutter_left, top),
@@ -2735,7 +2825,7 @@ impl eframe::App for App {
                                     orange,
                                 );
                             }
-                            if doc_line != prev_line {
+                            if visible && doc_line != prev_line {
                                 painter.text(
                                     egui::pos2(gutter_left + gutter_w - 4.0, top + h / 2.0),
                                     egui::Align2::RIGHT_CENTER,
@@ -2747,6 +2837,8 @@ impl eframe::App for App {
                                         num_color
                                     },
                                 );
+                            }
+                            if doc_line != prev_line {
                                 prev_line = doc_line;
                             }
                         }
