@@ -3221,16 +3221,31 @@ impl eframe::App for App {
                 .resizable(false)
                 .exact_width(24.0)
                 .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("\u{E76C}").family(egui::FontFamily::Name(ICON_FAMILY.into())).size(14.0))
-                                .frame(false)
-                                .min_size(egui::vec2(20.0, 28.0)),
-                        )
-                        .on_hover_text("展开文件栏")
-                        .clicked()
-                    {
+                    // 箭头要正中对齐：按面板实际宽度算位置，不用固定留白猜
+                    let w = ui.available_width();
+                    ui.add_space(6.0);
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(w, 28.0),
+                        egui::Sense::click(),
+                    );
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            4.0,
+                            ui.visuals().widgets.hovered.bg_fill,
+                        );
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "\u{E76C}",
+                        egui::FontId::new(
+                            14.0,
+                            egui::FontFamily::Name(ICON_FAMILY.into()),
+                        ),
+                        ui.visuals().text_color(),
+                    );
+                    if resp.on_hover_text("展开文件栏").clicked() {
                         self.tree_collapsed = false;
                         ctx.request_repaint();
                     }
