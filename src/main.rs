@@ -202,6 +202,29 @@ fn fit_text(ui: &egui::Ui, text: &str, max_w: f32, font: egui::FontId) -> String
     }
 }
 
+/// 画一个文件夹：一个左上角的标签 + 一个圆角本体，形状参照资源管理器。
+/// 不用字体里的 E8B7——那是「带书签的页面」，不是文件夹，渲染出来对不上。
+fn draw_folder(painter: &egui::Painter, left: f32, cy: f32, color: egui::Color32) {
+    let w = 15.0_f32;
+    let h = 11.5_f32;
+    let tab_w = 6.0_f32;
+    let tab_h = 2.8_f32;
+    let top = cy - h / 2.0;
+    painter.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(tab_w, tab_h)),
+        1.0,
+        color,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(left, top + tab_h * 0.6),
+            egui::pos2(left + w, top + h),
+        ),
+        2.0,
+        color,
+    );
+}
+
 fn main() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
 
@@ -3254,9 +3277,8 @@ impl eframe::App for App {
                             ui.add_space(indent);
                             let name_font = egui::FontId::proportional(13.0);
                             if is_dir {
-                                // 目录行：点一下就收起 / 展开
-                                let arrow = if closed { "▸" } else { "▾" };
-                                let label = format!("{arrow} {name}");
+                                // 目录行照文件管理器的排法：折叠箭头 → 文件夹图标 → 名字，
+                                // 展开与收起用两张不同的文件夹图标（E838 / E8B7）。
                                 let (rect, resp) = ui
                                     .allocate_exact_size(egui::vec2(text_w, row_h), egui::Sense::click());
                                 if resp.hovered() {
@@ -3266,13 +3288,35 @@ impl eframe::App for App {
                                         ui.visuals().widgets.hovered.bg_fill,
                                     );
                                 }
-                                let shown = fit_text(ui, &label, text_w - 6.0, name_font.clone());
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 3.0, rect.center().y),
+                                let weak = ui.visuals().weak_text_color();
+                                let strong = ui.visuals().text_color();
+                                // 文件夹用一点冷蓝，比正文亮一档：既有别于文件，
+                                // 又不占用「橙色＝AI 改过」这个语义色。
+                                let folder_color = if self.dark_mode {
+                                    egui::Color32::from_rgb(0x8f, 0xb3, 0xe6)
+                                } else {
+                                    egui::Color32::from_rgb(0x3f, 0x6f, 0xb5)
+                                };
+                                let painter = ui.painter();
+                                let mut x = rect.left() + 2.0;
+                                painter.text(
+                                    egui::pos2(x, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    if closed { "▸" } else { "▾" },
+                                    egui::FontId::proportional(10.0),
+                                    weak,
+                                );
+                                x += 12.0;
+                                draw_folder(painter, x, rect.center().y, folder_color);
+                                x += 19.0;
+                                let shown =
+                                    fit_text(ui, name, rect.right() - x - 4.0, name_font.clone());
+                                painter.text(
+                                    egui::pos2(x, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     shown,
                                     name_font,
-                                    ui.visuals().text_color(),
+                                    strong,
                                 );
                                 if resp.on_hover_text("点一下收起或展开").clicked() {
                                     toggle = Some(path.clone());
