@@ -128,6 +128,8 @@ struct App {
     show_run: bool,
     run_cmd: String,
     run_out: String,
+    pending_run: Option<String>,
+    pending_why: String,
 
     find_open: bool,
     find_query: String,
@@ -187,6 +189,8 @@ impl App {
             show_run: false,
             run_cmd: String::new(),
             run_out: String::new(),
+            pending_run: None,
+            pending_why: String::new(),
             find_open: false,
             find_query: String::new(),
             find_info: String::new(),
@@ -205,6 +209,10 @@ impl App {
             let (hits, info) = search_project(&app.files, "fn ");
             app.search.hits = hits;
             app.search.info = info;
+        }
+        if std::env::var("BIHE_RUN_DEMO").is_ok() {
+            app.show_run = true;
+            app.run_out = String::from("[退出码 0]\n（运行面板自检：这里显示命令输出）");
         }
         if std::env::var("BIHE_MAP_DEMO").is_ok() {
             let (entries, info) = build_map(&app.files);
@@ -277,6 +285,23 @@ impl App {
         } else {
             "已保存，但检查没通过".into()
         };
+    }
+
+    /// 真正执行一条命令。调用前必须已经过 classify_cmd 的三档判断。
+    fn exec(&mut self, cmd: &str) {
+        self.run_out = match Command::new("cmd")
+            .args(["/c", cmd])
+            .current_dir(&self.root)
+            .output()
+        {
+            Ok(o) => {
+                let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+                s.push_str(&String::from_utf8_lossy(&o.stderr));
+                format!("[退出码 {}]\n{}", o.status.code().unwrap_or(-1), s)
+            }
+            Err(e) => format!("跑不起来：{e}"),
+        };
+        self.status = "命令执行完毕".into();
     }
 
     fn outline_lines(&self) -> Vec<(usize, String)> {
@@ -508,6 +533,55 @@ fn search_project(files: &[PathBuf], q: &str) -> (Vec<Hit>, String) {
         info = format!("没有匹配（{info}）");
     }
     (hits, info)
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Risk {
+    Safe,
+    Confirm,
+    Forbidden,
+}
+
+/// 命令三档：白名单直接跑、其余要确认、删改类一律拒绝。
+/// 复合命令按最严的一段算——`git status && rm -rf .` 不能因为前半句是白名单就放行。
+fn classify_cmd(cmd: &str) -> (Risk, String) {
+    const FORBIDDEN: &[&str] = &[
+        "rm", "del", "erase", "rmdir", "rd", "format", "shutdown", "diskpart", "reg",
+        "bcdedit", "takeown", "icacls", "mkfs", "dd", "fsutil", "vssadmin", "cacls",
+    ];
+    const SAFE: &[&str] = &[
+        "python", "python3", "py", "node", "npm", "npx", "pnpm", "yarn", "cargo", "rustc",
+        "rustup", "git", "pytest", "pip", "pip3", "go", "java", "javac", "deno", "bun", "tsc",
+        "ts-node", "dotnet", "make", "cmake", "gcc", "clang", "clippy-driver",
+    ];
+
+    if cmd.trim().is_empty() {
+        return (Risk::Confirm, "命令是空的".into());
+    }
+
+    let mut worst = Risk::Safe;
+    let mut reason = String::new();
+    for seg in cmd.split(|c: char| c == '&' || c == '|' || c == ';') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let first = seg.split_whitespace().next().unwrap_or("");
+        let base = first.rsplit(['\\', '/']).next().unwrap_or(first).to_lowercase();
+        let name = base.strip_suffix(".exe").unwrap_or(&base).to_string();
+        if FORBIDDEN.contains(&name.as_str()) {
+            return (Risk::Forbidden, format!("{name} 属于删改文件或系统设置的命令"));
+        }
+        if !SAFE.contains(&name.as_str()) {
+            worst = Risk::Confirm;
+            reason = format!("{name} 不在直接执行的名单里");
+        }
+    }
+    if worst == Risk::Safe && cmd.contains('>') {
+        worst = Risk::Confirm;
+        reason = "命令里有输出重定向，会覆盖文件".into();
+    }
+    (worst, reason)
 }
 
 fn run_check(path: &Path) -> CheckResult {    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
@@ -863,23 +937,45 @@ impl eframe::App for App {
                                 .desired_width(520.0),
                         );
                         if ui.button("执行").clicked() {
-                            self.run_out = match Command::new("cmd")
-                                .args(["/c", &self.run_cmd])
-                                .current_dir(&self.root)
-                                .output()
-                            {
-                                Ok(o) => {
-                                    let mut s = String::from_utf8_lossy(&o.stdout).to_string();
-                                    s.push_str(&String::from_utf8_lossy(&o.stderr));
-                                    format!("[退出码 {}]\n{}", o.status.code().unwrap_or(-1), s)
+                            let cmd = self.run_cmd.trim().to_string();
+                            if !cmd.is_empty() {
+                                match classify_cmd(&cmd) {
+                                    (Risk::Forbidden, why) => {
+                                        self.run_out = format!(
+                                            "拒绝执行：{why}。这类命令璧合不执行，要做得自己开终端。"
+                                        );
+                                    }
+                                    (Risk::Confirm, why) => {
+                                        self.pending_run = Some(cmd);
+                                        self.pending_why = why;
+                                    }
+                                    (Risk::Safe, _) => self.exec(&cmd),
                                 }
-                                Err(e) => format!("跑不起来：{e}"),
-                            };
+                            }
                         }
                         if ui.button("清空").clicked() {
                             self.run_out.clear();
                         }
                     });
+                    ui.label(
+                        egui::RichText::new(
+                            "开发类命令（python / cargo / git 等）直接执行；其它先确认；删改文件的命令拒绝。",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    if let Some(cmd) = self.pending_run.clone() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("要执行「{cmd}」吗？{}。", self.pending_why));
+                            if ui.button("确认执行").clicked() {
+                                self.exec(&cmd);
+                                self.pending_run = None;
+                            }
+                            if ui.button("取消").clicked() {
+                                self.pending_run = None;
+                            }
+                        });
+                    }
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.label(egui::RichText::new(&self.run_out).monospace().small());
                     });
@@ -1282,6 +1378,21 @@ mod tests {
         assert_eq!(hits[0].path, dir.join("b.rs"), "代码应排在文档前面");
         assert!(info.contains("2 处匹配"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_tiers() {
+        assert_eq!(classify_cmd("cargo check").0, Risk::Safe);
+        assert_eq!(classify_cmd("python -m pytest").0, Risk::Safe);
+        assert_eq!(classify_cmd("explorer .").0, Risk::Confirm);
+        assert_eq!(classify_cmd("echo hi > a.py").0, Risk::Confirm, "重定向会覆盖文件，要确认");
+        assert_eq!(classify_cmd("del a.py").0, Risk::Forbidden);
+        assert_eq!(
+            classify_cmd("git status && rm -rf .").0,
+            Risk::Forbidden,
+            "复合命令按最严的一段算"
+        );
+        assert_eq!(classify_cmd("  ").0, Risk::Confirm, "空命令不放行也不报错");
     }
 
     #[test]
