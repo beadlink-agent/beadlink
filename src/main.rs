@@ -2469,17 +2469,32 @@ impl eframe::App for App {
                             egui::Color32::from_rgb(0x9a, 0x94, 0x8a)
                         };
                         ui.add_space(2.0);
+                        let row_h = ui.fonts(|f| f.row_height(&egui::FontId::monospace(font_size)));
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             for i in 1..=line_count {
-                                let mut t = egui::RichText::new(format!("{i:>4}"))
-                                    .font(egui::FontId::monospace(font_size))
-                                    .color(num_color);
-                                if marked.contains(&i) {
-                                    // AI 写过的行，行号变橙，一眼看得出是哪几行。
-                                    t = t.color(egui::Color32::from_rgb(0xd9, 0x8a, 0x3d));
-                                }
-                                ui.label(t);
+                                ui.horizontal(|ui| {
+                                    // 行号左边 3 像素的来源条：AI 改过的行是橙色
+                                    let (bar, _) = ui.allocate_exact_size(
+                                        egui::vec2(3.0, row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    if marked.contains(&i) {
+                                        ui.painter().rect_filled(
+                                            bar,
+                                            0.0,
+                                            egui::Color32::from_rgb(0xd9, 0x8a, 0x3d),
+                                        );
+                                    }
+                                    let mut t = egui::RichText::new(format!("{i:>4}"))
+                                        .font(egui::FontId::monospace(font_size))
+                                        .color(num_color);
+                                    if marked.contains(&i) {
+                                        t = t.color(egui::Color32::from_rgb(0xd9, 0x8a, 0x3d));
+                                    }
+                                    ui.label(t);
+                                });
                             }
                         });
                         let output = egui::TextEdit::multiline(&mut d.text)
