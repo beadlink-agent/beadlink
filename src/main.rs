@@ -621,6 +621,8 @@ struct App {
     prov_note: String,
     cmds: ProjectCmds,
     wrap_code: bool,
+    /// 折叠起来的目录（点一下目录行就收起/展开）
+    collapsed_dirs: std::collections::HashSet<PathBuf>,
     /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
     galley_cache: GalleyCache,
 }
@@ -741,6 +743,46 @@ fn extract_code_block(s: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 文件树的一行：要么是个目录（可折叠），要么是个文件。
+enum TreeRow {
+    Dir(PathBuf, usize, bool),
+    File(PathBuf, usize),
+}
+
+/// 把平铺的文件清单摊成树：目录第一次出现时插一行，折叠起来的目录下面不再列文件。
+fn build_tree_rows(
+    root: &Path,
+    files: &[PathBuf],
+    collapsed: &std::collections::HashSet<PathBuf>,
+) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    let mut done: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for f in files {
+        let rel = f.strip_prefix(root).unwrap_or(f);
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let mut acc = root.to_path_buf();
+        let mut skip = false;
+        for i in 0..comps.len().saturating_sub(1) {
+            acc = acc.join(&comps[i]);
+            let is_closed = collapsed.contains(&acc);
+            if done.insert(acc.clone()) {
+                rows.push(TreeRow::Dir(acc.clone(), i, is_closed));
+            }
+            if is_closed {
+                skip = true;
+                break;
+            }
+        }
+        if !skip {
+            rows.push(TreeRow::File(f.clone(), comps.len().saturating_sub(1)));
+        }
+    }
+    rows
 }
 
 /// 第 line 行（1 起）的字符范围，用来整行选中。
@@ -959,6 +1001,7 @@ impl App {
             prov_note: String::new(),
             cmds,
             wrap_code: false,
+            collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
         };
         app.refresh();
@@ -3044,6 +3087,7 @@ impl eframe::App for App {
                 let files = self.files.clone();
                 let root = self.root.clone();
                 let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
+                let rows = build_tree_rows(&self.root, &self.files, &self.collapsed_dirs);
                 // 只渲染看得见的那几行：几千个文件的项目不该每帧铺几千个标签
                 let row_h = 22.0;
                 let guide = if self.dark_mode {
@@ -3052,17 +3096,19 @@ impl eframe::App for App {
                     egui::Color32::from_rgb(0xc8, 0xbe, 0xae)
                 };
                 let mut pick: Option<PathBuf> = None;
-                egui::ScrollArea::vertical().show_rows(ui, row_h, files.len(), |ui, range| {
-                    for i in range {
-                        let p = &files[i];
-                        let rel = p.strip_prefix(&root).unwrap_or(p);
-                        // 目录几层就缩进几格，文件名只显示末段，不再摊开整条路径
-                        let depth = rel.components().count().saturating_sub(1);
-                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("?");
-                        let selected = active_path.as_deref() == Some(p.as_path());
+                let mut toggle: Option<PathBuf> = None;
+                egui::ScrollArea::vertical().show_rows(ui, row_h, rows.len(), |ui, range| {
+                    for row in &rows[range] {
+                        let (depth, is_dir, closed, path) = match row {
+                            TreeRow::Dir(p, d, c) => (*d, true, *c, p.clone()),
+                            TreeRow::File(p, d) => (*d, false, false, p.clone()),
+                        };
+                        let rel = path.strip_prefix(&root).unwrap_or(&path);
+                        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+                        let selected = active_path.as_deref() == Some(path.as_path());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            // 层级引导线：每往里一层画一条竖线，用来看清这个文件属于哪一层
+                            // 层级引导线：每往里一层画一条竖线
                             let cur = ui.cursor();
                             let painter = ui.painter().with_clip_rect(ui.clip_rect());
                             let top = cur.top();
@@ -3075,27 +3121,48 @@ impl eframe::App for App {
                                 ));
                             }
                             ui.add_space(4.0 + depth as f32 * 12.0);
-                            ui.label(
-                                egui::RichText::new("\u{E7C3}")
-                                    .family(egui::FontFamily::Name(ICON_FAMILY.into()))
-                                    .size(12.0)
-                                    .weak(),
-                            );
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    egui::RichText::new(name).size(13.0),
-                                )
-                                .on_hover_text(rel.display().to_string())
-                                .clicked()
-                            {
-                                pick = Some(p.clone());
+                            if is_dir {
+                                // 目录行：点一下就收起 / 展开
+                                let arrow = if closed { "▸" } else { "▾" };
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{arrow} {name}"))
+                                            .size(13.0)
+                                            .strong(),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                if resp.on_hover_text("点一下收起或展开").clicked() {
+                                    toggle = Some(path.clone());
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("\u{E7C3}")
+                                        .family(egui::FontFamily::Name(ICON_FAMILY.into()))
+                                        .size(12.0)
+                                        .weak(),
+                                );
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(name).size(13.0),
+                                    )
+                                    .on_hover_text(rel.display().to_string())
+                                    .clicked()
+                                {
+                                    pick = Some(path.clone());
+                                }
                             }
                         });
                     }
                 });
                 if let Some(p) = pick {
                     self.open(p);
+                }
+                if let Some(d) = toggle {
+                    if !self.collapsed_dirs.remove(&d) {
+                        self.collapsed_dirs.insert(d);
+                    }
                 }
             });
 
