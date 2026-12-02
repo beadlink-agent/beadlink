@@ -54,27 +54,52 @@ fn set_dark_titlebar() -> bool {
     true
 }
 
-/// 画一个图标按钮：所有图标统一 14 号字、28×28 的格子，
+/// 命中区 44×44、视觉 28×28。Apple HIG 的 44 是「点得准」的下限，不是「画得大」：
+/// 所以可点范围按 44 给，图标与鼠标悬停的底色仍按 28 画，界面不会因此变胖。
+const HIT: f32 = 44.0;
+const VIS: f32 = 28.0;
+
+/// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
 /// 免得大小不一看起来像拼凑的。悬停给出中文说明。
 fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
-    let text = egui::RichText::new(glyph)
-        .family(egui::FontFamily::Name(ICON_FAMILY.into()))
-        .size(14.0);
-    ui.add(egui::Button::new(text).min_size(egui::vec2(28.0, 28.0)))
-        .on_hover_text(tip)
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(HIT, HIT), egui::Sense::click());
+    let vis = egui::Rect::from_center_size(rect.center(), egui::vec2(VIS, VIS));
+    let accent = ui.visuals().widgets.hovered.bg_fill;
+    let painter = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        painter.rect_filled(vis, 4.0, ui.visuals().widgets.active.bg_fill);
+    } else if resp.hovered() {
+        painter.rect_filled(vis, 4.0, accent);
+    }
+    painter.text(
+        vis.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::new(14.0, egui::FontFamily::Name(ICON_FAMILY.into())),
+        ui.visuals().text_color(),
+    );
+    resp.on_hover_text(tip)
 }
 
 /// 窗口右上角的最小化 / 最大化 / 关闭：系统标题栏拆掉后得自己画。
+/// 命中区同样 44×44，但只画一个 26 高的浅底，别在标题栏上压出一排大色块。
 fn window_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
-    let text = egui::RichText::new(glyph)
-        .family(egui::FontFamily::Name(ICON_FAMILY.into()))
-        .size(12.0);
-    ui.add(
-        egui::Button::new(text)
-            .frame(false)
-            .min_size(egui::vec2(34.0, 26.0)),
-    )
-    .on_hover_text(tip)
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(HIT, HIT), egui::Sense::click());
+    let vis = egui::Rect::from_center_size(rect.center(), egui::vec2(34.0, 26.0));
+    let painter = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        painter.rect_filled(vis, 4.0, ui.visuals().widgets.active.bg_fill);
+    } else if resp.hovered() {
+        painter.rect_filled(vis, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    painter.text(
+        vis.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::new(12.0, egui::FontFamily::Name(ICON_FAMILY.into())),
+        ui.visuals().text_color(),
+    );
+    resp.on_hover_text(tip)
 }
 
 /// 一条菜单项：整行可点、悬停整行高亮、快捷键靠右。照 Windows 菜单的排法。
@@ -115,20 +140,36 @@ fn menu_item(
             egui::pos2(rect.right() - 10.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             shortcut,
-            egui::FontId::proportional(11.5),
+            egui::FontId::proportional(12.0),
             ui.visuals().weak_text_color(),
         );
     }
     resp
 }
 
-/// 顶栏里的文字按钮：跟图标按钮同一个格子和高度，视觉上不打架。
+/// 顶栏里的文字按钮：同上，命中区 44、视觉 28，选中与悬停靠底色区分。
 fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egui::Response {
-    let text = egui::RichText::new(label).size(12.0);
-    let btn = egui::Button::new(text)
-        .selected(selected)
-        .min_size(egui::vec2(0.0, 28.0));
-    ui.add(btn).on_hover_text(tip)
+    let font = egui::FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    let w = (galley.size().x + 20.0).max(44.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, HIT), egui::Sense::click());
+    let vis = egui::Rect::from_center_size(rect.center(), egui::vec2(w, VIS));
+    let painter = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        painter.rect_filled(vis, 4.0, ui.visuals().widgets.active.bg_fill);
+    } else if selected {
+        painter.rect_filled(vis, 4.0, ui.visuals().selection.bg_fill);
+    } else if resp.hovered() {
+        painter.rect_filled(vis, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    painter.galley(
+        vis.center() - galley.size() / 2.0,
+        galley,
+        ui.visuals().text_color(),
+    );
+    resp.on_hover_text(tip)
 }
 
 fn main() -> eframe::Result<()> {
@@ -928,7 +969,7 @@ impl App {
         use egui::{FontFamily::Proportional, FontId, TextStyle};
         style.text_styles = [
             (TextStyle::Heading, FontId::new(26.0, Proportional)),
-            (TextStyle::Body, FontId::new(14.0, Proportional)),
+            (TextStyle::Body, FontId::new(13.0, Proportional)),
             (TextStyle::Button, FontId::new(13.0, Proportional)),
             (TextStyle::Small, FontId::new(12.0, Proportional)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
@@ -3225,7 +3266,7 @@ impl eframe::App for App {
                             .unwrap_or("?"),
                         if self.tabs[i].dirty { " ●" } else { "" }
                     );
-                    let text = egui::RichText::new(label).size(12.5);
+                    let text = egui::RichText::new(label).size(12.0);
                     if ui
                         .add(
                             egui::Button::new(text)
@@ -3246,7 +3287,7 @@ impl eframe::App for App {
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("×").size(14.0).color(xcolor),
+                                egui::RichText::new("×").size(13.0).color(xcolor),
                             )
                             .frame(false)
                             .rounding(3.0)
@@ -3660,7 +3701,7 @@ impl eframe::App for App {
                             } else {
                                 format!("第 {from}–{to} 行（{} 行）", to - from + 1)
                             };
-                            ui.label(egui::RichText::new(title).size(11.5).weak());
+                            ui.label(egui::RichText::new(title).size(12.0).weak());
                             ui.add_space(2.0);
                             ui.separator();
                             if menu_item(ui, "解释这段", "Ctrl+1", w, true).clicked() {
