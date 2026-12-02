@@ -106,11 +106,17 @@ fn main() -> eframe::Result<()> {
 
     // --bench <文件>：量一次语法着色排版要多久，冷（第一次）与热（缓存命中）各一次。
     if let Some(pos) = argv.iter().position(|a| a == "--bench") {
-        let file = argv.get(pos + 1).cloned().unwrap_or_default();
+        let file = argv
+            .iter()
+            .skip(pos + 1)
+            .find(|a| !a.starts_with("--"))
+            .cloned()
+            .unwrap_or_default();
         let Ok(text) = std::fs::read_to_string(&file) else {
             println!("FAIL: 读不到 {file}");
             std::process::exit(2);
         };
+        let plain = argv.iter().any(|a| a == "--plain");
         let ctx = egui::Context::default();
         let cache: GalleyCache = Arc::new(std::sync::Mutex::new(None));
         let mut cold = 0.0f64;
@@ -120,14 +126,25 @@ fn main() -> eframe::Result<()> {
             let t0 = std::time::Instant::now();
             ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let mut l = layouter_for(
-                        Some(PathBuf::from(&file)),
-                        true,
-                        false,
-                        13.0,
-                        cache.clone(),
-                    );
-                    let _ = l(ui, &text, 1200.0);
+                    if plain {
+                        // 同样的内容、同样的字体，只是不分词：用来分离「排版」与「分词」两笔成本
+                        let job = egui::text::LayoutJob::simple(
+                            text.clone(),
+                            egui::FontId::monospace(13.0),
+                            egui::Color32::WHITE,
+                            f32::INFINITY,
+                        );
+                        let _ = ui.fonts(|f| f.layout_job(job));
+                    } else {
+                        let mut l = layouter_for(
+                            Some(PathBuf::from(&file)),
+                            true,
+                            false,
+                            13.0,
+                            cache.clone(),
+                        );
+                        let _ = l(ui, &text, 1200.0);
+                    }
                 });
             });
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
