@@ -16,13 +16,23 @@ $embed = 'C:\Users\xiaoa\DeepSeek Bot\tools\embed-icon.ps1'
 # dlltool 在 gnu 工具链的 self-contained 目录里，不在 PATH 上。
 # 在已有 target\ 缓存的目录里编不会碰到它，但「从零恢复」时链接会报
 # error calling dlltool: program not found——把那个目录加进 PATH 才编得动。
-$sc = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
+# 有的环境（例如被沙箱清过变量的子进程）里 $env:USERPROFILE 是空的，
+# 直接拼路径会报 Join-Path: argument is null；用系统 API 兜底拿用户目录。
+$home_dir = $env:USERPROFILE
+if ([string]::IsNullOrEmpty($home_dir)) { $home_dir = [Environment]::GetFolderPath('UserProfile') }
+$sc = Join-Path $home_dir '.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
 if (Test-Path (Join-Path $sc 'dlltool.exe')) {
     $env:PATH = $sc + ';' + $env:PATH
 }
 
 # No MSVC linker on this machine: the gnu toolchain is the one that links.
-& "$env:USERPROFILE\.cargo\bin\cargo.exe" +stable-x86_64-pc-windows-gnu build --release
+# 注意：cargo 只看文件修改时间。源码的 mtime 若比 target\release\bihe.exe 还早
+# （复制、还原、检出保留旧时间戳时会发生），它会报 Finished in 0.5s 什么都不编，
+# 于是「改了代码但行为没变」。遇到这种情况先把 src\*.rs 的时间戳刷成现在再编：
+#   Get-ChildItem src\*.rs | ForEach-Object { $_.LastWriteTime = Get-Date }
+$cargo = Join-Path $home_dir '.cargo\bin\cargo.exe'
+if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
+& $cargo +stable-x86_64-pc-windows-gnu build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 if (-not (Test-Path $exe)) { throw "missing $exe" }
