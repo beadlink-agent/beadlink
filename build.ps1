@@ -22,7 +22,10 @@ $home_dir = $env:USERPROFILE
 if ([string]::IsNullOrEmpty($home_dir)) { $home_dir = [Environment]::GetFolderPath('UserProfile') }
 $sc = Join-Path $home_dir '.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained'
 if (Test-Path (Join-Path $sc 'dlltool.exe')) {
-    $env:PATH = $sc + ';' + $env:PATH
+    # 必须追加到 PATH 末尾，不能前置：self-contained 里那个 x86_64-w64-mingw32-gcc.exe
+    # 只是个包装器，放在前面会盖住 WinGet 装的真 mingw（WinLibs UCRT），链接时
+    # 找不到 crt2.o / crtbegin.o / -lbcrypt，报 "ld: cannot find crt2.o"。
+    $env:PATH = $env:PATH + ';' + $sc
 }
 
 # No MSVC linker on this machine: the gnu toolchain is the one that links.

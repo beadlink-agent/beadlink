@@ -2562,7 +2562,10 @@ impl eframe::App for App {
                 if icon_button(ui, "\u{E74E}", "保存（Ctrl+S）").clicked() {
                     self.save();
                 }
-                if icon_button(ui, "\u{E8E5}", "打开（Ctrl+P）").clicked() {
+                // 打开：用「打开的文件夹」（E838 FolderOpen）而不是 OpenFile（E8E5）。
+                // E8E5 在 14px 下画出来和保存（E74E 软盘）几乎一样，都是个文档轮廓，
+                // 一排里出现两个同样的图形就是上面那次「图标显示错误」的直接原因。
+                if icon_button(ui, "\u{E838}", "打开（Ctrl+P）").clicked() {
                     self.quick_open = true;
                     self.quick_query.clear();
                 }
@@ -2642,14 +2645,18 @@ impl eframe::App for App {
                 {
                     self.dark_mode = !self.dark_mode;
                 }
+                // 文字按钮之间留一点空：text_button 的底色只在悬停时出现，
+                // 静止时两段字会看着连成一句（"AI 折行"这种），像是一个坏掉的按钮。
                 if text_button(ui, "A-", "字号小一号", false).clicked() {
                     self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
                     self.save_font();
                 }
+                ui.add_space(2.0);
                 if text_button(ui, "A+", "字号大一号", false).clicked() {
                     self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
                     self.save_font();
                 }
+                ui.add_space(2.0);
                 if text_button(ui, "折行", "开关长行折行", self.wrap_code).clicked() {
                     self.wrap_code = !self.wrap_code;
                     self.status = if self.wrap_code {
@@ -2693,6 +2700,7 @@ impl eframe::App for App {
                     if icon_button(ui, "\u{E713}", "设置").clicked() {
                         self.show_settings = true;
                     }
+                    ui.add_space(2.0);
                     if text_button(ui, "AI", "AI 面板：解释、注释、修改", self.ai_open).clicked() {
                         self.ai_open = !self.ai_open;
                         if self.ai_open {
