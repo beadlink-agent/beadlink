@@ -15,6 +15,13 @@ pub struct Config {
     pub key_blob: String,
     /// 代码字号。0 表示没设过，用默认。
     pub font_size: f32,
+    /// 上次退出时开着的文件（工作区相对路径按绝对路径存），按顺序恢复。
+    pub last_files: Vec<String>,
+    /// 上次停留的标签序号。
+    pub last_active: usize,
+    /// 文件栏宽度与是否收起。
+    pub tree_w: f32,
+    pub tree_collapsed: bool,
 }
 
 pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
@@ -29,6 +36,10 @@ impl Config {
             beadlink_url: String::new(),
             key_blob: String::new(),
             font_size: DEFAULT_FONT,
+            last_files: Vec::new(),
+            last_active: 0,
+            tree_w: 370.0,
+            tree_collapsed: false,
         }
     }
 
@@ -107,6 +118,25 @@ pub fn load_from(path: &std::path::Path) -> Config {
         .and_then(|x| x.as_f64())
         .map(|x| x as f32)
         .unwrap_or(DEFAULT_FONT);
+    cfg.last_files = v
+        .get("last_files")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    cfg.last_active = v
+        .get("last_active")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as usize;
+    cfg.tree_w = v
+        .get("tree_w")
+        .and_then(|x| x.as_f64())
+        .map(|x| x as f32)
+        .filter(|w| *w >= 200.0 && *w <= 560.0)
+        .unwrap_or(370.0);
+    cfg.tree_collapsed = v
+        .get("tree_collapsed")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     cfg
 }
 
@@ -124,6 +154,10 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "beadlink_url": cfg.beadlink_url,
         "key_blob": cfg.key_blob,
         "font_size": cfg.font_size,
+        "last_files": cfg.last_files,
+        "last_active": cfg.last_active,
+        "tree_w": cfg.tree_w,
+        "tree_collapsed": cfg.tree_collapsed,
     });
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
 }

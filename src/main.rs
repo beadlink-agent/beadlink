@@ -1117,9 +1117,9 @@ impl App {
             collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
-            tree_w: 370.0,
+            tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
-            tree_collapsed: false,
+            tree_collapsed: saved_cfg.tree_collapsed,
         };
         // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
         app.brand_tex = Some(cc.egui_ctx.load_texture(
@@ -1128,6 +1128,19 @@ impl App {
             egui::TextureOptions::LINEAR,
         ));
         app.refresh();
+        // 回到上次离开的地方：把上次开着的文件重新打开，并停在那个标签上。
+        // 命令行显式给了文件时不覆盖它——那是「从这里打开」的意思。
+        if open_file.is_none() {
+            for f in saved_cfg.last_files.iter() {
+                let p = PathBuf::from(f);
+                if p.exists() {
+                    app.open(p);
+                }
+            }
+            if !app.tabs.is_empty() && saved_cfg.last_active < app.tabs.len() {
+                app.active = saved_cfg.last_active;
+            }
+        }
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
         // 这台机器上没法给 egui 窗口模拟点击，靠它确认面板能出来、结果对不对；平时不生效。
         if std::env::var("BIHE_SEARCH_DEMO").is_ok() {
@@ -1198,6 +1211,7 @@ impl App {
         self.prov_dirty = true;
         if let Some(i) = self.tabs.iter().position(|d| d.path == path) {
             self.active = i;
+            self.save_session();
             return;
         }
         match Doc::load(path.clone()) {
@@ -1209,6 +1223,21 @@ impl App {
             }
             None => self.status = "读不了这个文件".into(),
         }
+        self.save_session();
+    }
+
+    /// 把「现在开着哪些文件、停在哪一个、文件栏什么状态」写回配置。
+    /// 每次开/关文件、收起/展开文件栏时调用：文件很小，不必等退出再存。
+    fn save_session(&mut self) {
+        self.cfg.last_files = self
+            .tabs
+            .iter()
+            .map(|d| d.path.display().to_string())
+            .collect();
+        self.cfg.last_active = self.active;
+        self.cfg.tree_w = self.tree_w;
+        self.cfg.tree_collapsed = self.tree_collapsed;
+        let _ = secret::save(&self.cfg);
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -1218,6 +1247,7 @@ impl App {
                 self.active = self.tabs.len() - 1;
             }
         }
+        self.save_session();
     }
 
     /// 流结束后解析多文件结果，并记下每个文件此刻的磁盘哈希当基线。
