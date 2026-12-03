@@ -2633,9 +2633,6 @@ impl eframe::App for App {
                         self.ai_open = false;
                     }
                 }
-                if text_button(ui, "{}", "跳到配对的括号（Ctrl+M）", false).clicked() {
-                    jump_bracket = true;
-                }
                 ui.separator();
 
                 // 显示
@@ -2648,26 +2645,9 @@ impl eframe::App for App {
                 {
                     self.dark_mode = !self.dark_mode;
                 }
-                // 文字按钮之间留一点空：text_button 的底色只在悬停时出现，
-                // 静止时两段字会看着连成一句（"AI 折行"这种），像是一个坏掉的按钮。
-                if text_button(ui, "A-", "字号小一号", false).clicked() {
-                    self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
-                    self.save_font();
-                }
-                ui.add_space(2.0);
-                if text_button(ui, "A+", "字号大一号", false).clicked() {
-                    self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
-                    self.save_font();
-                }
-                ui.add_space(2.0);
-                if text_button(ui, "折行", "开关长行折行", self.wrap_code).clicked() {
-                    self.wrap_code = !self.wrap_code;
-                    self.status = if self.wrap_code {
-                        "长行折行了；折出来的续行没有行号".into()
-                    } else {
-                        "长行不折，横向滚动；行号与内容一一对应".into()
-                    };
-                }
+                // 显示类的四个（字号、折行、跳括号）挪到状态栏右侧：
+                // 顶栏放 21 个按钮时，44 的命中区在 1.5 倍缩放下能把整条顶栏铺满，
+                // 关闭按钮会被挤掉半个。顶栏只留高频操作，低频的让位。
                 if icon_button(ui, "\u{E72C}", "刷新文件树").clicked() {
                     self.refresh();
                     self.status = "文件树已刷新".into();
@@ -2746,6 +2726,29 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new(&self.status).small().weak());
+                // 显示类操作放在状态栏右端：顶栏留给高频的文件与结构操作。
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if text_button(ui, "折行", "开关长行折行", self.wrap_code).clicked() {
+                        self.wrap_code = !self.wrap_code;
+                        self.status = if self.wrap_code {
+                            "长行折行了；折出来的续行没有行号".into()
+                        } else {
+                            "长行不折，横向滚动；行号与内容一一对应".into()
+                        };
+                    }
+                    ui.add_space(2.0);
+                    if text_button(ui, "A+", "字号大一号", false).clicked() {
+                        self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
+                        self.save_font();
+                    }
+                    if text_button(ui, "A-", "字号小一号", false).clicked() {
+                        self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
+                        self.save_font();
+                    }
+                    if text_button(ui, "{}", "跳到配对的括号（Ctrl+M）", false).clicked() {
+                        jump_bracket = true;
+                    }
+                });
             });
         });
 
