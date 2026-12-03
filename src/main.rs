@@ -54,12 +54,12 @@ fn set_dark_titlebar() -> bool {
     true
 }
 
-/// 命中区 40×40、视觉 28×28。Apple HIG 的 44 是「点得准」的下限，不是「画得大」：
-/// 可点范围按 40 给，图标与鼠标悬停的底色仍按 28 画。
-/// 为什么不是 44：顶栏现在挤了 21 个按钮，44 在 1.5 倍缩放下会变成 66 物理像素，
-/// 一条顶栏直接铺满 1440 的窗口，右侧的关闭按钮被左侧的「运行」压掉半个——
-/// 那就是「顶部错位」的成因。40 仍高于 32 的最小可靠点击尺寸。
-const HIT: f32 = 40.0;
+/// 命中区 44×44、视觉 28×28。44 是 Apple HIG 给的「点得准」下限，不是「画得大」：
+/// 可点范围按 44 给，图标与鼠标悬停的底色仍按 28 画，界面不会因此变胖。
+/// 顶栏一度挤到关闭按钮被压掉半个，当时的临时办法是把 44 收到 40——那是错的：
+/// 正确的解法是把按钮变少（显示类的四个已移到状态栏），按钮从 21 个减到 17 个之后
+/// 44 放得下，这里恢复成 HIG 的 44。
+const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
 /// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
@@ -156,7 +156,7 @@ fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egu
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
-    let w = (galley.size().x + 14.0).max(36.0);
+    let w = (galley.size().x + 20.0).max(44.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, HIT), egui::Sense::click());
     let vis = egui::Rect::from_center_size(rect.center(), egui::vec2(w, VIS));
     let painter = ui.painter();
