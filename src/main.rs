@@ -3711,23 +3711,20 @@ impl eframe::App for App {
                             // 竖线压在该层「文件夹图标」的中轴上（用户要求：画在文件夹正下方）。
                             // 行内排法是 箭头(2 + 12) 然后文件夹(15)，所以文件夹中心在行起点右侧 2+12+7.5=21.5。
                             const FOLDER_CENTER: f32 = 21.5;
+                            let stroke = egui::Stroke::new(1.0, guide);
                             for lvl in 0..depth {
                                 let x = cur.left() + BASE + lvl as f32 * STEP + FOLDER_CENTER;
+                                // 每一层都画满整根竖线：末级只在中间多接一段横线。
+                                // 之前末级只画到行中间就拐弯，线看着短一截，整列不连贯。
+                                painter.add(egui::Shape::line_segment(
+                                    [egui::pos2(x, top), egui::pos2(x, bottom)],
+                                    stroke,
+                                ));
                                 if lvl + 1 == depth {
-                                    // 末级折一段横线，收在本行内容起点前 4px，与箭头对齐
                                     let end = cur.left() + indent - 4.0;
-                                    painter.add(egui::Shape::line(
-                                        vec![
-                                            egui::pos2(x, top),
-                                            egui::pos2(x, mid),
-                                            egui::pos2(end, mid),
-                                        ],
-                                        egui::Stroke::new(1.0, guide),
-                                    ));
-                                } else {
                                     painter.add(egui::Shape::line_segment(
-                                        [egui::pos2(x, top), egui::pos2(x, bottom)],
-                                        egui::Stroke::new(1.0, guide),
+                                        [egui::pos2(x, mid), egui::pos2(end, mid)],
+                                        stroke,
                                     ));
                                 }
                             }
