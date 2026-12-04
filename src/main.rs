@@ -719,6 +719,13 @@ enum DlgKind {
     Rename,
 }
 
+/// 仓库的 git 状态：分支名 + 每个文件的改动标记（M/A/D/U/R）
+#[derive(Default)]
+struct GitInfo {
+    branch: String,
+    marks: std::collections::HashMap<String, char>,
+}
+
 struct App {
     root: PathBuf,
     files: Vec<PathBuf>,
@@ -729,6 +736,8 @@ struct App {
 
     /// 顶栏左上角那枚标记（与窗口图标同图）
     brand_tex: Option<egui::TextureHandle>,
+    /// git 分支与改动标记，随文件树一起刷新
+    git: GitInfo,
     /// 左侧文件栏宽度：固定值，不跟内容走
     tree_w: f32,
     /// 文件树的筛选词：打字即过滤
@@ -1183,6 +1192,7 @@ impl App {
             collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
+            git: GitInfo::default(),
             tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
             tree_collapsed: saved_cfg.tree_collapsed,
@@ -1277,11 +1287,52 @@ impl App {
         app
     }
 
+    /// 读一次 git 状态：分支 + 改动清单。只用 porcelain，不碰仓库内容。
+    fn refresh_git(&mut self) {
+        let out = Command::new("git")
+            .args(["status", "--porcelain", "-uall"])
+            .current_dir(&self.root)
+            .output();
+        let branch = Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(&self.root)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let mut marks = std::collections::HashMap::new();
+        if let Ok(o) = out {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let xy = &line[..2];
+                let path = line[3..].trim();
+                // 重命名写成 "old -> new"，取后半段
+                let path = path.rsplit(" -> ").next().unwrap_or(path);
+                let c = if xy.contains('D') {
+                    'D'
+                } else if xy.contains('R') {
+                    'R'
+                } else if xy.contains('A') || xy == "??" {
+                    'A'
+                } else if xy.contains('M') {
+                    'M'
+                } else {
+                    '*'
+                };
+                marks.insert(path.replace('\\', "/"), c);
+            }
+        }
+        self.git = GitInfo { branch, marks };
+    }
+
     fn refresh(&mut self) {
         let mut out = Vec::new();
         walk(&self.root, &mut out);
         self.files = out;
         self.cmds = load_project_cmds(&self.root);
+        self.refresh_git();
     }
 
     fn doc(&mut self) -> Option<&mut Doc> {
@@ -1465,6 +1516,7 @@ impl App {
     /// 保存。带基线校验：如果这段内容是 AI 生成的，落盘前要确认磁盘上那份
     /// 在生成期间没被别人改过——改过就拒绝，免得把别人的改动一键盖掉。
     fn save(&mut self) {
+
         let Some(d) = self.tabs.get_mut(self.active) else { return };
         let path = d.path.clone();
         if let Some(base) = d.base {
@@ -2883,6 +2935,17 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new(&self.status).small().weak());
+                // git：分支名与改动条数，一眼知道现在在哪个分支、动了多少
+                if !self.git.branch.is_empty() {
+                    ui.separator();
+                    let n = self.git.marks.len();
+                    let txt = if n == 0 {
+                        format!("git {}", self.git.branch)
+                    } else {
+                        format!("git {} · {} 处改动", self.git.branch, n)
+                    };
+                    ui.label(egui::RichText::new(txt).small().weak());
+                }
                 // 显示类操作放在状态栏右端：顶栏留给高频的文件与结构操作。
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if text_button(ui, "折行", "开关长行折行", self.wrap_code).clicked() {
@@ -3531,6 +3594,8 @@ impl eframe::App for App {
                 };
                 let mut pick: Option<PathBuf> = None;
                 let mut toggle: Option<PathBuf> = None;
+                // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
+                let git_marks = self.git.marks.clone();
                 egui::ScrollArea::vertical().show_rows(ui, row_h, rows.len(), |ui, range| {
                     for row in &rows[range] {
                         let (depth, is_dir, closed, path) = match row {
@@ -3662,6 +3727,23 @@ impl eframe::App for App {
                                     name_font,
                                     ui.visuals().text_color(),
                                 );
+                                // git 标记：只在这行有改动时出现，靠右画，不挤文件名
+                                let rel_key = rel.to_string_lossy().replace('\\', "/");
+                                if let Some(&m) = git_marks.get(&rel_key) {
+                                    let color = match m {
+                                        'M' => egui::Color32::from_rgb(0xc4, 0x73, 0x2a),
+                                        'A' => egui::Color32::from_rgb(0x4c, 0xa6, 0x6b),
+                                        'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
+                                        _ => ui.visuals().weak_text_color(),
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(trect.right() - 8.0, trect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        m.to_string(),
+                                        egui::FontId::proportional(13.0),
+                                        color,
+                                    );
+                                }
                                 if tresp.on_hover_text(rel.display().to_string()).clicked() {
                                     pick = Some(path.clone());
                                 }
