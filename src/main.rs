@@ -4142,11 +4142,12 @@ impl eframe::App for App {
                                 ui.painter().text(
                                     egui::pos2(trect.left() + 4.0, trect.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    shown,
-                                    file_font,
+                                    shown.clone(),
+                                    file_font.clone(),
                                     ui.visuals().text_color(),
                                 );
-                                // git 标记：只在这行有改动时出现，靠右画，不挤文件名
+                                // git 标记：跟着文件名后面走，隔 8 像素。
+                                // 之前贴死在行尾，短文件名下面会空出一大段，看着像没连上。
                                 let rel_key = rel.to_string_lossy().replace('\\', "/");
                                 if let Some(&m) = git_marks.get(&rel_key) {
                                     let color = match m {
@@ -4155,9 +4156,20 @@ impl eframe::App for App {
                                         'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
                                         _ => ui.visuals().weak_text_color(),
                                     };
+                                    let name_w = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            shown.clone(),
+                                            file_font.clone(),
+                                            egui::Color32::WHITE,
+                                        )
+                                        .size()
+                                        .x
+                                    });
+                                    let mx = (trect.left() + 4.0 + name_w + 8.0)
+                                        .min(trect.right() - 12.0);
                                     ui.painter().text(
-                                        egui::pos2(trect.right() - 8.0, trect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
+                                        egui::pos2(mx, trect.center().y),
+                                        egui::Align2::LEFT_CENTER,
                                         m.to_string(),
                                         egui::FontId::proportional(13.0),
                                         color,
@@ -4328,7 +4340,7 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::same(13.0))
                         .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let gutter_w = 34.0;
+                        let gutter_w = 21.0;
                         let gutter_left = ui.cursor().min.x;
                         ui.allocate_space(egui::vec2(gutter_w, 0.0));
                         let output = egui::TextEdit::multiline(&mut d.text)
