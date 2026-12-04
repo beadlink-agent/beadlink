@@ -2651,8 +2651,12 @@ impl eframe::App for App {
                 ui.add_space(12.0);
 
                 // 窗口拉窄就把低频按钮收进「更多」：挤了先减按钮，不缩命中区。
-                // 阈值按“品牌 + 保存/打开 + 搜索/大纲 + 主题 + 运行/AI + 三个窗口按钮 + 更多”算。
-                let compact = ui.available_width() < 880.0;
+                // 判据不是窗口多宽，而是“留给左边图标的余量”：右边那组（三个窗口按钮、
+                // 设置、AI、运行，外加两条分隔）实测要吃掉三百三十多点，这里按 400 扣，
+                // 宁可早一点收起来，也不要两边挤在一起。
+                const RIGHT_RESERVE: f32 = 400.0;
+                let room = (ui.available_width() - RIGHT_RESERVE).max(0.0);
+                let compact = room < 44.0 * 7.0;
 
                 // 文件：保存与打开是最高频的两个，任何宽度都留在明面上
                 if icon_button(ui, "\u{E74E}", "保存（Ctrl+S）").clicked() {
