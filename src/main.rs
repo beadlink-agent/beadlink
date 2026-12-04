@@ -54,6 +54,43 @@ fn set_dark_titlebar() -> bool {
     true
 }
 
+
+thread_local! {
+    // 只在尺寸或最大化状态变化时才重设窗口区域，别每帧都调
+    static LAST_REGION: std::cell::Cell<Option<((u32, u32), bool)>> = std::cell::Cell::new(None);
+}
+
+/// 把窗口本身裁成圆角：拆掉系统标题栏之后，客户区是方的，面板会一直画到直角，
+/// DWM 的圆角也就看不出来了。这里直接给窗口设圆角区域，四角真的被切掉。
+#[cfg(windows)]
+fn set_round_region(w: u32, h: u32, rounded: bool) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let title: Vec<u16> = "璧合\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        if !rounded {
+            SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            return true;
+        }
+        const D: i32 = 12; // 直径 12 ≈ 半径 6，跟 theme 里的 window_rounding 一致
+        let rgn = CreateRoundRectRgn(0, 0, w as i32 + 1, h as i32 + 1, D, D);
+        if rgn.is_null() {
+            return false;
+        }
+        SetWindowRgn(hwnd, rgn, 1);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn set_round_region(_w: u32, _h: u32, _rounded: bool) -> bool {
+    true
+}
+
 /// 命中区 44×44、视觉 28×28。44 是 Apple HIG 给的「点得准」下限，不是「画得大」：
 /// 可点范围按 44 给，图标与鼠标悬停的底色仍按 28 画，界面不会因此变胖。
 /// 顶栏一度挤到关闭按钮被压掉半个，当时的临时办法是把 44 收到 40——那是错的：
@@ -1143,9 +1180,24 @@ impl App {
             tree_collapsed: saved_cfg.tree_collapsed,
         };
         // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
+        // 图标原稿自带一块深色底（26,29,35），在浅色界面里就是个突兀的黑方块；
+        // 这里把接近底色的像素抠成透明，只留标志本身，深浅两种主题下都干净。
+        let mut brand = egui::ColorImage::from_rgba_unmultiplied(
+            [64, 64],
+            include_bytes!("icon64.rgba"),
+        );
+        for px in brand.pixels.iter_mut() {
+            let [r, g, b, a] = px.to_array();
+            let near_bg = (r as i32 - 26).abs() < 16
+                && (g as i32 - 29).abs() < 16
+                && (b as i32 - 35).abs() < 16;
+            if a > 0 && near_bg {
+                *px = egui::Color32::TRANSPARENT;
+            }
+        }
         app.brand_tex = Some(cc.egui_ctx.load_texture(
             "brand",
-            egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("icon64.rgba")),
+            brand,
             egui::TextureOptions::LINEAR,
         ));
         app.refresh();
@@ -2395,6 +2447,16 @@ impl eframe::App for App {
         // 窗口句柄要等系统建好窗口才有，前几帧找不到就下一帧再试
         if !self.titlebar_done && set_dark_titlebar() {
             self.titlebar_done = true;
+        }
+        // 圆角：窗口不是最大化时把窗口区域裁圆，最大化时恢复方角
+        {
+            let sz = ctx.screen_rect().size();
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            let key = ((sz.x as u32, sz.y as u32), maxed);
+            let need = LAST_REGION.with(|c| c.get() != Some(key));
+            if need && set_round_region(key.0 .0, key.0 .1, !maxed) {
+                LAST_REGION.with(|c| c.set(Some(key)));
+            }
         }
         let want = if self.dark_mode {
             self.dark_visuals.clone()
