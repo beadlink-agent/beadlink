@@ -1101,7 +1101,7 @@ impl App {
         use egui::{FontFamily::Proportional, FontId, TextStyle};
         style.text_styles = [
             (TextStyle::Heading, FontId::new(26.0, Proportional)),
-            (TextStyle::Body, FontId::new(13.0, Proportional)),
+            (TextStyle::Body, FontId::new(15.0, Proportional)),
             (TextStyle::Button, FontId::new(13.0, Proportional)),
             (TextStyle::Small, FontId::new(12.0, Proportional)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
@@ -2700,7 +2700,7 @@ impl eframe::App for App {
                     ui.add(egui::Image::new((tex.id(), egui::vec2(sz, sz))));
                     ui.add_space(8.0);
                 }
-                ui.add_space(12.0);
+                ui.add_space(13.0);
 
                 // 窗口拉窄就把低频按钮收进「更多」：挤了先减按钮，不缩命中区。
                 // 判据不是窗口多宽，而是“留给左边图标的余量”：右边那组（三个窗口按钮、
@@ -2835,7 +2835,7 @@ impl eframe::App for App {
                     if icon_button(ui, "\u{E713}", "设置").clicked() {
                         self.show_settings = true;
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     if text_button(ui, "AI", "AI 面板：解释、注释、修改", self.ai_open).clicked() {
                         self.ai_open = !self.ai_open;
                         if self.ai_open {
@@ -2956,7 +2956,7 @@ impl eframe::App for App {
                             "长行不折，横向滚动；行号与内容一一对应".into()
                         };
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     if text_button(ui, "A+", "字号大一号", false).clicked() {
                         self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
                         self.save_font();
@@ -3491,7 +3491,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     // 箭头要正中对齐：按面板实际宽度算位置，不用固定留白猜
                     let w = ui.available_width();
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let (rect, resp) = ui.allocate_exact_size(
                         egui::vec2(w, 28.0),
                         egui::Sense::click(),
@@ -3666,7 +3666,7 @@ impl eframe::App for App {
                                     egui::pos2(x, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     if closed { "▸" } else { "▾" },
-                                    egui::FontId::proportional(10.0),
+                                    egui::FontId::proportional(12.0),
                                     weak,
                                 );
                                 x += 12.0;
@@ -4216,14 +4216,14 @@ impl eframe::App for App {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.set_min_width(w);
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
                             let title = if from == to {
                                 format!("第 {from} 行")
                             } else {
                                 format!("第 {from}–{to} 行（{} 行）", to - from + 1)
                             };
                             ui.label(egui::RichText::new(title).size(12.0).weak());
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
                             ui.separator();
                             if menu_item(ui, "解释这段", "Ctrl+1", w, true).clicked() {
                                 act = Some(AiTask::Explain);
