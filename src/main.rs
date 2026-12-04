@@ -757,6 +757,8 @@ enum DlgKind {
 struct GitInfo {
     branch: String,
     marks: std::collections::HashMap<String, char>,
+    /// 按路径排好的改动清单，面板里直接照这个列
+    files: Vec<(String, char)>,
 }
 
 struct App {
@@ -771,6 +773,10 @@ struct App {
     brand_tex: Option<egui::TextureHandle>,
     /// git 分支与改动标记，随文件树一起刷新
     git: GitInfo,
+    /// git 面板：改动清单与当前看的那份 diff
+    git_panel: bool,
+    git_diff_path: String,
+    git_diff_text: String,
     /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
     splash_start: std::time::Instant,
     /// 深浅切换时的过渡：旧底色、起始时刻、以及从哪个点向外扩散
@@ -1230,6 +1236,9 @@ impl App {
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
             git: GitInfo::default(),
+            git_panel: false,
+            git_diff_path: String::new(),
+            git_diff_text: String::new(),
             splash_start: std::time::Instant::now(),
             theme_fade: None,
             tree_w: saved_cfg.tree_w,
@@ -1326,6 +1335,36 @@ impl App {
         app
     }
 
+    /// 读某个文件相对 HEAD 的 diff。未跟踪的新文件用 --no-index 跟空文件比。
+    fn load_diff(&mut self, rel: &str) {
+        self.git_diff_path = rel.to_string();
+        let out = no_window(std::process::Command::new("git"))
+            .args(["diff", "--no-color", "--", rel])
+            .current_dir(&self.root)
+            .output();
+        let mut text = match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Err(e) => format!("跑不起来：{e}"),
+        };
+        if text.trim().is_empty() {
+            // 未跟踪文件：git diff 不会给出内容，直接读文件正文当作新增
+            let full = self.root.join(rel);
+            match std::fs::read_to_string(&full) {
+                Ok(body) => {
+                    let mut s = String::from("（新文件，未纳入 git，下面是全文）\n");
+                    for line in body.lines().take(400) {
+                        s.push('+');
+                        s.push_str(line);
+                        s.push('\n');
+                    }
+                    text = s;
+                }
+                Err(e) => text = format!("读不了这个文件：{e}"),
+            }
+        }
+        self.git_diff_text = text;
+    }
+
     /// 读一次 git 状态：分支 + 改动清单。只用 porcelain，不碰仓库内容。
     fn refresh_git(&mut self) {
         let out = no_window(Command::new("git"))
@@ -1363,7 +1402,13 @@ impl App {
                 marks.insert(path.replace('\\', "/"), c);
             }
         }
-        self.git = GitInfo { branch, marks };
+        let mut files: Vec<(String, char)> = marks.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        self.git = GitInfo {
+            branch,
+            marks,
+            files,
+        };
     }
 
     fn refresh(&mut self) {
@@ -3105,7 +3150,7 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new(&self.status).small().weak());
-                // git：分支名与改动条数，一眼知道现在在哪个分支、动了多少
+                // git：分支名与改动条数，点一下开面板看 diff
                 if !self.git.branch.is_empty() {
                     ui.separator();
                     let n = self.git.marks.len();
@@ -3114,7 +3159,18 @@ impl eframe::App for App {
                     } else {
                         format!("git {} · {} 处改动", self.git.branch, n)
                     };
-                    ui.label(egui::RichText::new(txt).small().weak());
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(txt).small().weak()).frame(false))
+                        .on_hover_text("看改动清单与 diff")
+                        .clicked()
+                    {
+                        self.git_panel = !self.git_panel;
+                        if self.git_panel && self.git_diff_path.is_empty() {
+                            if let Some((p, _)) = self.git.files.first().cloned() {
+                                self.load_diff(&p);
+                            }
+                        }
+                    }
                 }
                 // 显示类操作放在状态栏右端：顶栏留给高频的文件与结构操作。
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3201,6 +3257,87 @@ impl eframe::App for App {
         if self.show_run {
             let mut run_now: Option<String> = None;
             let mut git_now = false;
+            // git 面板：左边改动清单，右边这份文件的 diff
+            if self.git_panel {
+                let mut open_path: Option<String> = None;
+                let mut close_panel = false;
+                egui::TopBottomPanel::bottom("gitpane")
+                    .resizable(true)
+                    .default_height(220.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("git · {}", self.git.branch)).strong());
+                            ui.label(
+                                egui::RichText::new(format!("{} 处改动", self.git.files.len()))
+                                    .weak()
+                                    .small(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("关闭").clicked() {
+                                    close_panel = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        ui.columns(2, |cols| {
+                            egui::ScrollArea::vertical().id_source("gitfiles").show(&mut cols[0], |ui| {
+                                if self.git.files.is_empty() {
+                                    ui.label(egui::RichText::new("工作区是干净的").weak().small());
+                                }
+                                for (path, mark) in &self.git.files {
+                                    let color = match mark {
+                                        'M' => egui::Color32::from_rgb(0xc4, 0x73, 0x2a),
+                                        'A' => egui::Color32::from_rgb(0x4c, 0xa6, 0x6b),
+                                        'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
+                                        _ => ui.visuals().weak_text_color(),
+                                    };
+                                    let selected = self.git_diff_path == *path;
+                                    let label = format!("{} {}", mark, path);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(label).size(13.0).color(color),
+                                            )
+                                            .frame(selected),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_path = Some(path.clone());
+                                    }
+                                }
+                            });
+                            egui::ScrollArea::both().id_source("gitdiff").show(&mut cols[1], |ui| {
+                                if self.git_diff_text.is_empty() {
+                                    ui.label(egui::RichText::new("点左边一个文件看 diff").weak().small());
+                                }
+                                for line in self.git_diff_text.lines() {
+                                    let color = if line.starts_with('+') && !line.starts_with("+++") {
+                                        egui::Color32::from_rgb(0x4c, 0xa6, 0x6b)
+                                    } else if line.starts_with('-') && !line.starts_with("---") {
+                                        egui::Color32::from_rgb(0xc0, 0x4a, 0x4a)
+                                    } else if line.starts_with("@@") {
+                                        ui.visuals().hyperlink_color
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(line.to_owned())
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(color),
+                                    );
+                                }
+                            });
+                        });
+                    });
+                if let Some(p) = open_path {
+                    self.load_diff(&p);
+                }
+                if close_panel {
+                    self.git_panel = false;
+                }
+            }
+
             egui::TopBottomPanel::bottom("run")
                 .resizable(true)
                 .default_height(180.0)
