@@ -3696,24 +3696,29 @@ impl eframe::App for App {
                             // 像资源管理器那样指到这一行上。
                             let cur = ui.cursor();
                             let painter = ui.painter().with_clip_rect(ui.clip_rect());
-                            let top = cur.top() - 2.0;              // 往上多画一点，与上一行接上
-                            let bottom = cur.top() + row_h + 2.0;
+                            // 引导线要与行内容同一条基线：每往里一层刚好缩进 21，
+                            // 竖线就画在祖先那一层的起点上，末级再折一段横向指向本行内容。
+                            // 上一版横段只伸出 10，比内容起点短了半格，看着像飘着的。
+                            const STEP: f32 = 21.0;
+                            const BASE: f32 = 8.0;
+                            let top = cur.top() - 1.0;
+                            let bottom = cur.top() + row_h + 1.0;
                             let mid = cur.top() + row_h / 2.0;
                             for lvl in 0..depth {
-                                let x = cur.left() + 8.0 + lvl as f32 * 21.0;
+                                let x = cur.left() + BASE + lvl as f32 * STEP;
                                 if lvl + 1 == depth {
                                     painter.add(egui::Shape::line(
                                         vec![
                                             egui::pos2(x, top),
                                             egui::pos2(x, mid),
-                                            egui::pos2(x + 10.0, mid),
+                                            egui::pos2(x + STEP - 6.0, mid),
                                         ],
-                                        egui::Stroke::new(1.2, guide),
+                                        egui::Stroke::new(1.0, guide),
                                     ));
                                 } else {
                                     painter.add(egui::Shape::line_segment(
                                         [egui::pos2(x, top), egui::pos2(x, bottom)],
-                                        egui::Stroke::new(1.2, guide),
+                                        egui::Stroke::new(1.0, guide),
                                     ));
                                 }
                             }
