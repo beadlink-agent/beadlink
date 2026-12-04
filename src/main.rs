@@ -64,8 +64,9 @@ thread_local! {
 /// DWM 的圆角也就看不出来了。这里直接给窗口设圆角区域，四角真的被切掉。
 #[cfg(windows)]
 fn set_round_region(w: u32, h: u32, rounded: bool) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
     let title: Vec<u16> = "璧合\0".encode_utf16().collect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
@@ -76,8 +77,15 @@ fn set_round_region(w: u32, h: u32, rounded: bool) -> bool {
             SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
             return true;
         }
+        // 尺寸一律问系统要真实像素：界面的逻辑尺寸乘了 DPI 缩放，
+        // 拿逻辑尺寸去设区域会把窗口裁掉一大块（1.5 倍缩放下只剩四分之一）。
+        let _ = (w, h);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
         const D: i32 = 20; // 直径 20 ≈ 半径 10：6 太浅，看着还像方的，Windows 11 自己也是这个量级
-        let rgn = CreateRoundRectRgn(0, 0, w as i32 + 1, h as i32 + 1, D, D);
+        let rgn = CreateRoundRectRgn(0, 0, rc.right - rc.left + 1, rc.bottom - rc.top + 1, D, D);
         if rgn.is_null() {
             return false;
         }
