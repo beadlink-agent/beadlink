@@ -1434,7 +1434,13 @@ impl App {
             Some(d) => {
                 self.tabs.push(d);
                 self.active = self.tabs.len() - 1;
-                self.status = format!("已打开 {}", path.display());
+                // 状态栏只放相对项目根的路径：绝对路径一眼看不完，还把状态栏撑长
+                let shown = path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                self.status = format!("已打开 {}", shown);
                 self.check = CheckResult::default();
             }
             None => self.status = "读不了这个文件".into(),
@@ -2886,7 +2892,7 @@ impl eframe::App for App {
                     } else {
                         egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
                     })
-                    .inner_margin(egui::Margin::symmetric(8.0, 4.0)),
+                    .inner_margin(egui::Margin::symmetric(13.0, 4.0)),
             )
             .show(ctx, |ui| {
             // 无边框窗口的拖动要自己实现：整条顶栏先铺一层拖动感应区，
@@ -3133,7 +3139,10 @@ impl eframe::App for App {
         }
 
         // 状态栏
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {            ui.horizontal(|ui| {
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            // 状态栏是「看一眼就好」的地方：字号压到 12，项与项之间留 13，不挤成一条线
+            ui.spacing_mut().item_spacing.x = 13.0;
+            ui.horizontal(|ui| {
                 if let Some(d) = self.tabs.get(self.active) {
                     let lines = d.text.lines().count();
                     let chars = d.text.chars().count();
@@ -4185,7 +4194,7 @@ impl eframe::App for App {
             let mut switch_to: Option<usize> = None;
             let mut close_idx: Option<usize> = None;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for i in 0..self.tabs.len() {
                     let selected = i == self.active;
                     let label = format!(
@@ -4197,13 +4206,13 @@ impl eframe::App for App {
                             .unwrap_or("?"),
                         if self.tabs[i].dirty { " ●" } else { "" }
                     );
-                    let text = egui::RichText::new(label).size(12.0);
+                    let text = egui::RichText::new(label).size(13.0);
                     if ui
                         .add(
                             egui::Button::new(text)
                                 .selected(selected)
                                 .rounding(5.0)
-                                .min_size(egui::vec2(0.0, 26.0)),
+                                .min_size(egui::vec2(0.0, 34.0)),
                         )
                         .clicked()
                     {
@@ -4218,7 +4227,7 @@ impl eframe::App for App {
                     // 关闭叉：视觉仍是一个小叉，命中区按 44 撑开
                     let xbtn = ui.add(
                         egui::Button::new(
-                            egui::RichText::new("×").size(13.0).color(xcolor),
+                            egui::RichText::new("×").size(12.0).color(xcolor),
                         )
                         .frame(false)
                         .rounding(3.0)
@@ -4248,7 +4257,33 @@ impl eframe::App for App {
             let mut gutter_pick: Option<(usize, usize)> = None;
             let prev_sel = self.last_sel;
             if let Some(d) = self.tabs.get_mut(active) {
-                ui.label(egui::RichText::new(d.path.display().to_string()).weak().small());
+                // 面包屑：绝对路径太长，一眼抓不到「哪个文件的哪一层」。
+                // 只留末三级，目录用弱色、文件名用正文色，层级之间用 › 分隔。
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let parts: Vec<String> = d
+                        .path
+                        .components()
+                        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_owned()))
+                        .collect();
+                    let keep = 3;
+                    let start = parts.len().saturating_sub(keep);
+                    ui.label(egui::RichText::new("…").size(13.0).weak());
+                    for (i, seg) in parts[start..].iter().enumerate() {
+                        if i > 0 {
+                            ui.label(egui::RichText::new("›").size(13.0).weak());
+                        }
+                        let last = start + i + 1 == parts.len();
+                        let text = egui::RichText::new(seg).size(13.0);
+                        if last {
+                            ui.label(text);
+                        } else {
+                            ui.label(text.weak());
+                        }
+                    }
+                });
+                ui.add_space(4.0);
                 let mut layouter = layouter_for(
                     Some(d.path.clone()),
                     dark,
@@ -4275,10 +4310,10 @@ impl eframe::App for App {
                         .fill(code_bg)
                         .stroke(egui::Stroke::new(1.0, code_border))
                         .rounding(4.0)
-                        .inner_margin(egui::Margin::same(4.0))
+                        .inner_margin(egui::Margin::same(13.0))
                         .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let gutter_w = 40.0;
+                        let gutter_w = 34.0;
                         let gutter_left = ui.cursor().min.x;
                         ui.allocate_space(egui::vec2(gutter_w, 0.0));
                         let output = egui::TextEdit::multiline(&mut d.text)
