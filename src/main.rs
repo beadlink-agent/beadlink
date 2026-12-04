@@ -284,25 +284,12 @@ fn fit_text(ui: &egui::Ui, text: &str, max_w: f32, font: egui::FontId) -> String
 
 /// 画一个文件夹：一个左上角的标签 + 一个圆角本体，形状参照资源管理器。
 /// 不用字体里的 E8B7——那是「带书签的页面」，不是文件夹，渲染出来对不上。
+/// 目录标记：一个实心圆点。
+/// 原来画的是文件夹剪影，在这个尺寸下只剩下一个方块，跟文件名抢注意力；
+/// 换成圆点后层级靠缩进和引导线表达，标记只负责「这是目录」。
 fn draw_folder(painter: &egui::Painter, left: f32, cy: f32, color: egui::Color32) {
-    let w = 15.0_f32;
-    let h = 11.5_f32;
-    let tab_w = 6.0_f32;
-    let tab_h = 2.8_f32;
-    let top = cy - h / 2.0;
-    painter.rect_filled(
-        egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(tab_w, tab_h)),
-        1.0,
-        color,
-    );
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(left, top + tab_h * 0.6),
-            egui::pos2(left + w, top + h),
-        ),
-        2.0,
-        color,
-    );
+    let r = 5.0_f32;
+    painter.circle_filled(egui::pos2(left + r, cy), r, color);
 }
 
 fn main() -> eframe::Result<()> {
