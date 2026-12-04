@@ -62,6 +62,19 @@ fn set_dark_titlebar() -> bool {
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
+/// 把已有控件的命中区撑到至少 44×44，视觉一点不变。
+/// 标签页的关闭叉、文件树的收起按钮这类只能画小的地方用它，
+/// 不然要么命中区不达标，要么为了达标把界面撑胖。
+fn widen_hit(ui: &mut egui::Ui, resp: egui::Response, tag: &str) -> egui::Response {
+    let w = HIT.max(resp.rect.width());
+    let h = HIT.max(resp.rect.height());
+    if (w - resp.rect.width()).abs() < 0.5 && (h - resp.rect.height()).abs() < 0.5 {
+        return resp;
+    }
+    let rect = egui::Rect::from_center_size(resp.rect.center(), egui::vec2(w, h));
+    ui.interact(rect, resp.id.with(tag), egui::Sense::click())
+}
+
 /// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
 /// 免得大小不一看起来像拼凑的。悬停给出中文说明。
 fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
@@ -3309,22 +3322,20 @@ impl eframe::App for App {
                     ui.label("文件");
                     ui.label(egui::RichText::new(format!("{} 个", self.files.len())).weak().small());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new("\u{E76B}").family(egui::FontFamily::Name(ICON_FAMILY.into())).size(13.0))
-                                    .frame(false)
-                                    .min_size(egui::vec2(20.0, 20.0)),
-                            )
-                            .on_hover_text("收起文件栏")
-                            .clicked()
-                        {
+                        let collapse = ui.add(
+                            egui::Button::new(egui::RichText::new("\u{E76B}").family(egui::FontFamily::Name(ICON_FAMILY.into())).size(13.0))
+                                .frame(false)
+                                .min_size(egui::vec2(VIS, VIS)),
+                        );
+                        if widen_hit(ui, collapse, "tree-collapse").on_hover_text("收起文件栏").clicked() {
                             self.tree_collapsed = true;
                             ctx.request_repaint();
                         }
                     });
                 });
+                // 筛选框做成 44 高：命中区达标，写字也不挤
                 let filter = ui.add_sized(
-                    [ui.available_width(), 24.0],
+                    [ui.available_width(), HIT],
                     egui::TextEdit::singleline(&mut self.tree_filter)
                         .hint_text("筛选：打字即过滤，回车打开第一条，Esc 清空")
                         .desired_width(f32::INFINITY),
@@ -3569,18 +3580,16 @@ impl eframe::App for App {
                     } else {
                         ui.visuals().gray_out(ui.visuals().weak_text_color())
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("×").size(13.0).color(xcolor),
-                            )
-                            .frame(false)
-                            .rounding(3.0)
-                            .min_size(egui::vec2(18.0, 20.0)),
+                    // 关闭叉：视觉仍是一个小叉，命中区按 44 撑开
+                    let xbtn = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new("×").size(13.0).color(xcolor),
                         )
-                        .on_hover_text("关掉这个标签")
-                        .clicked()
-                    {
+                        .frame(false)
+                        .rounding(3.0)
+                        .min_size(egui::vec2(18.0, 20.0)),
+                    );
+                    if widen_hit(ui, xbtn, "tab-close").on_hover_text("关掉这个标签").clicked() {
                         close_idx = Some(i);
                     }
                 }
