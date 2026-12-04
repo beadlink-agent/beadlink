@@ -104,6 +104,23 @@ fn set_round_region(_w: u32, _h: u32, _rounded: bool) -> bool {
 /// 顶栏一度挤到关闭按钮被压掉半个，当时的临时办法是把 44 收到 40——那是错的：
 /// 正确的解法是把按钮变少（显示类的四个已移到状态栏），按钮从 21 个减到 17 个之后
 /// 44 放得下，这里恢复成 HIG 的 44。
+/// 界面里反复出现的语义色与尺寸，收在一处。
+/// 之前同一个橙色在文件树、git 清单、diff 里各写一遍字面量，
+/// 改一处忘两处，视觉上就会出现「同一个意思两种橙」。
+mod look {
+    use egui::Color32;
+    /// 改动（M）
+    pub const MARK_MOD: Color32 = Color32::from_rgb(0xc4, 0x73, 0x2a);
+    /// 新增（A）
+    pub const MARK_ADD: Color32 = Color32::from_rgb(0x4c, 0xa6, 0x6b);
+    /// 删除（D）
+    pub const MARK_DEL: Color32 = Color32::from_rgb(0xc0, 0x4a, 0x4a);
+    /// 控件圆角：只用一个值，避免 3 和 4 混着出现
+    pub const RADIUS: f32 = 4.0;
+    /// 图标字号：顶栏、状态栏、面板里统一 13
+    pub const ICON: f32 = 13.0;
+}
+
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
@@ -168,7 +185,7 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
         vis.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        egui::FontId::new(14.0, egui::FontFamily::Name(ICON_FAMILY.into())),
+        egui::FontId::new(look::ICON, egui::FontFamily::Name(ICON_FAMILY.into())),
         ui.visuals().text_color(),
     );
     focus_ring(ui, &resp, vis);
@@ -3306,7 +3323,11 @@ impl eframe::App for App {
         if self.git_panel {
             let mut open_path: Option<String> = None;
             let mut close_panel = false;
-            egui::TopBottomPanel::bottom("gitpane")
+                            egui::TopBottomPanel::bottom("gitpane")
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.style())
+                            .inner_margin(egui::Margin::same(13.0)),
+                    )
                 .resizable(true)
                 // 默认高度取窗口的 38.2%，跟横向那把尺子同一比例
                 .default_height(ctx.screen_rect().height() * 0.382)
@@ -3348,9 +3369,9 @@ impl eframe::App for App {
                                         }
                                         for (path, mark) in &self.git.files {
                                             let color = match mark {
-                                                'M' => egui::Color32::from_rgb(0xc4, 0x73, 0x2a),
-                                                'A' => egui::Color32::from_rgb(0x4c, 0xa6, 0x6b),
-                                                'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
+                                                'M' => look::MARK_MOD,
+                                                'A' => look::MARK_ADD,
+                                                'D' => look::MARK_DEL,
                                                 _ => ui.visuals().weak_text_color(),
                                             };
                                             let selected = self.git_diff_path == *path;
@@ -3358,17 +3379,16 @@ impl eframe::App for App {
                                                 Some((a, d)) => format!("{} {}  +{} -{}", mark, path, a, d),
                                                 None => format!("{} {}", mark, path),
                                             };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new(label)
-                                                            .size(13.0)
-                                                            .color(color),
-                                                    )
-                                                    .frame(selected),
-                                                )
-                                                .clicked()
-                                            {
+                                            let item = ui.add(
+                                                egui::Button::new(egui::RichText::new(label).size(13.0).color(color))
+                                                    .frame(selected)
+                                                    .rounding(look::RADIUS),
+                                            );
+                                            if item.hovered() && !selected {
+                                                ui.painter()
+                                                    .rect_filled(item.rect, look::RADIUS, ui.visuals().widgets.hovered.bg_fill);
+                                            }
+                                            if item.clicked() {
                                                 open_path = Some(path.clone());
                                             }
                                         }
@@ -3393,9 +3413,9 @@ impl eframe::App for App {
                                     // 双行号：左旧右新。只看「加了哪几行」一列就够，但要对照原位置时两列都在才不用心算。
                                     for line in self.git_diff_text.lines() {
                                         let (color, is_add, is_del) = if line.starts_with('+') && !line.starts_with("+++") {
-                                            (egui::Color32::from_rgb(0x4c, 0xa6, 0x6b), true, false)
+                                            (look::MARK_ADD, true, false)
                                         } else if line.starts_with('-') && !line.starts_with("---") {
-                                            (egui::Color32::from_rgb(0xc0, 0x4a, 0x4a), false, true)
+                                            (look::MARK_DEL, false, true)
                                         } else if line.starts_with("@@") {
                                             (ui.visuals().hyperlink_color, false, false)
                                         } else {
@@ -4210,9 +4230,9 @@ impl eframe::App for App {
                                 let rel_key = rel.to_string_lossy().replace('\\', "/");
                                 if let Some(&m) = git_marks.get(&rel_key) {
                                     let color = match m {
-                                        'M' => egui::Color32::from_rgb(0xc4, 0x73, 0x2a),
-                                        'A' => egui::Color32::from_rgb(0x4c, 0xa6, 0x6b),
-                                        'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
+                                        'M' => look::MARK_MOD,
+                                        'A' => look::MARK_ADD,
+                                        'D' => look::MARK_DEL,
                                         _ => ui.visuals().weak_text_color(),
                                     };
                                     let name_w = ui.fonts(|f| {
@@ -4291,6 +4311,14 @@ impl eframe::App for App {
                             .frame(false)
                             .min_size(egui::vec2(0.0, 34.0)),
                     );
+                    // 悬停给一层很淡的底：标签没有边框，不给反馈就像死的
+                    if tab_resp.hovered() && !selected {
+                        ui.painter().rect_filled(
+                            tab_resp.rect,
+                            look::RADIUS,
+                            ui.visuals().widgets.hovered.bg_fill,
+                        );
+                    }
                     if selected {
                         let r = tab_resp.rect;
                         ui.painter().line_segment(
@@ -4316,7 +4344,7 @@ impl eframe::App for App {
                             egui::RichText::new("×").size(12.0).color(xcolor),
                         )
                         .frame(false)
-                        .rounding(3.0)
+                        .rounding(look::RADIUS)
                         .min_size(egui::vec2(18.0, 20.0)),
                     );
                     if widen_hit(ui, xbtn, "tab-close").on_hover_text("关掉这个标签").clicked() {
@@ -4396,7 +4424,7 @@ impl eframe::App for App {
                     egui::Frame::none()
                         .fill(code_bg)
                         .stroke(egui::Stroke::new(1.0, code_border))
-                        .rounding(4.0)
+                        .rounding(look::RADIUS)
                         .inner_margin(egui::Margin::same(13.0))
                         .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
