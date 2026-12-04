@@ -2582,7 +2582,7 @@ impl eframe::App for App {
 
                 // 窗口拉窄就把低频按钮收进「更多」：挤了先减按钮，不缩命中区。
                 // 阈值按“品牌 + 保存/打开 + 搜索/大纲 + 主题 + 运行/AI + 三个窗口按钮 + 更多”算。
-                let compact = ui.available_width() < 760.0;
+                let compact = ui.available_width() < 880.0;
 
                 // 文件：保存与打开是最高频的两个，任何宽度都留在明面上
                 if icon_button(ui, "\u{E74E}", "保存（Ctrl+S）").clicked() {
@@ -2678,11 +2678,10 @@ impl eframe::App for App {
                 }
                 ui.separator();
 
-                if text_button(ui, "运行", "运行命令与项目命令", self.show_run).clicked() {
-                    self.show_run = !self.show_run;
-                }
+                // 运行不再跟着左边的图标流走：窗口一窄，左边排到右端就会压到 AI 上。
+                // 它和 AI 都从右边往左排，两者永远不会撞在一起。
 
-                // 右端：窗口按钮、AI 与设置
+                // 右端：窗口按钮、设置、AI 与运行
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if window_button(ui, "\u{E8BB}", "关闭").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2711,6 +2710,9 @@ impl eframe::App for App {
                             self.map.open = false;
                             self.outline = false;
                         }
+                    }
+                    if text_button(ui, "运行", "运行命令与项目命令", self.show_run).clicked() {
+                        self.show_run = !self.show_run;
                     }
                 });
             });
