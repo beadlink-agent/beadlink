@@ -651,15 +651,19 @@ struct Doc {
     dirty: bool,
     /// 开始生成时磁盘那份的哈希；落盘前用它确认文件没被别的程序动过。
     base: Option<u64>,
+    /// 载入/上次保存时磁盘那一版的哈希。落盘前跟它比，能发现「别的程序改过了」。
+    disk_hash: Option<u64>,
 }
 
 impl Doc {
     fn load(path: PathBuf) -> Option<Self> {
         let text = std::fs::read_to_string(&path).ok()?;
+        let h = file_hash(&path);
         Some(Doc {
             saved: text.clone(),
             text,
             dirty: false,
+            disk_hash: h,
             path,
             base: None,
         })
@@ -1712,13 +1716,37 @@ impl App {
                 return;
             }
         }
-        if let Err(e) = std::fs::write(&path, &d.text) {
-            self.status = format!("写不进去：{e}");
+        // 磁盘上那一版还是我们认识的那一版吗？不是就停手，别覆盖别人的编辑。
+        if let Some(known) = d.disk_hash {
+            if file_hash(&path) != Some(known) {
+                self.status = format!(
+                    "{} 在磁盘上被别的程序改过了，这次没保存。点「重读」看当前内容，确认后再保存。",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("这个文件")
+                );
+                return;
+            }
+        }
+        // 先写临时文件再换名：写到一半断电/被杀，原文件不会变成半截。
+        let tmp = path.with_extension("bihe-tmp");
+        if let Err(e) = std::fs::write(&tmp, &d.text) {
+            self.status = format!(
+                "保存失败：写临时文件 {} 时出错（{e}）。改动还在编辑器里，没丢。",
+                tmp.display()
+            );
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            self.status = format!(
+                "保存失败：替换 {} 时出错（{e}）。改动还在编辑器里，没丢。",
+                path.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
             return;
         }
         d.saved = d.text.clone();
         d.dirty = false;
         d.base = None;
+        d.disk_hash = file_hash(&path);
         self.check = run_check(&path);
         self.status = if !self.check.ran {
             "已保存（这种文件没有检查命令）".into()
@@ -1738,6 +1766,7 @@ impl App {
                 d.saved = t;
                 d.dirty = false;
                 d.base = None;
+                d.disk_hash = file_hash(&d.path);
                 self.status = "已从磁盘重读".into();
             }
             Err(e) => self.status = format!("读不出来：{e}"),
