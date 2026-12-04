@@ -141,6 +141,17 @@ fn widen_hit(ui: &mut egui::Ui, resp: egui::Response, tag: &str) -> egui::Respon
 #[derive(Clone, Copy)]
 enum TopAct { NewFile, Rename, Delete, Map, Refresh, Reload }
 
+/// 键盘聚焦时画一圈描边：egui 没有 CSS 那种 :focus-visible，
+/// 只能靠 has_focus()。键盘 Tab 走一圈时，至少能看见当前落在哪个控件上。
+fn focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) {
+    if !resp.has_focus() {
+        return;
+    }
+    let color = ui.visuals().selection.stroke.color;
+    ui.painter()
+        .rect_stroke(rect.expand(2.0), 4.0, egui::Stroke::new(1.5, color));
+}
+
 /// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
 /// 免得大小不一看起来像拼凑的。悬停给出中文说明。
 fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
@@ -160,6 +171,7 @@ fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
         egui::FontId::new(14.0, egui::FontFamily::Name(ICON_FAMILY.into())),
         ui.visuals().text_color(),
     );
+    focus_ring(ui, &resp, vis);
     resp.on_hover_text(tip)
 }
 
@@ -181,6 +193,7 @@ fn window_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
         egui::FontId::new(12.0, egui::FontFamily::Name(ICON_FAMILY.into())),
         ui.visuals().text_color(),
     );
+    focus_ring(ui, &resp, vis);
     resp.on_hover_text(tip)
 }
 
@@ -226,6 +239,9 @@ fn menu_item(
             ui.visuals().weak_text_color(),
         );
     }
+    if enabled {
+        focus_ring(ui, &resp, rect);
+    }
     resp
 }
 
@@ -251,6 +267,7 @@ fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egu
         galley,
         ui.visuals().text_color(),
     );
+    focus_ring(ui, &resp, vis);
     resp.on_hover_text(tip)
 }
 
