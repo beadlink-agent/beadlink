@@ -759,6 +759,8 @@ struct GitInfo {
     marks: std::collections::HashMap<String, char>,
     /// 按路径排好的改动清单，面板里直接照这个列
     files: Vec<(String, char)>,
+    /// 每个文件新增/删除的行数，清单里跟在文件名后面
+    numstat: std::collections::HashMap<String, (u32, u32)>,
 }
 
 struct App {
@@ -1405,10 +1407,31 @@ impl App {
         }
         let mut files: Vec<(String, char)> = marks.iter().map(|(k, v)| (k.clone(), *v)).collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
+        // 增删行数：一次 numstat 全拿到，别为每个文件各跑一次 git
+        let mut numstat = std::collections::HashMap::new();
+        if let Ok(o) = no_window(std::process::Command::new("git"))
+            .args(["diff", "--numstat"])
+            .current_dir(&self.root)
+            .output()
+        {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let mut it = line.split('\t');
+                let (a, d, p) = match (it.next(), it.next(), it.next()) {
+                    (Some(a), Some(d), Some(p)) => (a, d, p),
+                    _ => continue,
+                };
+                // 二进制文件这里是 "-"，跳过
+                if let (Ok(a), Ok(d)) = (a.parse::<u32>(), d.parse::<u32>()) {
+                    numstat.insert(p.replace('\\', "/"), (a, d));
+                }
+            }
+        }
+
         self.git = GitInfo {
             branch,
             marks,
             files,
+            numstat,
         };
     }
 
@@ -3325,7 +3348,10 @@ impl eframe::App for App {
                                                 _ => ui.visuals().weak_text_color(),
                                             };
                                             let selected = self.git_diff_path == *path;
-                                            let label = format!("{} {}", mark, path);
+                                            let label = match self.git.numstat.get(path) {
+                                                Some((a, d)) => format!("{} {}  +{} -{}", mark, path, a, d),
+                                                None => format!("{} {}", mark, path),
+                                            };
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -4329,8 +4355,9 @@ impl eframe::App for App {
                         )
                     } else {
                         (
-                            egui::Color32::from_rgb(0xff, 0xff, 0xff),
-                            egui::Color32::from_rgb(0xdd, 0xd5, 0xc8),
+                            // 米白而不是纯白：纯白在纸感配色里显得刺，跟面板底色也断层
+                            egui::Color32::from_rgb(0xfc, 0xfa, 0xf6),
+                            egui::Color32::from_rgb(0xe4, 0xdc, 0xcd),
                         )
                     };
                     egui::Frame::none()
