@@ -738,6 +738,8 @@ struct App {
     brand_tex: Option<egui::TextureHandle>,
     /// git 分支与改动标记，随文件树一起刷新
     git: GitInfo,
+    /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
+    splash_start: std::time::Instant,
     /// 左侧文件栏宽度：固定值，不跟内容走
     tree_w: f32,
     /// 文件树的筛选词：打字即过滤
@@ -1193,6 +1195,7 @@ impl App {
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
             git: GitInfo::default(),
+            splash_start: std::time::Instant::now(),
             tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
             tree_collapsed: saved_cfg.tree_collapsed,
@@ -2525,6 +2528,67 @@ impl eframe::App for App {
         };
         if let Some(v) = want {
             ctx.set_visuals(v);
+        }
+
+        // 开场：点开图标到界面出来之间，给一块安静的画面，只有标记与名字。
+        // 只在启动后的一小段时间里出现，之后完全不参与绘制，也不拖慢启动。
+        {
+            const SPLASH_SECS: f32 = 0.85;
+            const FADE_SECS: f32 = 0.25;
+            let elapsed = self.splash_start.elapsed().as_secs_f32();
+            if elapsed < SPLASH_SECS {
+                let bg = if self.dark_mode {
+                    egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
+                } else {
+                    egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
+                };
+                let fg = if self.dark_mode {
+                    egui::Color32::from_rgb(0xe6, 0xe9, 0xee)
+                } else {
+                    egui::Color32::from_rgb(0x2a, 0x2f, 0x38)
+                };
+                // 最后 FADE_SECS 秒淡出，前面保持不动：不出场炫技，只是不突兀
+                let alpha = if elapsed > SPLASH_SECS - FADE_SECS {
+                    ((SPLASH_SECS - elapsed) / FADE_SECS).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let rect = ctx.screen_rect();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("splash"),
+                ));
+                painter.rect_filled(rect, 0.0, bg.gamma_multiply(alpha));
+                let c = rect.center();
+                if let Some(tex) = &self.brand_tex {
+                    let sz = 72.0;
+                    painter.image(
+                        tex.id(),
+                        egui::Rect::from_center_size(
+                            egui::pos2(c.x, c.y - 34.0),
+                            egui::vec2(sz, sz),
+                        ),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE.gamma_multiply(alpha),
+                    );
+                }
+                painter.text(
+                    egui::pos2(c.x, c.y + 26.0),
+                    egui::Align2::CENTER_CENTER,
+                    "璧合",
+                    egui::FontId::proportional(26.0),
+                    fg.gamma_multiply(alpha),
+                );
+                painter.text(
+                    egui::pos2(c.x, c.y + 54.0),
+                    egui::Align2::CENTER_CENTER,
+                    "代码编辑器",
+                    egui::FontId::proportional(12.0),
+                    fg.gamma_multiply(0.55 * alpha),
+                );
+                ctx.request_repaint();
+                return;
+            }
         }
 
         let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());        if let Some(r) = got {
