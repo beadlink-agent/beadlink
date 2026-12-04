@@ -4343,7 +4343,11 @@ impl eframe::App for App {
                         let gutter_w = 21.0;
                         let gutter_left = ui.cursor().min.x;
                         ui.allocate_space(egui::vec2(gutter_w, 0.0));
+                        // 每个标签必须有自己的控件 id：egui 的 TextEditState（光标、撤销历史）
+                        // 是按 id 存的，共用 id 会让 Ctrl+Z 把上一个标签的正文还原进当前文件。
+                        let tab_id = ui.make_persistent_id(("editor", d.path.clone()));
                         let output = egui::TextEdit::multiline(&mut d.text)
+                            .id_source(tab_id)
                             .font(egui::TextStyle::Monospace)
                             .code_editor()
                             .frame(false)
