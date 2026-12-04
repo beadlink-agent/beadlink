@@ -3679,7 +3679,22 @@ impl eframe::App for App {
                 // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
                 let git_marks = self.git.marks.clone();
                 egui::ScrollArea::vertical().show_rows(ui, row_h, rows.len(), |ui, range| {
-                    for row in &rows[range] {
+                    for (offset, row) in rows[range.clone()].iter().enumerate() {
+                        let abs = range.start + offset;
+                        // 下一行的层级：比本行浅（或没有下一行）说明本行是这个父级最后一个孩子，
+                        // 父级那根引导线到这里收口，不再往下延伸。
+                        let next_depth = rows.get(abs + 1).map(|r| match r {
+                            TreeRow::Dir(_, d, _) => *d,
+                            TreeRow::File(_, d) => *d,
+                        });
+                        let depth_now = match row {
+                            TreeRow::Dir(_, d, _) => *d,
+                            TreeRow::File(_, d) => *d,
+                        };
+                        let ends_here = match next_depth {
+                            Some(nd) => nd < depth_now,
+                            None => true,
+                        };
                         let (depth, is_dir, closed, path) = match row {
                             TreeRow::Dir(p, d, c) => (*d, true, *c, p.clone()),
                             TreeRow::File(p, d) => (*d, false, false, p.clone()),
@@ -3720,13 +3735,18 @@ impl eframe::App for App {
                                 // 最内层是「这一行自己的归属线」，画到行中间拐弯就停，
                                 // 再往下延伸会多出一截没有意义的竖笔画。
                                 if lvl + 1 == depth {
+                                    // 本行的归属线：竖线到行中间，横线接向内容
                                     let end = cur.left() + indent - 2.0;
+                                    let stop = if ends_here { mid } else { bottom };
                                     painter.add(egui::Shape::line(
                                         vec![
                                             egui::pos2(x, top),
-                                            egui::pos2(x, mid),
-                                            egui::pos2(end, mid),
+                                            egui::pos2(x, stop),
                                         ],
+                                        stroke,
+                                    ));
+                                    painter.add(egui::Shape::line_segment(
+                                        [egui::pos2(x, mid), egui::pos2(end, mid)],
                                         stroke,
                                     ));
                                 } else {
