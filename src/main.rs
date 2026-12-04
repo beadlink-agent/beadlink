@@ -756,6 +756,8 @@ struct App {
     git: GitInfo,
     /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
     splash_start: std::time::Instant,
+    /// 深浅切换时的过渡：记下旧底色与起始时刻，用 0.22 秒淡出
+    theme_fade: Option<(std::time::Instant, egui::Color32)>,
     /// 左侧文件栏宽度：固定值，不跟内容走
     tree_w: f32,
     /// 文件树的筛选词：打字即过滤
@@ -1212,6 +1214,7 @@ impl App {
             brand_tex: None,
             git: GitInfo::default(),
             splash_start: std::time::Instant::now(),
+            theme_fade: None,
             tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
             tree_collapsed: saved_cfg.tree_collapsed,
@@ -2607,6 +2610,23 @@ impl eframe::App for App {
             }
         }
 
+        // 深浅切换的过渡：旧底色在最上层淡出，0.22 秒。不做位移动画，只改透明度。
+        if let Some((started, old_bg)) = self.theme_fade {
+            const FADE: f32 = 0.22;
+            let e = started.elapsed().as_secs_f32();
+            if e >= FADE {
+                self.theme_fade = None;
+            } else {
+                let a = 1.0 - e / FADE;
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("theme_fade"),
+                ));
+                painter.rect_filled(ctx.screen_rect(), 0.0, old_bg.gamma_multiply(a));
+                ctx.request_repaint();
+            }
+        }
+
         let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());        if let Some(r) = got {
             self.ai_test_out = match r {
                 Ok(s) => format!("连接成功，模型回了：{}", s.trim()),
@@ -2885,6 +2905,14 @@ impl eframe::App for App {
                     )
                     .clicked()
                     {
+                        // 切换前把当前底色记下来，画一层 0.22 秒的淡出：
+                        // 不加位移动画、不闪白，只是让底色换得柔和一点。
+                        let old_bg = if self.dark_mode {
+                            egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
+                        } else {
+                            egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
+                        };
+                        self.theme_fade = Some((std::time::Instant::now(), old_bg));
                         self.dark_mode = !self.dark_mode;
                     }
                     ui.separator();
