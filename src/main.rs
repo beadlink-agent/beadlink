@@ -339,7 +339,42 @@ fn draw_folder(painter: &egui::Painter, left: f32, cy: f32, color: egui::Color32
     );
 }
 
+/// 单实例守卫：桌面上点几次图标就起几个进程，用户看到的就是「一堆窗口」。
+/// 用一把命名互斥锁判断；已经在跑的那个直接把窗口提到前面，新进程立刻退出。
+fn already_running() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mut name: Vec<u16> = "Local\\bihe-single-instance\0".encode_utf16().collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_mut_ptr());
+        if handle.is_null() {
+            // 拿不到锁就不要拦用户，宁可多开一个窗口也别打不开
+            return false;
+        }
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            // 句柄故意不关：进程活着锁就在，进程退出系统自己收回
+            return false;
+        }
+        // 已有实例：把它的窗口提到前面再退出
+        let mut title: Vec<u16> = "璧合\0".encode_utf16().collect();
+        let hwnd = FindWindowW(std::ptr::null(), title.as_mut_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        true
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    // 已经有一个在跑了？把它提到前面，这个进程直接结束
+    if already_running() {
+        return Ok(());
+    }
     let argv: Vec<String> = std::env::args().collect();
 
     // --set-key：从标准输入读密钥，DPAPI 加密后存进配置。密钥不经过命令行参数，
