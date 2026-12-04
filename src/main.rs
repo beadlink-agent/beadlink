@@ -75,6 +75,11 @@ fn widen_hit(ui: &mut egui::Ui, resp: egui::Response, tag: &str) -> egui::Respon
     ui.interact(rect, resp.id.with(tag), egui::Sense::click())
 }
 
+/// 顶栏里那些低频操作：宽的时候平铺成图标，窄的时候收进「更多」菜单，
+/// 两种情况走同一套动作，免得改了两处行为不一致。
+#[derive(Clone, Copy)]
+enum TopAct { NewFile, Rename, Delete, Map, Refresh, Reload }
+
 /// 画一个图标按钮：所有图标统一 14 号字，视觉 28×28 的格子，命中区 44×44。
 /// 免得大小不一看起来像拼凑的。悬停给出中文说明。
 fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
@@ -2534,6 +2539,7 @@ impl eframe::App for App {
 
         // 顶栏
         let mut jump_bracket = false;
+        let mut top_act: Option<TopAct> = None;
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::none()
@@ -2574,7 +2580,11 @@ impl eframe::App for App {
                 }
                 ui.add_space(12.0);
 
-                // 文件
+                // 窗口拉窄就把低频按钮收进「更多」：挤了先减按钮，不缩命中区。
+                // 阈值按“品牌 + 保存/打开 + 搜索/大纲 + 主题 + 运行/AI + 三个窗口按钮 + 更多”算。
+                let compact = ui.available_width() < 760.0;
+
+                // 文件：保存与打开是最高频的两个，任何宽度都留在明面上
                 if icon_button(ui, "\u{E74E}", "保存（Ctrl+S）").clicked() {
                     self.save();
                 }
@@ -2585,37 +2595,59 @@ impl eframe::App for App {
                     self.quick_open = true;
                     self.quick_query.clear();
                 }
-                if icon_button(ui, "\u{E710}", "新建文件").clicked() {
-                    self.dialog = FileDialog {
-                        open: true,
-                        kind: DlgKind::New,
-                        value: String::new(),
-                        hint: "相对路径，如 test.py".into(),
-                    };
-                }
-                if icon_button(ui, "\u{E8AC}", "重命名当前文件").clicked() {
-                    if let Some(d) = self.tabs.get(self.active) {
-                        self.dialog = FileDialog {
-                            open: true,
-                            kind: DlgKind::Rename,
-                            value: d
-                                .path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            hint: "新文件名（只改名字，不改目录）".into(),
-                        };
+
+                if compact {
+                    ui.menu_button("\u{E712}", |ui| {
+                        if ui.button("新建文件").clicked() {
+                            top_act = Some(TopAct::NewFile);
+                            ui.close_menu();
+                        }
+                        if ui.button("重命名当前文件").clicked() {
+                            top_act = Some(TopAct::Rename);
+                            ui.close_menu();
+                        }
+                        if ui.button("删除当前文件").clicked() {
+                            top_act = Some(TopAct::Delete);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("项目地图").clicked() {
+                            top_act = Some(TopAct::Map);
+                            ui.close_menu();
+                        }
+                        if ui.button("刷新文件树").clicked() {
+                            top_act = Some(TopAct::Refresh);
+                            ui.close_menu();
+                        }
+                        if ui.button("从磁盘重读当前文件").clicked() {
+                            top_act = Some(TopAct::Reload);
+                            ui.close_menu();
+                        }
+                    });
+                } else {
+                    if icon_button(ui, "\u{E710}", "新建文件").clicked() {
+                        top_act = Some(TopAct::NewFile);
                     }
-                }
-                if icon_button(ui, "\u{E74D}", "删除当前文件").clicked() {
-                    if let Some(d) = self.tabs.get(self.active) {
-                        self.confirm_delete = Some(d.path.clone());
+                    if icon_button(ui, "\u{E8AC}", "重命名当前文件").clicked() {
+                        top_act = Some(TopAct::Rename);
+                    }
+                    if icon_button(ui, "\u{E74D}", "删除当前文件").clicked() {
+                        top_act = Some(TopAct::Delete);
+                    }
+                    ui.separator();
+                    if icon_button(ui, "\u{E81E}", "项目地图").clicked() {
+                        top_act = Some(TopAct::Map);
+                    }
+                    if icon_button(ui, "\u{E72C}", "刷新文件树").clicked() {
+                        top_act = Some(TopAct::Refresh);
+                    }
+                    if icon_button(ui, "\u{E777}", "从磁盘重读当前文件").clicked() {
+                        top_act = Some(TopAct::Reload);
                     }
                 }
                 ui.separator();
 
-                // 查找与结构
+                // 查找与结构：常用，宽窄都留
                 if icon_button(ui, "\u{E721}", "全项目搜索（Ctrl+Shift+F）").clicked() {
                     let was = self.search.open;
                     self.search = SearchState {
@@ -2632,23 +2664,9 @@ impl eframe::App for App {
                         self.ai_open = false;
                     }
                 }
-                if icon_button(ui, "\u{E81E}", "项目地图").clicked() {
-                    if self.map.open {
-                        self.map.open = false;
-                    } else {
-                        let (entries, info) = build_map(&self.files);
-                        self.map = MapState {
-                            open: true,
-                            entries,
-                            info,
-                        };
-                        self.outline = false;
-                        self.ai_open = false;
-                    }
-                }
                 ui.separator();
 
-                // 显示
+                // 显示：主题
                 if icon_button(
                     ui,
                     "\u{E706}",
@@ -2657,16 +2675,6 @@ impl eframe::App for App {
                 .clicked()
                 {
                     self.dark_mode = !self.dark_mode;
-                }
-                // 显示类的四个（字号、折行、跳括号）挪到状态栏右侧：
-                // 顶栏放 21 个按钮时，44 的命中区在 1.5 倍缩放下能把整条顶栏铺满，
-                // 关闭按钮会被挤掉半个。顶栏只留高频操作，低频的让位。
-                if icon_button(ui, "\u{E72C}", "刷新文件树").clicked() {
-                    self.refresh();
-                    self.status = "文件树已刷新".into();
-                }
-                if icon_button(ui, "\u{E777}", "从磁盘重读当前文件").clicked() {
-                    self.reload();
                 }
                 ui.separator();
 
@@ -2707,6 +2715,60 @@ impl eframe::App for App {
                 });
             });
         });
+
+        // 顶栏动作统一在这里执行：宽窗走图标、窄窗走菜单，行为只有一份
+        match top_act {
+            Some(TopAct::NewFile) => {
+                self.dialog = FileDialog {
+                    open: true,
+                    kind: DlgKind::New,
+                    value: String::new(),
+                    hint: "相对路径，如 test.py".into(),
+                };
+            }
+            Some(TopAct::Rename) => {
+                if let Some(d) = self.tabs.get(self.active) {
+                    self.dialog = FileDialog {
+                        open: true,
+                        kind: DlgKind::Rename,
+                        value: d
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        hint: "新文件名（只改名字，不改目录）".into(),
+                    };
+                }
+            }
+            Some(TopAct::Delete) => {
+                if let Some(d) = self.tabs.get(self.active) {
+                    self.confirm_delete = Some(d.path.clone());
+                }
+            }
+            Some(TopAct::Map) => {
+                if self.map.open {
+                    self.map.open = false;
+                } else {
+                    let (entries, info) = build_map(&self.files);
+                    self.map = MapState {
+                        open: true,
+                        entries,
+                        info,
+                    };
+                    self.outline = false;
+                    self.ai_open = false;
+                }
+            }
+            Some(TopAct::Refresh) => {
+                self.refresh();
+                self.status = "文件树已刷新".into();
+            }
+            Some(TopAct::Reload) => {
+                self.reload();
+            }
+            None => {}
+        }
 
         if jump_bracket {
             self.jump_to_bracket(ctx);
