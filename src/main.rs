@@ -756,8 +756,8 @@ struct App {
     git: GitInfo,
     /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
     splash_start: std::time::Instant,
-    /// 深浅切换时的过渡：记下旧底色与起始时刻，用 0.22 秒淡出
-    theme_fade: Option<(std::time::Instant, egui::Color32)>,
+    /// 深浅切换时的过渡：旧底色、起始时刻、以及从哪个点向外扩散
+    theme_fade: Option<(std::time::Instant, egui::Color32, egui::Pos2)>,
     /// 左侧文件栏宽度：固定值，不跟内容走
     tree_w: f32,
     /// 文件树的筛选词：打字即过滤
@@ -2610,19 +2610,43 @@ impl eframe::App for App {
             }
         }
 
-        // 深浅切换的过渡：旧底色在最上层淡出，0.22 秒。不做位移动画，只改透明度。
-        if let Some((started, old_bg)) = self.theme_fade {
-            const FADE: f32 = 0.22;
+        // 深浅切换：旧底色盖满屏，从点击处开一个圆洞，半径匀速扩大直到吃满屏。
+        // 只用圆环三角形铺面，不做位移动画，也不需要额外依赖。
+        if let Some((started, old_bg, center)) = self.theme_fade {
+            const DUR: f32 = 0.35;
             let e = started.elapsed().as_secs_f32();
-            if e >= FADE {
+            let screen = ctx.screen_rect();
+            let far = {
+                let dx = (screen.width()).max(center.x - screen.left());
+                let dy = (screen.height()).max(center.y - screen.top());
+                (dx * dx + dy * dy).sqrt() + 8.0
+            };
+            if e >= DUR {
                 self.theme_fade = None;
             } else {
-                let a = 1.0 - e / FADE;
+                let p = (e / DUR).clamp(0.0, 1.0);
+                // ease-out：起步快、收尾缓，看起来像水面荡开
+                let r = far * (1.0 - (1.0 - p).powi(3));
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
-                    egui::Id::new("theme_fade"),
+                    egui::Id::new("theme_ripple"),
                 ));
-                painter.rect_filled(ctx.screen_rect(), 0.0, old_bg.gamma_multiply(a));
+                let mut mesh = egui::Mesh::default();
+                let seg = 96;
+                let inner = r;
+                let outer = far * 1.6;
+                for i in 0..=seg {
+                    let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+                    let (s, c) = a.sin_cos();
+                    mesh.colored_vertex(center + egui::vec2(c * inner, s * inner), old_bg);
+                    mesh.colored_vertex(center + egui::vec2(c * outer, s * outer), old_bg);
+                }
+                for i in 0..seg {
+                    let b = (i * 2) as u32;
+                    mesh.add_triangle(b, b + 1, b + 2);
+                    mesh.add_triangle(b + 1, b + 3, b + 2);
+                }
+                painter.add(egui::Shape::mesh(mesh));
                 ctx.request_repaint();
             }
         }
@@ -2898,21 +2922,21 @@ impl eframe::App for App {
 
                 // 显示：主题（极窄时让位，设置里仍可切）
                 if !tight {
-                    if icon_button(
+                    let theme_btn = icon_button(
                         ui,
                         "\u{E706}",
                         if self.dark_mode { "切换到浅色" } else { "切换到深色" },
-                    )
-                    .clicked()
-                    {
-                        // 切换前把当前底色记下来，画一层 0.22 秒的淡出：
-                        // 不加位移动画、不闪白，只是让底色换得柔和一点。
+                    );
+                    if theme_btn.clicked() {
+                        // 记下切换前的底色与点击位置：新主题从这个点向外圆形铺开，
+                        // 不做位移、不闪白，0.35 秒铺满。
                         let old_bg = if self.dark_mode {
                             egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
                         } else {
                             egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
                         };
-                        self.theme_fade = Some((std::time::Instant::now(), old_bg));
+                        self.theme_fade =
+                            Some((std::time::Instant::now(), old_bg, theme_btn.rect.center()));
                         self.dark_mode = !self.dark_mode;
                     }
                     ui.separator();
