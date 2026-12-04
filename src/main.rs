@@ -3378,7 +3378,8 @@ impl eframe::App for App {
                     }
                 }
                 // 只渲染看得见的那几行：几千个文件的项目不该每帧铺几千个标签
-                let row_h = 22.0;
+                // 行高按间距阶梯取 44：文件树是主要找东西的地方，宁可可见行数少一些，也不让人在一堆挤在一起的名字里找。
+                let row_h = HIT;
                 let guide = if self.dark_mode {
                     egui::Color32::from_rgb(0x5a, 0x63, 0x73)
                 } else {
@@ -3398,7 +3399,7 @@ impl eframe::App for App {
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
-                        let indent = 4.0 + depth as f32 * 12.0;
+                        let indent = 8.0 + depth as f32 * 21.0;
                         let text_w = (row_w - indent - 8.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -3410,13 +3411,13 @@ impl eframe::App for App {
                             let bottom = cur.top() + row_h + 2.0;
                             let mid = cur.top() + row_h / 2.0;
                             for lvl in 0..depth {
-                                let x = cur.left() + 6.0 + lvl as f32 * 12.0;
+                                let x = cur.left() + 8.0 + lvl as f32 * 21.0;
                                 if lvl + 1 == depth {
                                     painter.add(egui::Shape::line(
                                         vec![
                                             egui::pos2(x, top),
                                             egui::pos2(x, mid),
-                                            egui::pos2(x + 6.0, mid),
+                                            egui::pos2(x + 10.0, mid),
                                         ],
                                         egui::Stroke::new(1.2, guide),
                                     ));
@@ -3428,7 +3429,7 @@ impl eframe::App for App {
                                 }
                             }
                             ui.add_space(indent);
-                            let name_font = egui::FontId::proportional(13.0);
+                            let name_font = egui::FontId::proportional(15.0);
                             if is_dir {
                                 // 目录行照文件管理器的排法：折叠箭头 → 文件夹图标 → 名字，
                                 // 展开与收起用两张不同的文件夹图标（E838 / E8B7）。
