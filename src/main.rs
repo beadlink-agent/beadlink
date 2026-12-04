@@ -2613,7 +2613,7 @@ impl eframe::App for App {
         // 深浅切换：旧底色盖满屏，从点击处开一个圆洞，半径匀速扩大直到吃满屏。
         // 只用圆环三角形铺面，不做位移动画，也不需要额外依赖。
         if let Some((started, old_bg, center)) = self.theme_fade {
-            const DUR: f32 = 0.35;
+            const DUR: f32 = 0.62;
             let e = started.elapsed().as_secs_f32();
             let screen = ctx.screen_rect();
             let far = {
@@ -2625,28 +2625,49 @@ impl eframe::App for App {
                 self.theme_fade = None;
             } else {
                 let p = (e / DUR).clamp(0.0, 1.0);
-                // ease-out：起步快、收尾缓，看起来像水面荡开
-                let r = far * (1.0 - (1.0 - p).powi(3));
+                // 先缓后缓（smoothstep）：起手和收尾都慢，中段才动。
+                // 之前用 ease-out，起步一冲就出去，看着生硬也闪眼睛。
+                let eased = p * p * (3.0 - 2.0 * p);
+                let r = far * eased;
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::new("theme_ripple"),
                 ));
-                let mut mesh = egui::Mesh::default();
-                let seg = 96;
-                let inner = r;
-                let outer = far * 1.6;
-                for i in 0..=seg {
-                    let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+                const SEG: usize = 128;
+                // 边界柔化：圆口边缘留一段 56px 的渐变带，旧底色由透明过渡到实色，
+                // 硬边推开会像贴纸撕开，柔化之后是化开的。
+                let band = 56.0_f32.min(r);
+                let outer = far * 1.8;
+
+                let mut band_mesh = egui::Mesh::default();
+                let clear = old_bg.gamma_multiply(0.0);
+                for i in 0..=SEG {
+                    let a = i as f32 / SEG as f32 * std::f32::consts::TAU;
                     let (s, c) = a.sin_cos();
-                    mesh.colored_vertex(center + egui::vec2(c * inner, s * inner), old_bg);
-                    mesh.colored_vertex(center + egui::vec2(c * outer, s * outer), old_bg);
+                    let ri = r - band;
+                    band_mesh.colored_vertex(center + egui::vec2(c * ri, s * ri), clear);
+                    band_mesh.colored_vertex(center + egui::vec2(c * r, s * r), old_bg);
                 }
-                for i in 0..seg {
+                for i in 0..SEG {
                     let b = (i * 2) as u32;
-                    mesh.add_triangle(b, b + 1, b + 2);
-                    mesh.add_triangle(b + 1, b + 3, b + 2);
+                    band_mesh.add_triangle(b, b + 1, b + 2);
+                    band_mesh.add_triangle(b + 1, b + 3, b + 2);
                 }
-                painter.add(egui::Shape::mesh(mesh));
+                painter.add(egui::Shape::mesh(band_mesh));
+
+                let mut solid = egui::Mesh::default();
+                for i in 0..=SEG {
+                    let a = i as f32 / SEG as f32 * std::f32::consts::TAU;
+                    let (s, c) = a.sin_cos();
+                    solid.colored_vertex(center + egui::vec2(c * r, s * r), old_bg);
+                    solid.colored_vertex(center + egui::vec2(c * outer, s * outer), old_bg);
+                }
+                for i in 0..SEG {
+                    let b = (i * 2) as u32;
+                    solid.add_triangle(b, b + 1, b + 2);
+                    solid.add_triangle(b + 1, b + 3, b + 2);
+                }
+                painter.add(egui::Shape::mesh(solid));
                 ctx.request_repaint();
             }
         }
