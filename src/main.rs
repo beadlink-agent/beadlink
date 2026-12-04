@@ -3263,7 +3263,8 @@ impl eframe::App for App {
                 let mut close_panel = false;
                 egui::TopBottomPanel::bottom("gitpane")
                     .resizable(true)
-                    .default_height(220.0)
+                    // 默认高度取窗口的 38.2%，跟横向那把尺子同一比例
+                    .default_height(ctx.screen_rect().height() * 0.382)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(format!("git · {}", self.git.branch)).strong());
@@ -3279,55 +3280,87 @@ impl eframe::App for App {
                             });
                         });
                         ui.separator();
-                        ui.columns(2, |cols| {
-                            egui::ScrollArea::vertical().id_source("gitfiles").show(&mut cols[0], |ui| {
-                                if self.git.files.is_empty() {
-                                    ui.label(egui::RichText::new("工作区是干净的").weak().small());
-                                }
-                                for (path, mark) in &self.git.files {
-                                    let color = match mark {
-                                        'M' => egui::Color32::from_rgb(0xc4, 0x73, 0x2a),
-                                        'A' => egui::Color32::from_rgb(0x4c, 0xa6, 0x6b),
-                                        'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
-                                        _ => ui.visuals().weak_text_color(),
-                                    };
-                                    let selected = self.git_diff_path == *path;
-                                    let label = format!("{} {}", mark, path);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(label).size(13.0).color(color),
-                                            )
-                                            .frame(selected),
-                                        )
-                                        .clicked()
-                                    {
-                                        open_path = Some(path.clone());
-                                    }
-                                }
-                            });
-                            egui::ScrollArea::both().id_source("gitdiff").show(&mut cols[1], |ui| {
-                                if self.git_diff_text.is_empty() {
-                                    ui.label(egui::RichText::new("点左边一个文件看 diff").weak().small());
-                                }
-                                for line in self.git_diff_text.lines() {
-                                    let color = if line.starts_with('+') && !line.starts_with("+++") {
-                                        egui::Color32::from_rgb(0x4c, 0xa6, 0x6b)
-                                    } else if line.starts_with('-') && !line.starts_with("---") {
-                                        egui::Color32::from_rgb(0xc0, 0x4a, 0x4a)
-                                    } else if line.starts_with("@@") {
-                                        ui.visuals().hyperlink_color
-                                    } else {
-                                        ui.visuals().text_color()
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(line.to_owned())
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(color),
-                                    );
-                                }
-                            });
+                        // 按 1.618 切：diff 是主区 61.8%，改动清单是辅助区 38.2%。
+                        // 之前两栏五五分，两边都不够用——清单里的路径被截，diff 又太窄。
+                        const SIDE: f32 = 0.382;
+                        let total_w = ui.available_width();
+                        let total_h = ui.available_height();
+                        let side_w = (total_w * SIDE).max(160.0);
+                        ui.horizontal_top(|ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(side_w, total_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_source("gitfiles")
+                                        .show(ui, |ui| {
+                                            if self.git.files.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("工作区是干净的").weak().small(),
+                                                );
+                                            }
+                                            for (path, mark) in &self.git.files {
+                                                let color = match mark {
+                                                    'M' => egui::Color32::from_rgb(0xc4, 0x73, 0x2a),
+                                                    'A' => egui::Color32::from_rgb(0x4c, 0xa6, 0x6b),
+                                                    'D' => egui::Color32::from_rgb(0xc0, 0x4a, 0x4a),
+                                                    _ => ui.visuals().weak_text_color(),
+                                                };
+                                                let selected = self.git_diff_path == *path;
+                                                let label = format!("{} {}", mark, path);
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(label)
+                                                                .size(13.0)
+                                                                .color(color),
+                                                        )
+                                                        .frame(selected),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_path = Some(path.clone());
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                            ui.separator();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), total_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::ScrollArea::both().id_source("gitdiff").show(ui, |ui| {
+                                        if self.git_diff_text.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("点左边一个文件看 diff")
+                                                    .weak()
+                                                    .small(),
+                                            );
+                                        }
+                                        for line in self.git_diff_text.lines() {
+                                            let color =
+                                                if line.starts_with('+') && !line.starts_with("+++") {
+                                                    egui::Color32::from_rgb(0x4c, 0xa6, 0x6b)
+                                                } else if line.starts_with('-')
+                                                    && !line.starts_with("---")
+                                                {
+                                                    egui::Color32::from_rgb(0xc0, 0x4a, 0x4a)
+                                                } else if line.starts_with("@@") {
+                                                    ui.visuals().hyperlink_color
+                                                } else {
+                                                    ui.visuals().text_color()
+                                                };
+                                            ui.label(
+                                                egui::RichText::new(line.to_owned())
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(color),
+                                            );
+                                        }
+                                    });
+                                },
+                            );
                         });
                     });
                 if let Some(p) = open_path {
