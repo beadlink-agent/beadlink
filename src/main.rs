@@ -3708,12 +3708,14 @@ impl eframe::App for App {
                             let top = cur.top();
                             let bottom = cur.top() + row_h;
                             let mid = cur.top() + row_h / 2.0;
-                            // 竖线压在该层「文件夹图标」的中轴上（用户要求：画在文件夹正下方）。
-                            // 行内排法是 箭头(2 + 12) 然后文件夹(15)，所以文件夹中心在行起点右侧 2+12+7.5=21.5。
-                            const FOLDER_CENTER: f32 = 21.5;
+                            // 竖线贴着「子级内容起点」走，离文件名只留 6px：
+                            // 太靠左会像浮在空处，贴着内容才看得出层级归属。
+                            const GUIDE_GAP: f32 = 6.0;
                             let stroke = egui::Stroke::new(1.0, guide);
                             for lvl in 0..depth {
-                                let x = cur.left() + BASE + lvl as f32 * STEP + FOLDER_CENTER;
+                                // 第 lvl 层的线，落在第 lvl+1 层内容起点前 GUIDE_GAP 处
+                                let x = cur.left() + indent - GUIDE_GAP
+                                    - (depth - 1 - lvl) as f32 * STEP;
                                 // 每一层都画满整根竖线：末级只在中间多接一段横线。
                                 // 之前末级只画到行中间就拐弯，线看着短一截，整列不连贯。
                                 painter.add(egui::Shape::line_segment(
@@ -3721,7 +3723,7 @@ impl eframe::App for App {
                                     stroke,
                                 ));
                                 if lvl + 1 == depth {
-                                    let end = cur.left() + indent - 4.0;
+                                    let end = cur.left() + indent - 2.0;
                                     painter.add(egui::Shape::line_segment(
                                         [egui::pos2(x, mid), egui::pos2(end, mid)],
                                         stroke,
