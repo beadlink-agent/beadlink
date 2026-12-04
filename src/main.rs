@@ -76,7 +76,7 @@ fn set_round_region(w: u32, h: u32, rounded: bool) -> bool {
             SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
             return true;
         }
-        const D: i32 = 12; // 直径 12 ≈ 半径 6，跟 theme 里的 window_rounding 一致
+        const D: i32 = 20; // 直径 20 ≈ 半径 10：6 太浅，看着还像方的，Windows 11 自己也是这个量级
         let rgn = CreateRoundRectRgn(0, 0, w as i32 + 1, h as i32 + 1, D, D);
         if rgn.is_null() {
             return false;
