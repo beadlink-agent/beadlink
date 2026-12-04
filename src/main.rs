@@ -3722,7 +3722,7 @@ impl eframe::App for App {
                             const BASE: f32 = 8.0;
                             // 往上多画半格：第一根线要接到父级那一行里去，
                             // 只从本行顶开始画，看起来和上面的文件夹是断开的。
-                            let top = cur.top() - row_h * 0.5;
+                            let top = cur.top() - 6.0;
                             let bottom = cur.top() + row_h;
                             let mid = cur.top() + row_h / 2.0;
                             // 竖线贴着「子级内容起点」走，离文件名只留 6px：
