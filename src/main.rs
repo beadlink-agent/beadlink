@@ -3701,17 +3701,23 @@ impl eframe::App for App {
                             // 上一版横段只伸出 10，比内容起点短了半格，看着像飘着的。
                             const STEP: f32 = 21.0;
                             const BASE: f32 = 8.0;
-                            let top = cur.top() - 1.0;
-                            let bottom = cur.top() + row_h + 1.0;
+                            let top = cur.top();
+                            let bottom = cur.top() + row_h;
                             let mid = cur.top() + row_h / 2.0;
+                            // 照资源管理器与 VS Code 的排法：竖线压在该层展开箭头的中心上，
+                            // 不是压在缩进起点上——差这半个箭头宽度，看着就会「飘在左边」。
+                            // 箭头是 12 号字、从内容起点右移 2px 画，中心大约在起点 +7。
+                            const ARROW_CENTER: f32 = 7.0;
                             for lvl in 0..depth {
-                                let x = cur.left() + BASE + lvl as f32 * STEP;
+                                let x = cur.left() + BASE + lvl as f32 * STEP + ARROW_CENTER;
                                 if lvl + 1 == depth {
+                                    // 末级折一段横线，收在本行内容起点前 4px，与箭头对齐
+                                    let end = cur.left() + indent - 4.0;
                                     painter.add(egui::Shape::line(
                                         vec![
                                             egui::pos2(x, top),
                                             egui::pos2(x, mid),
-                                            egui::pos2(x + STEP - 6.0, mid),
+                                            egui::pos2(end, mid),
                                         ],
                                         egui::Stroke::new(1.0, guide),
                                     ));
