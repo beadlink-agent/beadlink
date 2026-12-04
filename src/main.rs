@@ -1098,7 +1098,8 @@ impl App {
         dark.override_text_color = Some(fg);
         dark.hyperlink_color = accent;
         // 选区要看得见：半透明蓝压在深底上会糊掉，这里给一个实色底 + 亮边框
-        dark.selection.bg_fill = egui::Color32::from_rgb(0x2c, 0x4a, 0x7c);
+        // 选中底色压低一档：整行铺满饱和蓝太抢，会压过正文
+        dark.selection.bg_fill = egui::Color32::from_rgb(0x25, 0x3a, 0x5c);
         dark.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8f, 0xb8, 0xff));
         dark.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
         dark.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, fg);
@@ -1159,7 +1160,7 @@ impl App {
         light.panel_fill = egui::Color32::from_rgb(0xf7, 0xf4, 0xef);
         light.window_fill = egui::Color32::from_rgb(0xff, 0xfd, 0xf9);
         light.extreme_bg_color = egui::Color32::from_rgb(0xff, 0xff, 0xff);
-        light.selection.bg_fill = egui::Color32::from_rgb(0xe4, 0xd9, 0xcb);
+        light.selection.bg_fill = egui::Color32::from_rgb(0xec, 0xe3, 0xd7);
 
         let saved_cfg = secret::load();
         let saved_key = if saved_cfg.key_blob.is_empty() {
@@ -3900,6 +3901,7 @@ impl eframe::App for App {
                         }
                     });
                 });
+                ui.add_space(8.0);
                 // 筛选框做成 44 高：命中区达标，写字也不挤
                 let filter = ui.add_sized(
                     [ui.available_width(), HIT],
@@ -4206,16 +4208,29 @@ impl eframe::App for App {
                             .unwrap_or("?"),
                         if self.tabs[i].dirty { " ●" } else { "" }
                     );
-                    let text = egui::RichText::new(label).size(13.0);
-                    if ui
-                        .add(
-                            egui::Button::new(text)
-                                .selected(selected)
-                                .rounding(5.0)
-                                .min_size(egui::vec2(0.0, 34.0)),
-                        )
-                        .clicked()
-                    {
+                    // 标签不用整块底色：浅色下未选中的整块底色比选中还抢眼。
+                    // 选中的靠底下一道强调线 + 正文色，未选中的只留弱色文字，安静得多。
+                    let text = if selected {
+                        egui::RichText::new(label).size(13.0)
+                    } else {
+                        egui::RichText::new(label).size(13.0).weak()
+                    };
+                    let tab_resp = ui.add(
+                        egui::Button::new(text)
+                            .frame(false)
+                            .min_size(egui::vec2(0.0, 34.0)),
+                    );
+                    if selected {
+                        let r = tab_resp.rect;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(r.left() + 4.0, r.bottom() - 1.0),
+                                egui::pos2(r.right() - 4.0, r.bottom() - 1.0),
+                            ],
+                            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                        );
+                    }
+                    if tab_resp.clicked() {
                         switch_to = Some(i);
                     }
                     // 关闭叉：不在当前标签上也看得见，只比正文淡一档
