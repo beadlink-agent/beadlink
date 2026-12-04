@@ -804,6 +804,13 @@ enum DlgKind {
     Rename,
 }
 
+/// 关之前要问一下：关某个标签，还是关整个程序
+#[derive(Clone, Copy)]
+enum CloseAsk {
+    Tab(usize),
+    Quit,
+}
+
 /// 仓库的 git 状态：分支名 + 每个文件的改动标记（M/A/D/U/R）
 #[derive(Default)]
 struct GitInfo {
@@ -827,6 +834,8 @@ struct App {
     brand_tex: Option<egui::TextureHandle>,
     /// git 分支与改动标记，随文件树一起刷新
     git: GitInfo,
+    /// 关闭前的确认：哪个标签要关、还是整个程序要退出
+    pending_close: Option<CloseAsk>,
     /// git 面板：改动清单与当前看的那份 diff
     git_panel: bool,
     git_diff_path: String,
@@ -1291,6 +1300,7 @@ impl App {
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             brand_tex: None,
             git: GitInfo::default(),
+            pending_close: None,
             git_panel: false,
             git_diff_path: String::new(),
             git_diff_text: String::new(),
@@ -1539,6 +1549,15 @@ impl App {
     }
 
     fn close_tab(&mut self, idx: usize) {
+        // 有未保存内容就先问，别一声不响把改动扔掉
+        if self.tabs.get(idx).map(|d| d.dirty).unwrap_or(false) {
+            self.pending_close = Some(CloseAsk::Tab(idx));
+            return;
+        }
+        self.close_tab_now(idx);
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.tabs.remove(idx);
             if self.active >= self.tabs.len() && !self.tabs.is_empty() {
@@ -2916,6 +2935,16 @@ impl eframe::App for App {
             self.find_open = true;
             self.find_query = "fn ".to_string();
             self.do_find(ctx);
+        }
+
+        // 窗口被要求关闭时先看有没有未保存的：有就拦下并问一句。
+        // eframe 默认会直接退出，脏内容就这么没了。
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.pending_close.is_none()
+            && self.tabs.iter().any(|d| d.dirty)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close = Some(CloseAsk::Quit);
         }
 
         let mods = ctx.input(|i| i.modifiers.command);
@@ -4781,6 +4810,85 @@ impl eframe::App for App {
         // 删除确认
         if let Some(path) = self.confirm_delete.clone() {
             let mut open = true;
+            // 未保存确认：关标签、关程序都先问一句。
+            // 之前三个出口都不看脏标记，改的东西一关就没。
+            if let Some(ask) = self.pending_close {
+                let (title, what) = match ask {
+                    CloseAsk::Tab(i) => (
+                        "有未保存的改动",
+                        self.tabs
+                            .get(i)
+                            .map(|d| {
+                                d.path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("这个文件")
+                                    .to_owned()
+                            })
+                            .unwrap_or_else(|| "这个文件".to_string()),
+                    ),
+                    CloseAsk::Quit => {
+                        let n = self.tabs.iter().filter(|d| d.dirty).count();
+                        ("有未保存的改动", format!("{n} 个文件"))
+                    }
+                };
+                let mut action: Option<u8> = None;
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.label(format!("{} 改了还没保存。", what));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("保存并关闭").clicked() {
+                                action = Some(1);
+                            }
+                            if ui.button("不保存").clicked() {
+                                action = Some(2);
+                            }
+                            if ui.button("取消").clicked() {
+                                action = Some(3);
+                            }
+                        });
+                    });
+                match action {
+                    Some(1) => {
+                        match ask {
+                            CloseAsk::Tab(i) => {
+                                self.active = i;
+                                self.save();
+                                // 存下来了才真的关
+                                if !self.tabs.get(i).map(|d| d.dirty).unwrap_or(false) {
+                                    self.close_tab_now(i);
+                                }
+                            }
+                            CloseAsk::Quit => {
+                                for i in 0..self.tabs.len() {
+                                    if self.tabs.get(i).map(|d| d.dirty).unwrap_or(false) {
+                                        self.active = i;
+                                        self.save();
+                                    }
+                                }
+                                if !self.tabs.iter().any(|d| d.dirty) {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                        }
+                        self.pending_close = None;
+                    }
+                    Some(2) => {
+                        match ask {
+                            CloseAsk::Tab(i) => self.close_tab_now(i),
+                            CloseAsk::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        }
+                        self.pending_close = None;
+                    }
+                    Some(_) => self.pending_close = None,
+                    None => {}
+                }
+            }
+
             egui::Window::new("确认删除")
                 .open(&mut open)
                 .collapsible(false)
