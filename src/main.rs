@@ -3688,7 +3688,7 @@ impl eframe::App for App {
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
-                        let indent = 8.0 + depth as f32 * 26.0;
+                        let indent = 8.0 + depth as f32 * 30.0;
                         let text_w = (row_w - indent - 8.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -3699,7 +3699,9 @@ impl eframe::App for App {
                             // 引导线要与行内容同一条基线：每往里一层刚好缩进 21，
                             // 竖线就画在祖先那一层的起点上，末级再折一段横向指向本行内容。
                             // 上一版横段只伸出 10，比内容起点短了半格，看着像飘着的。
-                            const STEP: f32 = 26.0;
+                            // 步长要明显大于「文件夹中心到行起点」的 21.5，否则末级那段横线只剩几个像素，
+                            // 看起来就是一根直到底的竖线。30 让横段留出约 16 像素，拐角才看得出来。
+                            const STEP: f32 = 30.0;
                             const BASE: f32 = 8.0;
                             let top = cur.top();
                             let bottom = cur.top() + row_h;
