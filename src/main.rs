@@ -3690,7 +3690,7 @@ impl eframe::App for App {
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
-                        let indent = 8.0 + depth as f32 * 30.0;
+                        let indent = 8.0 + depth as f32 * 28.0;
                         let text_w = (row_w - indent - 8.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -3703,7 +3703,7 @@ impl eframe::App for App {
                             // 上一版横段只伸出 10，比内容起点短了半格，看着像飘着的。
                             // 步长要明显大于「文件夹中心到行起点」的 21.5，否则末级那段横线只剩几个像素，
                             // 看起来就是一根直到底的竖线。30 让横段留出约 16 像素，拐角才看得出来。
-                            const STEP: f32 = 30.0;
+                            const STEP: f32 = 28.0;
                             const BASE: f32 = 8.0;
                             let top = cur.top();
                             let bottom = cur.top() + row_h;
@@ -3792,6 +3792,9 @@ impl eframe::App for App {
                                     toggle = Some(path.clone());
                                 }
                             } else {
+                                // 文件行的字比目录行小一档（13）：层级越低越轻，
+                                // 目录名字撑住结构，文件名退到第二层。
+                                let file_font = egui::FontId::proportional(13.0);
                                 let icon_font = egui::FontId::new(
                                     12.0,
                                     egui::FontFamily::Name(ICON_FAMILY.into()),
@@ -3826,12 +3829,12 @@ impl eframe::App for App {
                                     );
                                 }
                                 let shown =
-                                    fit_text(ui, name, trect.width() - 8.0, name_font.clone());
+                                    fit_text(ui, name, trect.width() - 8.0, file_font.clone());
                                 ui.painter().text(
                                     egui::pos2(trect.left() + 4.0, trect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     shown,
-                                    name_font,
+                                    file_font,
                                     ui.visuals().text_color(),
                                 );
                                 // git 标记：只在这行有改动时出现，靠右画，不挤文件名
