@@ -3688,7 +3688,7 @@ impl eframe::App for App {
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
-                        let indent = 8.0 + depth as f32 * 21.0;
+                        let indent = 8.0 + depth as f32 * 26.0;
                         let text_w = (row_w - indent - 8.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -3699,17 +3699,16 @@ impl eframe::App for App {
                             // 引导线要与行内容同一条基线：每往里一层刚好缩进 21，
                             // 竖线就画在祖先那一层的起点上，末级再折一段横向指向本行内容。
                             // 上一版横段只伸出 10，比内容起点短了半格，看着像飘着的。
-                            const STEP: f32 = 21.0;
+                            const STEP: f32 = 26.0;
                             const BASE: f32 = 8.0;
                             let top = cur.top();
                             let bottom = cur.top() + row_h;
                             let mid = cur.top() + row_h / 2.0;
-                            // 照资源管理器与 VS Code 的排法：竖线压在该层展开箭头的中心上，
-                            // 不是压在缩进起点上——差这半个箭头宽度，看着就会「飘在左边」。
-                            // 箭头是 12 号字、从内容起点右移 2px 画，中心大约在起点 +7。
-                            const ARROW_CENTER: f32 = 7.0;
+                            // 竖线压在该层「文件夹图标」的中轴上（用户要求：画在文件夹正下方）。
+                            // 行内排法是 箭头(2 + 12) 然后文件夹(15)，所以文件夹中心在行起点右侧 2+12+7.5=21.5。
+                            const FOLDER_CENTER: f32 = 21.5;
                             for lvl in 0..depth {
-                                let x = cur.left() + BASE + lvl as f32 * STEP + ARROW_CENTER;
+                                let x = cur.left() + BASE + lvl as f32 * STEP + FOLDER_CENTER;
                                 if lvl + 1 == depth {
                                     // 末级折一段横线，收在本行内容起点前 4px，与箭头对齐
                                     let end = cur.left() + indent - 4.0;
