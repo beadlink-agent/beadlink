@@ -107,6 +107,22 @@ fn set_round_region(_w: u32, _h: u32, _rounded: bool) -> bool {
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
+
+/// 起子进程时不要弹控制台窗口。
+/// 璧合自己是窗口程序，但命令行子进程默认会新建控制台——启动时调 git 就是那几个闪一下的黑框。
+#[cfg(windows)]
+fn no_window(mut cmd: std::process::Command) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn no_window(cmd: std::process::Command) -> std::process::Command {
+    cmd
+}
+
 /// 把已有控件的命中区撑到至少 44×44，视觉一点不变。
 /// 标签页的关闭叉、文件树的收起按钮这类只能画小的地方用它，
 /// 不然要么命中区不达标，要么为了达标把界面撑胖。
@@ -1292,11 +1308,11 @@ impl App {
 
     /// 读一次 git 状态：分支 + 改动清单。只用 porcelain，不碰仓库内容。
     fn refresh_git(&mut self) {
-        let out = Command::new("git")
+        let out = no_window(Command::new("git"))
             .args(["status", "--porcelain", "-uall"])
             .current_dir(&self.root)
             .output();
-        let branch = Command::new("git")
+        let branch = no_window(Command::new("git"))
             .args(["branch", "--show-current"])
             .current_dir(&self.root)
             .output()
@@ -1565,7 +1581,7 @@ impl App {
     /// 把当前仓库的状态、未暂存差异、已暂存差异一次抓出来，显示在运行面板里。
     fn show_git(&mut self) {
         let run = |args: &[&str]| -> String {
-            match Command::new("git")
+            match no_window(Command::new("git"))
                 .args(args)
                 .current_dir(&self.root)
                 .output()
@@ -1781,7 +1797,7 @@ impl App {
     }
 
     fn exec(&mut self, cmd: &str) {
-        self.run_out = match Command::new("cmd")
+        self.run_out = match no_window(Command::new("cmd"))
             .args(["/c", cmd])
             .current_dir(&self.root)
             .output()
@@ -2314,7 +2330,7 @@ fn run_check(path: &Path) -> CheckResult {
         }
     };
 
-    let mut c = Command::new(&cmd);
+    let mut c = no_window(Command::new(&cmd));
     c.args(&args);
     if ext == "rs" {
         if let Some(dir) = cargo_root(path) {
