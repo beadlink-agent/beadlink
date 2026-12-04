@@ -3716,16 +3716,22 @@ impl eframe::App for App {
                                 // 第 lvl 层的线，落在第 lvl+1 层内容起点前 GUIDE_GAP 处
                                 let x = cur.left() + indent - GUIDE_GAP
                                     - (depth - 1 - lvl) as f32 * STEP;
-                                // 每一层都画满整根竖线：末级只在中间多接一段横线。
-                                // 之前末级只画到行中间就拐弯，线看着短一截，整列不连贯。
-                                painter.add(egui::Shape::line_segment(
-                                    [egui::pos2(x, top), egui::pos2(x, bottom)],
-                                    stroke,
-                                ));
+                                // 外层（还有子级的）竖线接满整行，保证整列连续；
+                                // 最内层是「这一行自己的归属线」，画到行中间拐弯就停，
+                                // 再往下延伸会多出一截没有意义的竖笔画。
                                 if lvl + 1 == depth {
                                     let end = cur.left() + indent - 2.0;
+                                    painter.add(egui::Shape::line(
+                                        vec![
+                                            egui::pos2(x, top),
+                                            egui::pos2(x, mid),
+                                            egui::pos2(end, mid),
+                                        ],
+                                        stroke,
+                                    ));
+                                } else {
                                     painter.add(egui::Shape::line_segment(
-                                        [egui::pos2(x, mid), egui::pos2(end, mid)],
+                                        [egui::pos2(x, top), egui::pos2(x, bottom)],
                                         stroke,
                                     ));
                                 }
