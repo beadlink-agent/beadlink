@@ -3229,6 +3229,12 @@ impl eframe::App for App {
                         self.cfg.font_size = (self.cfg.font_or_default() + 1.0).min(28.0);
                         self.save_font();
                     }
+                    // 当前字号摊在明面上：A- 13 A+，不用点开才知道现在多大
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}", self.cfg.font_or_default()))
+                            .size(12.0)
+                            .weak(),
+                    );
                     if text_button(ui, "A-", "字号小一号", false).clicked() {
                         self.cfg.font_size = (self.cfg.font_or_default() - 1.0).max(9.0);
                         self.save_font();
@@ -3382,21 +3388,48 @@ impl eframe::App for App {
                                                 .small(),
                                         );
                                     }
+                                    let mut old_no: usize = 0;
+                                    let mut new_no: usize = 0;
+                                    // 双行号：左旧右新。只看「加了哪几行」一列就够，但要对照原位置时两列都在才不用心算。
                                     for line in self.git_diff_text.lines() {
-                                        let color =
-                                            if line.starts_with('+') && !line.starts_with("+++") {
-                                                egui::Color32::from_rgb(0x4c, 0xa6, 0x6b)
-                                            } else if line.starts_with('-')
-                                                && !line.starts_with("---")
-                                            {
-                                                egui::Color32::from_rgb(0xc0, 0x4a, 0x4a)
-                                            } else if line.starts_with("@@") {
-                                                ui.visuals().hyperlink_color
-                                            } else {
-                                                ui.visuals().text_color()
-                                            };
+                                        let (color, is_add, is_del) = if line.starts_with('+') && !line.starts_with("+++") {
+                                            (egui::Color32::from_rgb(0x4c, 0xa6, 0x6b), true, false)
+                                        } else if line.starts_with('-') && !line.starts_with("---") {
+                                            (egui::Color32::from_rgb(0xc0, 0x4a, 0x4a), false, true)
+                                        } else if line.starts_with("@@") {
+                                            (ui.visuals().hyperlink_color, false, false)
+                                        } else {
+                                            (ui.visuals().text_color(), false, false)
+                                        };
+                                        if line.starts_with("@@") {
+                                            let body = line.trim_start_matches("@@").split("@@").next().unwrap_or("");
+                                            let mut olds = "0";
+                                            let mut news = "0";
+                                            for part in body.split_whitespace() {
+                                                if let Some(v) = part.strip_prefix('-') {
+                                                    olds = v.split(',').next().unwrap_or("0");
+                                                } else if let Some(v) = part.strip_prefix('+') {
+                                                    news = v.split(',').next().unwrap_or("0");
+                                                }
+                                            }
+                                            old_no = olds.parse().unwrap_or(0);
+                                            new_no = news.parse().unwrap_or(0);
+                                            ui.label(egui::RichText::new(line.to_owned()).monospace().size(12.0).color(color));
+                                            continue;
+                                        }
+                                        let gut = if is_add {
+                                            new_no += 1;
+                                            format!("      {:>4} ", new_no)
+                                        } else if is_del {
+                                            old_no += 1;
+                                            format!("{:>4}       ", old_no)
+                                        } else {
+                                            old_no += 1;
+                                            new_no += 1;
+                                            format!("{:>4} {:>4} ", old_no, new_no)
+                                        };
                                         ui.label(
-                                            egui::RichText::new(line.to_owned())
+                                            egui::RichText::new(format!("{}{}", gut, line))
                                                 .monospace()
                                                 .size(12.0)
                                                 .color(color),
@@ -4449,6 +4482,24 @@ impl eframe::App for App {
                                     ),
                                     0.0,
                                     orange,
+                                );
+                                // 整行铺一层极淡的橙：一眼看出这段是 AI 动过的，
+                                // 又不至于把代码本身压暗（照 GLM-5.4 的做法）
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(gutter_left, top),
+                                        egui::vec2(clip.right() - gutter_left, h),
+                                    ),
+                                    0.0,
+                                    orange.gamma_multiply(0.08),
+                                );
+                                // 右端挂一个小角标，滚动区里也能看出「这行是 AI 写的」
+                                painter.text(
+                                    egui::pos2(clip.right() - 6.0, top + h / 2.0),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "AI",
+                                    egui::FontId::proportional(10.0),
+                                    orange.gamma_multiply(0.9),
                                 );
                             }
                             if visible && doc_line != prev_line {
