@@ -862,6 +862,12 @@ struct App {
     tree_filter: String,
     /// 整个文件栏是否收起
     tree_collapsed: bool,
+    /// 文件树的键盘选择：可见行的序号（不是文件序号），None 表示还没用键盘选过。
+    /// 键盘导航（↑↓←→ / Enter / Home / End）改的是它，鼠标点行也会同步过来。
+    tree_sel: Option<usize>,
+    /// 键盘焦点是否在文件树上：点了行、或按过方向键就为真；点编辑区或 Esc 变假。
+    /// 没有它就不知道方向键该归谁——归树还是归编辑器。
+    tree_focus: bool,
     dark_visuals: Option<egui::Visuals>,
     light_visuals: Option<egui::Visuals>,
     dark_mode: bool,
@@ -1341,6 +1347,8 @@ impl App {
             tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
             tree_collapsed: saved_cfg.tree_collapsed,
+            tree_sel: None,
+            tree_focus: false,
         };
         // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
         // 图标原稿自带一块深色底（26,29,35），在浅色界面里就是个突兀的黑方块；
@@ -4170,6 +4178,96 @@ impl eframe::App for App {
                 };
                 let mut pick: Option<PathBuf> = None;
                 let mut toggle: Option<PathBuf> = None;
+                // ---- 文件树的键盘导航（口径见 docs\界面\璧合改版-20261202.md §4.3）----
+                // ↑↓ 按可见行走（跟主流 IDE 一致，比「只在本层」好用），
+                // → 收起时展开、展开时进第一个子项，← 展开时折叠、其余情况回父项，
+                // Enter 打开/展开，Home/End 到首尾，Esc 把焦点交还编辑器。
+                let row_count = rows.len();
+                if self.tree_sel.map(|i| i >= row_count).unwrap_or(false) {
+                    self.tree_sel = None;
+                }
+                let mut nav_open: Option<PathBuf> = None;
+                let mut nav_toggle: Option<PathBuf> = None;
+                if self.tree_focus && row_count > 0 {
+                    let k = ui.input(|i| {
+                        [
+                            i.key_pressed(egui::Key::ArrowUp),
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::ArrowLeft),
+                            i.key_pressed(egui::Key::ArrowRight),
+                            i.key_pressed(egui::Key::Home),
+                            i.key_pressed(egui::Key::End),
+                            i.key_pressed(egui::Key::Enter),
+                            i.key_pressed(egui::Key::Escape),
+                        ]
+                    });
+                    if k[7] {
+                        self.tree_focus = false;
+                    }
+                    if k[0] {
+                        self.tree_sel = Some(self.tree_sel.unwrap_or(row_count).saturating_sub(1));
+                    }
+                    if k[1] {
+                        self.tree_sel = Some(match self.tree_sel {
+                            Some(i) => (i + 1).min(row_count - 1),
+                            None => 0,
+                        });
+                    }
+                    if k[4] {
+                        self.tree_sel = Some(0);
+                    }
+                    if k[5] {
+                        self.tree_sel = Some(row_count - 1);
+                    }
+                    if self.tree_focus {
+                        if let Some(i) = self.tree_sel {
+                            let depth_of = |j: usize| match &rows[j] {
+                                TreeRow::Dir(_, d, _) => *d,
+                                TreeRow::File(_, d) => *d,
+                            };
+                            match &rows[i] {
+                                TreeRow::Dir(p, d, closed) => {
+                                    if (k[2] && !*closed) || (k[3] && *closed) || k[6] {
+                                        nav_toggle = Some(p.clone());
+                                    } else if k[3] && !*closed {
+                                        // 展开着的时候 → 进第一个子项
+                                        if i + 1 < row_count && depth_of(i + 1) > *d {
+                                            self.tree_sel = Some(i + 1);
+                                        }
+                                    } else if k[2] {
+                                        // ← 回父项：往上找第一个层级更浅的行
+                                        let mut j = i;
+                                        while j > 0 {
+                                            j -= 1;
+                                            if depth_of(j) < *d {
+                                                self.tree_sel = Some(j);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                TreeRow::File(p, d) => {
+                                    if k[6] {
+                                        nav_open = Some(p.clone());
+                                    }
+                                    if k[2] {
+                                        let mut j = i;
+                                        while j > 0 {
+                                            j -= 1;
+                                            if depth_of(j) < *d {
+                                                self.tree_sel = Some(j);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let sel_row = if self.tree_focus { self.tree_sel } else { None };
+                // 鼠标点了哪一行：点完把键盘选择跟焦点同步过去，接着按方向键就能上下走
+                let mut clicked_row: Option<usize> = None;
                 // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
                 let git_marks = self.git.marks.clone();
                 egui::ScrollArea::vertical().show_rows(ui, row_h, rows.len(), |ui, range| {
@@ -4309,7 +4407,19 @@ impl eframe::App for App {
                                     name_font,
                                     strong,
                                 );
+                                // 键盘选中的那一行描一圈：树里没有别的地方能表示「焦点在这」
+                                if sel_row == Some(abs) {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            1.5,
+                                            ui.visuals().selection.stroke.color,
+                                        ),
+                                    );
+                                }
                                 if resp.on_hover_text("点一下收起或展开").clicked() {
+                                    clicked_row = Some(abs);
                                     toggle = Some(path.clone());
                                 }
                             } else {
@@ -4387,7 +4497,18 @@ impl eframe::App for App {
                                         color,
                                     );
                                 }
+                                if sel_row == Some(abs) {
+                                    ui.painter().rect_stroke(
+                                        trect,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            1.5,
+                                            ui.visuals().selection.stroke.color,
+                                        ),
+                                    );
+                                }
                                 if tresp.on_hover_text(rel.display().to_string()).clicked() {
+                                    clicked_row = Some(abs);
                                     pick = Some(path.clone());
                                 }
                             }
@@ -4404,6 +4525,21 @@ impl eframe::App for App {
                     if !self.collapsed_dirs.remove(&d) {
                         self.collapsed_dirs.insert(d);
                     }
+                    ctx.request_repaint();
+                }
+                // 键盘走出来的动作：跟鼠标点出来的是同一套，不再另写一份
+                if let Some(i) = clicked_row {
+                    self.tree_sel = Some(i);
+                    self.tree_focus = true;
+                }
+                if let Some(d) = nav_toggle {
+                    if !self.collapsed_dirs.remove(&d) {
+                        self.collapsed_dirs.insert(d);
+                    }
+                    ctx.request_repaint();
+                }
+                if let Some(p) = nav_open {
+                    self.open(p);
                     ctx.request_repaint();
                 }
             });
