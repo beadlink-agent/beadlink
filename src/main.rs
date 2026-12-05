@@ -153,6 +153,14 @@ fn widen_hit(ui: &mut egui::Ui, resp: egui::Response, tag: &str) -> egui::Respon
     ui.interact(rect, resp.id.with(tag), egui::Sense::click())
 }
 
+/// 只把命中区上下各撑开 `extra`，左右不动，视觉一点不变。
+/// 标签条给标签留了上下各 5 的空白，这条空白就是给命中区的——补进去正好 44，
+/// 又不会像四面一起长那样去抢隔壁控件。
+fn widen_hit_vertical(ui: &mut egui::Ui, resp: &egui::Response, extra: f32, tag: &str) -> egui::Response {
+    let rect = resp.rect.expand2(egui::vec2(0.0, extra));
+    ui.interact(rect, resp.id.with(tag), egui::Sense::click())
+}
+
 /// 顶栏里那些低频操作：宽的时候平铺成图标，窄的时候收进「更多」菜单，
 /// 两种情况走同一套动作，免得改了两处行为不一致。
 #[derive(Clone, Copy)]
@@ -4411,6 +4419,9 @@ impl eframe::App for App {
             // 标签条：窄标签，当前那个压在底色上；关闭叉常驻但平时是淡的
             let mut switch_to: Option<usize> = None;
             let mut close_idx: Option<usize> = None;
+            // 上下各留 5：标签本体仍是 34，整条变成 44。这 10px 不是装饰，
+            // 是标签的命中区——点标签上下边缘也算点在它身上（见 widen_hit_vertical）。
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for i in 0..self.tabs.len() {
@@ -4454,7 +4465,7 @@ impl eframe::App for App {
                             egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
                         );
                     }
-                    if tab_resp.clicked() {
+                    if widen_hit_vertical(ui, &tab_resp, 5.0, "tab").clicked() {
                         switch_to = Some(i);
                     }
                     // 关闭叉：不在当前标签上也看得见，只比正文淡一档
@@ -4477,6 +4488,7 @@ impl eframe::App for App {
                     }
                 }
             });
+            ui.add_space(5.0);
             if let Some(i) = switch_to {
                 self.active = i;
             }
