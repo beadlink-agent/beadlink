@@ -124,6 +124,22 @@ mod look {
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
+/// 快捷键表：设置里照这张表显示，代码里的按键判断也照着它写。
+/// 只有这一份口径——改了键位必须同时改这里，否则界面上的说法就成了谎话。
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+S", "保存当前文件（保存后才跑检查）"),
+    ("Ctrl+P", "按文件名快速打开"),
+    ("Ctrl+F", "在当前文件里查找"),
+    ("Ctrl+Shift+F", "全项目搜索"),
+    ("Ctrl+G", "git 改动面板"),
+    ("Ctrl+M", "跳到配对的括号"),
+    ("Ctrl+1 / 2 / 3", "AI：解释 / 补注释 / 修改选中段"),
+    ("Ctrl+Alt+1", "布局：专注（收起文件栏与所有面板）"),
+    ("Ctrl+Alt+2", "布局：结构（文件栏 + 大纲）"),
+    ("Ctrl+Alt+3", "布局：全开（文件栏 + AI + 问题）"),
+    ("Esc", "关掉右键菜单；在文件树里把焦点交还编辑器"),
+];
+
 
 /// 起子进程时不要弹控制台窗口。
 /// 璧合自己是窗口程序，但命令行子进程默认会新建控制台——启动时调 git 就是那几个闪一下的黑框。
@@ -294,6 +310,60 @@ fn text_button(ui: &mut egui::Ui, label: &str, tip: &str, selected: bool) -> egu
     );
     focus_ring(ui, &resp, vis);
     resp.on_hover_text(tip)
+}
+
+/// 面板顶部那排标签。点一下切过去，点当前那个就收起，右端还有一个 ×。
+/// 返回 Some(None) 是要关掉，Some(Some(v)) 是切到 v，None 是没动。
+///
+/// 面板窄到放不下三个标签时只留放得下的那几个，并保证当前那个一定看得见：
+/// 把标签挤掉一半、点了又点不准，比不显示更糟。× 永远保留——它是唯一的出口。
+fn view_tab_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    cur: T,
+    all: &[T],
+    label: fn(T) -> &'static str,
+) -> Option<Option<T>> {
+    const CLOSE_W: f32 = 44.0;
+    let mut out: Option<Option<T>> = None;
+    ui.horizontal(|ui| {
+        let mut shown_current = false;
+        for v in all {
+            if ui.available_width() - CLOSE_W < text_button_width(ui, label(*v)) {
+                break;
+            }
+            shown_current |= *v == cur;
+            if text_button(ui, label(*v), "切到这一栏；再点一下收起", *v == cur).clicked() {
+                out = Some(if *v == cur { None } else { Some(*v) });
+            }
+        }
+        if !shown_current {
+            ui.label(egui::RichText::new(label(cur)).size(13.0).strong());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if text_button(ui, "×", "收起这块面板", false).clicked() {
+                out = Some(None);
+            }
+        });
+    });
+    out
+}
+
+/// text_button 会占多宽，先算出来才知道还塞不塞得下。
+fn text_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+    (galley.size().x + 20.0).max(44.0)
+}
+
+fn right_tab_row(ui: &mut egui::Ui, cur: RightView) -> Option<Option<RightView>> {
+    view_tab_row(ui, cur, &RightView::ALL, RightView::label)
+}
+
+fn bottom_tab_row(ui: &mut egui::Ui, cur: BottomView) -> Option<Option<BottomView>> {
+    view_tab_row(ui, cur, &BottomView::ALL, BottomView::label)
 }
 
 /// 把一段文字裁到给定宽度：超了就从尾巴截掉、补省略号。
@@ -780,7 +850,6 @@ struct Hit {
 /// 代码文件排前、文档排后，同组按修改时间倒序；超预算就停并明说结果不全。
 #[derive(Default)]
 struct SearchState {
-    open: bool,
     query: String,
     hits: Vec<Hit>,
     info: String,
@@ -796,7 +865,6 @@ struct MapEntry {
 /// 所以界面上必须分开写，两个数字口径不同。
 #[derive(Default)]
 struct MapState {
-    open: bool,
     entries: Vec<MapEntry>,
     info: String,
 }
@@ -875,13 +943,13 @@ struct App {
     quick_open: bool,
     quick_query: String,
 
-    show_run: bool,
+    /// 底板当前开的那一种；None 就是关着。四选一由这个字段保证。
+    bottom: Option<BottomView>,
     run_cmd: String,
     run_out: String,
     pending_run: Option<String>,
     pending_why: String,
 
-    find_open: bool,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -897,7 +965,8 @@ struct App {
     sel_demo_done: bool,
     titlebar_done: bool,
 
-    outline: bool,
+    /// 右轨当前开的那一种；None 就是关着。三选一由这个字段保证。
+    right: Option<RightView>,
     map: MapState,
 
     dialog: FileDialog,
@@ -915,7 +984,6 @@ struct App {
     ai_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     ai_test_out: String,
 
-    ai_open: bool,
     ai_task: AiTask,
     ai_lines: String,
     ai_inst: String,
@@ -955,6 +1023,99 @@ enum AiState {
     Done,
     Stopped,
     Failed(String),
+}
+
+/// 右轨只留一种视图。两个面板同时开会把编辑区连续挤压两次，那是最明显的偏移感；
+/// 以前靠每个调用点手写「关掉另外两个」，漏一处就又能叠起来。现在用 Option 把它变成
+/// 类型上的约束：想开第二个必须先写掉第一个。
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum RightView {
+    Outline,
+    Map,
+    Ai,
+}
+
+impl RightView {
+    const ALL: [RightView; 3] = [RightView::Outline, RightView::Map, RightView::Ai];
+
+    fn label(self) -> &'static str {
+        match self {
+            RightView::Outline => "大纲",
+            RightView::Map => "项目地图",
+            RightView::Ai => "AI",
+        }
+    }
+
+    /// 每个视图用自己的面板 id：宽度是按 id 记的，大纲 260 的宽度不该套给 AI，
+    /// 换一次视图把宽度重置一遍，又要重新拖。
+    fn panel_id(self) -> &'static str {
+        match self {
+            RightView::Outline => "right_outline",
+            RightView::Map => "right_map",
+            RightView::Ai => "right_ai",
+        }
+    }
+
+    fn default_width(self) -> f32 {
+        match self {
+            RightView::Outline => 260.0,
+            RightView::Map => 320.0,
+            RightView::Ai => 440.0,
+        }
+    }
+}
+
+/// 底板四选一：问题 / 运行 / 查找 / 全项目搜索。
+/// 以前四块各自独立，能叠成四层，编辑区只剩一条缝；叠起来的时候谁也说不清
+/// 该先关哪个。现在同时只开一块。
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum BottomView {
+    Problems,
+    Run,
+    Find,
+    Search,
+}
+
+impl BottomView {
+    const ALL: [BottomView; 4] = [
+        BottomView::Problems,
+        BottomView::Run,
+        BottomView::Find,
+        BottomView::Search,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            BottomView::Problems => "问题",
+            BottomView::Run => "运行",
+            BottomView::Find => "查找",
+            BottomView::Search => "全项目搜索",
+        }
+    }
+
+    fn panel_id(self) -> &'static str {
+        match self {
+            BottomView::Problems => "bottom_problems",
+            BottomView::Run => "bottom_run",
+            BottomView::Find => "bottom_find",
+            BottomView::Search => "bottom_search",
+        }
+    }
+
+    /// 默认高度沿用各自原来的数，查找那块是一行输入框加一行标签，给 88 就够。
+    fn default_height(self) -> f32 {
+        match self {
+            BottomView::Problems => 140.0,
+            BottomView::Run => 180.0,
+            BottomView::Find => 88.0,
+            BottomView::Search => 240.0,
+        }
+    }
+
+    /// 拖高度只对多行内容有意义；查找就一行，能拖反而误触。
+    fn resizable(self) -> bool {
+        self != BottomView::Find
+    }
 }
 
 /// 把「10-15、30」这种说明解析成行号集合。行号显示用它给 AI 改过的行上色。
@@ -1290,12 +1451,11 @@ impl App {
             dark_mode: true,
             quick_open: false,
             quick_query: String::new(),
-            show_run: false,
+            bottom: None,
             run_cmd: String::new(),
             run_out: String::new(),
             pending_run: None,
             pending_why: String::new(),
-            find_open: false,
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),
@@ -1307,7 +1467,7 @@ impl App {
             ctx_demo_done: false,
             sel_demo_done: false,
             titlebar_done: false,
-            outline: false,
+            right: None,
             map: MapState::default(),
             dialog: FileDialog::default(),
             confirm_delete: None,
@@ -1321,7 +1481,6 @@ impl App {
             key_input: String::new(),
             ai_test_rx: None,
             ai_test_out: key_note,
-            ai_open: false,
             ai_task: AiTask::Explain,
             ai_lines: String::new(),
             ai_inst: String::new(),
@@ -1388,19 +1547,19 @@ impl App {
         // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
         // 这台机器上没法给 egui 窗口模拟点击，靠它确认面板能出来、结果对不对；平时不生效。
         if std::env::var("BIHE_SEARCH_DEMO").is_ok() {
-            app.search.open = true;
+            app.bottom = Some(BottomView::Search);
             app.search.query = "fn ".to_string();
             let (hits, info) = search_project(&app.files, "fn ");
             app.search.hits = hits;
             app.search.info = info;
         }
         if std::env::var("BIHE_PROPOSAL_DEMO").is_ok() {
-            app.ai_open = true;
+            app.right = Some(RightView::Ai);
             app.ai_out = "### 文件: src/ai.rs\n```rust\n// 示例改动\n```\n### 文件: src/nope.rs\n```\n// 这个文件不存在\n```".to_string();
             app.collect_proposals();
         }
         if std::env::var("BIHE_AI_DEMO").is_ok() {
-            app.ai_open = true;
+            app.right = Some(RightView::Ai);
             app.fill_lines_from_sel();
             if app.ai_lines.is_empty() {
                 app.ai_lines = "1-20".to_string();
@@ -1409,17 +1568,18 @@ impl App {
         if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
             app.show_settings = true;
         }
+        if std::env::var("BIHE_PROBLEMS_DEMO").is_ok() {
+            // 这台机器上没法给 egui 窗口模拟点击，问题那一栏只能靠它确认画得对；平时不生效。
+            app.bottom = Some(BottomView::Problems);
+        }
         if std::env::var("BIHE_RUN_DEMO").is_ok() {
-            app.show_run = true;
+            app.bottom = Some(BottomView::Run);
             app.show_git();
         }
         if std::env::var("BIHE_MAP_DEMO").is_ok() {
             let (entries, info) = build_map(&app.files);
-            app.map = MapState {
-                open: true,
-                entries,
-                info,
-            };
+            app.map = MapState { entries, info };
+            app.right = Some(RightView::Map);
         }
         match open_file {
             Some(f) => app.open(PathBuf::from(f)),
@@ -1793,6 +1953,11 @@ impl App {
         d.base = None;
         d.disk_hash = file_hash(&path);
         self.check = run_check(&path);
+        // 检查没过就把「问题」那一栏顶起来——这时候用户想看的正是那几行错。
+        // 检查通过不主动开：以前存一次盘弹一块板子出来，看代码的人得先去关它。
+        if self.check.ran && !self.check.ok {
+            self.bottom = Some(BottomView::Problems);
+        }
         self.status = if !self.check.ran {
             "已保存（这种文件没有检查命令）".into()
         } else if self.check.ok {
@@ -1992,11 +2157,9 @@ impl App {
 
     /// 按当前选区（没有选区就用整个文件）直接开一次 AI 任务。快捷键走这里。
     fn start_ai_on_selection(&mut self, ctx: &egui::Context, task: AiTask) {
-        self.ai_open = true;
+        self.right = Some(RightView::Ai);
         self.ai_task = task;
         self.fill_lines_from_sel();
-        self.map.open = false;
-        self.outline = false;
         self.start_ai(ctx);
     }
 
@@ -3006,7 +3169,7 @@ impl eframe::App for App {
         if !self.find_demo_done && self.editor_id.is_some() && std::env::var("BIHE_FIND_DEMO").is_ok()
         {
             self.find_demo_done = true;
-            self.find_open = true;
+            self.bottom = Some(BottomView::Find);
             self.find_query = "fn ".to_string();
             self.do_find(ctx);
         }
@@ -3022,20 +3185,43 @@ impl eframe::App for App {
         }
 
         let mods = ctx.input(|i| i.modifiers.command);
+        let alt = ctx.input(|i| i.modifiers.alt);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save();
         }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::M)) {
             self.jump_to_bracket(ctx);
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+        // Ctrl+1/2/3 一直是 AI 三连，不动它。布局预设另占 Ctrl+Alt+1/2/3：
+        // 带上 Alt 就不再走 AI 那条，两个手势互不吞。
+        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
             self.start_ai_on_selection(ctx, AiTask::Explain);
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
             self.start_ai_on_selection(ctx, AiTask::Annotate);
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
+        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
             self.start_ai_on_selection(ctx, AiTask::Edit);
+        }
+        // 布局预设三档：只动「哪几块面板开着」，不动编辑器里的东西，
+        // 所以随时按、随时能按回去，不留副作用。
+        if mods && alt && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+            self.tree_collapsed = true;
+            self.right = None;
+            self.bottom = None;
+            self.status = "布局：专注（只剩编辑器）".into();
+        }
+        if mods && alt && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+            self.tree_collapsed = false;
+            self.right = Some(RightView::Outline);
+            self.bottom = None;
+            self.status = "布局：结构（文件栏 + 大纲）".into();
+        }
+        if mods && alt && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
+            self.tree_collapsed = false;
+            self.right = Some(RightView::Ai);
+            self.bottom = Some(BottomView::Problems);
+            self.status = "布局：全开（文件栏 + AI + 问题）".into();
         }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::P)) {
             self.quick_open = true;
@@ -3050,15 +3236,22 @@ impl eframe::App for App {
                 }
             }
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {            if ctx.input(|i| i.modifiers.shift) {
-                self.search = SearchState {
-                    open: true,
-                    ..SearchState::default()
-                };
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            if ctx.input(|i| i.modifiers.shift) {
+                self.bottom = Some(BottomView::Search);
             } else {
-                self.find_open = true;
+                self.bottom = Some(BottomView::Find);
             }
         }
+
+        // 宽度预算：文件栏和右轨都得给编辑区让位。
+        // 150% 缩放下 978 物理像素只有 656 个逻辑点，文件栏 370 + 右轨 320 已经超了，
+        // 编辑区被挤到 0，一行代码都看不见——两边都得按可用宽度收。
+        // 顺序是「先保编辑器，再分给侧栏」：编辑器没宽度，其它面板摆得再漂亮也没用。
+        const MIN_EDITOR_W: f32 = 260.0;
+        let screen_w = ctx.screen_rect().width();
+        let tree_w_now = self.tree_w.min((screen_w - MIN_EDITOR_W - 160.0).max(240.0));
+        let right_cap = (screen_w - tree_w_now - MIN_EDITOR_W).max(160.0);
 
         // 顶栏
         let mut jump_bracket = false;
@@ -3180,20 +3373,22 @@ impl eframe::App for App {
 
                 // 查找与结构：常用，宽窄都留
                 if icon_button(ui, "\u{E721}", "全项目搜索（Ctrl+Shift+F）").clicked() {
-                    let was = self.search.open;
-                    self.search = SearchState {
-                        open: !was,
-                        ..SearchState::default()
+                    // 换一次搜索就把上一次的结果清掉：留着旧关键词与旧结果，
+                    // 会让人以为眼前这几行是这一轮搜出来的。
+                    self.search = SearchState::default();
+                    self.bottom = if self.bottom == Some(BottomView::Search) {
+                        None
+                    } else {
+                        Some(BottomView::Search)
                     };
                 }
-                if icon_button(ui, "\u{E8FD}", "当前文件大纲").clicked() {
-                    self.outline = !self.outline;
-                    // 右轨只留一种：两三个面板同时开，编辑区会被连续挤压两次，
-                    // 那就是最明显的偏移感。
-                    if self.outline {
-                        self.map.open = false;
-                        self.ai_open = false;
-                    }
+                if icon_button(ui, "\u{E8FD}", "当前文件大纲（再点一下收起）").clicked() {
+                    // 右轨三选一：开着大纲就收起，开着别的就换过来。
+                    self.right = if self.right == Some(RightView::Outline) {
+                        None
+                    } else {
+                        Some(RightView::Outline)
+                    };
                 }
                 ui.separator();
 
@@ -3245,15 +3440,13 @@ impl eframe::App for App {
                         self.show_settings = true;
                     }
                     ui.add_space(4.0);
-                    if text_button(ui, "AI", "AI 面板：解释、注释、修改", self.ai_open).clicked() {
-                        self.ai_open = !self.ai_open;
-                        if self.ai_open {
-                            self.map.open = false;
-                            self.outline = false;
-                        }
+                    let ai_on = self.right == Some(RightView::Ai);
+                    if text_button(ui, "AI", "AI 面板：解释、注释、修改", ai_on).clicked() {
+                        self.right = if ai_on { None } else { Some(RightView::Ai) };
                     }
-                    if text_button(ui, "运行", "运行命令与项目命令", self.show_run).clicked() {
-                        self.show_run = !self.show_run;
+                    let run_on = self.bottom == Some(BottomView::Run);
+                    if text_button(ui, "运行", "运行命令与项目命令", run_on).clicked() {
+                        self.bottom = if run_on { None } else { Some(BottomView::Run) };
                     }
                 });
             });
@@ -3290,18 +3483,14 @@ impl eframe::App for App {
                 }
             }
             Some(TopAct::Map) => {
-                if self.map.open {
-                    self.map.open = false;
+                // 地图是「点开时现扫」：文件改过以后旧地图会指到错的行，重扫一次最省心。
+                self.right = if self.right == Some(RightView::Map) {
+                    None
                 } else {
                     let (entries, info) = build_map(&self.files);
-                    self.map = MapState {
-                        open: true,
-                        entries,
-                        info,
-                    };
-                    self.outline = false;
-                    self.ai_open = false;
-                }
+                    self.map = MapState { entries, info };
+                    Some(RightView::Map)
+                };
             }
             Some(TopAct::Refresh) => {
                 self.refresh();
@@ -3401,12 +3590,15 @@ impl eframe::App for App {
             });
         });
 
-        if self.check.ran || !self.check.output.is_empty() {
+        if self.bottom == Some(BottomView::Problems) {
             let mut jump: Option<usize> = None;
-            egui::TopBottomPanel::bottom("check")
-                .resizable(true)
-                .default_height(140.0)
+            egui::TopBottomPanel::bottom(BottomView::Problems.panel_id())
+                .resizable(BottomView::Problems.resizable())
+                .default_height(BottomView::Problems.default_height())
                 .show(ctx, |ui| {
+                    if let Some(act) = bottom_tab_row(ui, BottomView::Problems) {
+                        self.bottom = act;
+                    }
                     let head = if !self.check.ran {
                         "未执行检查"
                     } else if self.check.ok {
@@ -3606,13 +3798,16 @@ impl eframe::App for App {
             }
         }
 
-        if self.show_run {
+        if self.bottom == Some(BottomView::Run) {
             let mut run_now: Option<String> = None;
             let mut git_now = false;
-            egui::TopBottomPanel::bottom("run")
-                .resizable(true)
-                .default_height(180.0)
+            egui::TopBottomPanel::bottom(BottomView::Run.panel_id())
+                .resizable(BottomView::Run.resizable())
+                .default_height(BottomView::Run.default_height())
                 .show(ctx, |ui| {
+                    if let Some(act) = bottom_tab_row(ui, BottomView::Run) {
+                        self.bottom = act;
+                    }
                     ui.horizontal(|ui| {
                         ui.label("项目");
                         let (check, test, fmt) = (
@@ -3710,34 +3905,37 @@ impl eframe::App for App {
             }
         }
 
-        if self.find_open {
+        if self.bottom == Some(BottomView::Find) {
             let mut do_find = false;
             let mut next = false;
             let has_hits = !self.find_hits.is_empty();
-            egui::TopBottomPanel::bottom("find").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("查找");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find_query)
-                            .hint_text("输入后回车，光标会跳过去")
-                            .desired_width(260.0),
-                    );
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("查找").clicked() || enter {
-                        do_find = true;
+            egui::TopBottomPanel::bottom(BottomView::Find.panel_id())
+                .resizable(BottomView::Find.resizable())
+                .default_height(BottomView::Find.default_height())
+                .show(ctx, |ui| {
+                    if let Some(act) = bottom_tab_row(ui, BottomView::Find) {
+                        self.bottom = act;
                     }
-                    if ui
-                        .add_enabled(has_hits, egui::Button::new("下一处"))
-                        .clicked()
-                    {
-                        next = true;
-                    }
-                    if ui.button("关闭").clicked() {
-                        self.find_open = false;
-                    }
-                    ui.label(egui::RichText::new(&self.find_info).weak().small());
+                    ui.horizontal(|ui| {
+                        ui.label("查找");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_query)
+                                .hint_text("输入后回车，光标会跳过去")
+                                .desired_width(260.0),
+                        );
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button("查找").clicked() || enter {
+                            do_find = true;
+                        }
+                        if ui
+                            .add_enabled(has_hits, egui::Button::new("下一处"))
+                            .clicked()
+                        {
+                            next = true;
+                        }
+                        ui.label(egui::RichText::new(&self.find_info).weak().small());
+                    });
                 });
-            });
             if do_find {
                 self.do_find(ctx);
             }
@@ -3747,14 +3945,16 @@ impl eframe::App for App {
         }
 
         // 全项目搜索
-        if self.search.open {
-            let mut close = false;
+        if self.bottom == Some(BottomView::Search) {
             let mut run_query: Option<String> = None;
             let mut pick: Option<(PathBuf, usize)> = None;
-            egui::TopBottomPanel::bottom("search")
-                .resizable(true)
-                .default_height(240.0)
+            egui::TopBottomPanel::bottom(BottomView::Search.panel_id())
+                .resizable(BottomView::Search.resizable())
+                .default_height(BottomView::Search.default_height())
                 .show(ctx, |ui| {
+                    if let Some(act) = bottom_tab_row(ui, BottomView::Search) {
+                        self.bottom = act;
+                    }
                     ui.horizontal(|ui| {
                         ui.label("全项目搜");
                         let resp = ui.add(
@@ -3766,9 +3966,6 @@ impl eframe::App for App {
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.button("搜索").clicked() || enter {
                             run_query = Some(self.search.query.clone());
-                        }
-                        if ui.button("关闭").clicked() {
-                            close = true;
                         }
                         ui.label(egui::RichText::new(&self.search.info).weak().small());
                     });
@@ -3810,17 +4007,18 @@ impl eframe::App for App {
                 self.open(p);
                 self.status = format!("第 {line} 行（文内跳光标还没做，先按行号找）");
             }
-            if close {
-                self.search.open = false;
-            }
         }
 
         // 大纲
-        if self.outline {
-            egui::SidePanel::right("outline")
+        if self.right == Some(RightView::Outline) {
+            egui::SidePanel::right(RightView::Outline.panel_id())
                 .resizable(true)
-                .default_width(260.0)
+                .default_width(RightView::Outline.default_width())
+                .max_width(right_cap)
                 .show(ctx, |ui| {
+                    if let Some(act) = right_tab_row(ui, RightView::Outline) {
+                        self.right = act;
+                    }
                     ui.label("当前文件大纲");
                     ui.separator();
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3832,15 +4030,20 @@ impl eframe::App for App {
         }
 
         // 项目地图（全项目）
-        if self.map.open {
+        if self.right == Some(RightView::Map) {
             let mut pick: Option<(PathBuf, usize)> = None;
             let mut rebuild = false;
-            egui::SidePanel::right("map")
+            egui::SidePanel::right(RightView::Map.panel_id())
                 .resizable(true)
-                .default_width(320.0)
+                .default_width(RightView::Map.default_width())
+                .max_width(right_cap)
                 .show(ctx, |ui| {
+                    if let Some(act) = right_tab_row(ui, RightView::Map) {
+                        self.right = act;
+                    }
                     ui.horizontal(|ui| {
-                        ui.label("项目地图（全项目）");
+                        // 面板名已经写在上面那排标签里了，这里只放这条面板自己的动作，
+                        // 不再重复一次标题——重复的标题占的是代码的高度。
                         if ui.button("重扫").clicked() {
                             rebuild = true;
                         }
@@ -3868,11 +4071,7 @@ impl eframe::App for App {
                 });
             if rebuild {
                 let (entries, info) = build_map(&self.files);
-                self.map = MapState {
-                    open: true,
-                    entries,
-                    info,
-                };
+                self.map = MapState { entries, info };
             }
             if let Some((p, line)) = pick {
                 self.open(p);
@@ -3881,19 +4080,22 @@ impl eframe::App for App {
         }
 
         // AI 面板
-        if self.ai_open {
+        if self.right == Some(RightView::Ai) {
             let mut start = false;
             let mut stop = false;
             let mut apply = false;
             let mut revert = false;
             let mut use_sel = false;
             let mut apply_idx: Option<usize> = None;
-            egui::SidePanel::right("ai")
+            egui::SidePanel::right(RightView::Ai.panel_id())
                 .resizable(true)
-                .default_width(440.0)
+                .default_width(RightView::Ai.default_width())
+                .max_width(right_cap)
                 .show(ctx, |ui| {
+                    if let Some(act) = right_tab_row(ui, RightView::Ai) {
+                        self.right = act;
+                    }
                     ui.horizontal(|ui| {
-                        ui.label("AI");
                         for (task, label) in [
                             (AiTask::Explain, "解释"),
                             (AiTask::Annotate, "注释"),
@@ -4103,7 +4305,7 @@ impl eframe::App for App {
         egui::SidePanel::left("tree")
             // 宽度固定，不跟内容走。滚轮不再参与调宽——它归列表。
             .resizable(false)
-            .exact_width(self.tree_w)
+            .exact_width(tree_w_now)
             .show(ctx, |ui| {
                 // 顶上一行：计数在左，收起按钮在右，夹着筛选框。找文件靠打字，不靠翻。
                 ui.horizontal(|ui| {
@@ -4955,6 +5157,32 @@ impl eframe::App for App {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(8.0);
+                    egui::CollapsingHeader::new("快捷键")
+                        .id_source("settings_keys")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("settings_keys_grid")
+                                .num_columns(2)
+                                .spacing([21.0, 4.0])
+                                .show(ui, |ui| {
+                                    for (key, what) in SHORTCUTS {
+                                        ui.label(
+                                            egui::RichText::new(*key).monospace().size(13.0),
+                                        );
+                                        ui.label(egui::RichText::new(*what).size(13.0));
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "文件树里：↑↓ 走行，→ 展开或进第一个子项，← 折叠或回到父项，Enter 打开，Home / End 到首尾。",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                        });
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("保存").clicked() {
                             save_clicked = true;
@@ -5196,15 +5424,13 @@ impl eframe::App for App {
                 close = true;
             }
             if let Some(task) = act {
-                self.ai_open = true;
+                self.right = Some(RightView::Ai);
                 self.ai_task = task;
                 self.ai_lines = if from == to {
                     from.to_string()
                 } else {
                     format!("{from}-{to}")
                 };
-                self.map.open = false;
-                self.outline = false;
                 self.start_ai(ctx);
                 close = true;
             }
