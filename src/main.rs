@@ -1243,13 +1243,33 @@ impl App {
             "密钥已加载。".to_string()
         };
 
+        // 项目目录可能已经不在：快捷方式会过时（项目搬家、目录改名都发生过）。
+        // 以前这里不检查，结果文件栏空着、一个文件都打不开，会话也就一次都存不下来，
+        // 看上去像「记住上次打开的文件」坏了，其实保存那一步根本没被调用。
+        // 现在退回上次用过的目录，并在状态栏说清楚，别让人对着空文件栏猜。
+        let mut root = root;
+        let mut root_note: Option<String> = None;
+        if !root.is_dir() {
+            let fallback = if !saved_cfg.last_root.is_empty() {
+                PathBuf::from(&saved_cfg.last_root)
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            };
+            root_note = Some(format!(
+                "项目目录不在了：{}，已改用 {}",
+                root.display(),
+                fallback.display()
+            ));
+            root = fallback;
+        }
+
         let cmds = load_project_cmds(&root);
 
         let mut app = App {            root,
             files: Vec::new(),
             tabs: Vec::new(),
             active: 0,
-            status: String::from("就绪"),
+            status: root_note.unwrap_or_else(|| String::from("就绪")),
             check: CheckResult::default(),
             dark_visuals: Some(dark),
             light_visuals: Some(light),
@@ -1387,9 +1407,13 @@ impl App {
         }
         match open_file {
             Some(f) => app.open(PathBuf::from(f)),
+            // 只有「一个标签都没有」才自动打开树里第一个：上次会话已经恢复出标签时
+            // 再塞一个，等于每次开机都多一张标签、还把焦点抢走，恢复就不算恢复了。
             None => {
-                if let Some(first) = app.files.first().cloned() {
-                    app.open(first);
+                if app.tabs.is_empty() {
+                    if let Some(first) = app.files.first().cloned() {
+                        app.open(first);
+                    }
                 }
             }
         }
@@ -1549,7 +1573,12 @@ impl App {
         self.cfg.last_active = self.active;
         self.cfg.tree_w = self.tree_w;
         self.cfg.tree_collapsed = self.tree_collapsed;
-        let _ = secret::save(&self.cfg);
+        self.cfg.last_root = self.root.display().to_string();
+        // 存不下就说出来：以前这里是 let _ =，写失败跟写成功长得一模一样，
+        // 于是「恢复上次会话」坏了只能靠猜。
+        if let Err(e) = secret::save(&self.cfg) {
+            self.status = format!("会话没存下：{e}（{}）", secret::config_path().display());
+        }
     }
 
     fn close_tab(&mut self, idx: usize) {

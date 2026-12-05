@@ -8,6 +8,9 @@ param([switch]$NoInstall)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# cargo 按当前目录找 Cargo.toml：从别处调用这个脚本就会报
+# "could not find Cargo.toml"。先把工作目录钉在项目根，别依赖调用者的 pwd。
+Set-Location $root
 $exe = Join-Path $root 'target\release\bihe.exe'
 $bin = Join-Path $root 'bin\bihe.exe'
 $ico = 'C:\Users\xiaoa\DeepSeek Bot\assets\icons\beadlink.ico'

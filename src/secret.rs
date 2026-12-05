@@ -22,6 +22,9 @@ pub struct Config {
     /// 文件栏宽度与是否收起。
     pub tree_w: f32,
     pub tree_collapsed: bool,
+    /// 上次用的项目目录。命令行参数指的地方不在了时用它兜底——
+    /// 快捷方式会过时（项目搬家、目录改名），但上次打开过的目录通常还在。
+    pub last_root: String,
 }
 
 pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
@@ -40,6 +43,7 @@ impl Config {
             last_active: 0,
             tree_w: 370.0,
             tree_collapsed: false,
+            last_root: String::new(),
         }
     }
 
@@ -137,6 +141,7 @@ pub fn load_from(path: &std::path::Path) -> Config {
         .get("tree_collapsed")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    cfg.last_root = get("last_root");
     cfg
 }
 
@@ -158,6 +163,7 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "last_active": cfg.last_active,
         "tree_w": cfg.tree_w,
         "tree_collapsed": cfg.tree_collapsed,
+        "last_root": cfg.last_root,
     });
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
 }
