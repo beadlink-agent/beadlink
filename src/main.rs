@@ -4075,7 +4075,10 @@ impl eframe::App for App {
                         ),
                         ui.visuals().text_color(),
                     );
-                    if resp.on_hover_text("展开文件栏").clicked() {
+                    // 原来这里直接吃 28 高的矩形：窄边整条只有这一个控件，
+                    // 把命中区撑到 44×44 不会抢谁的点击，视觉仍是那个箭头。
+                    let hit = widen_hit(ui, resp, "tree-stub");
+                    if hit.on_hover_text("展开文件栏").clicked() {
                         self.tree_collapsed = false;
                         ctx.request_repaint();
                     }
