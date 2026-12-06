@@ -121,6 +121,40 @@ mod look {
     pub const ICON: f32 = 13.0;
 }
 
+/// 性能自检用的计数分配器：只在测试构建里装上，正式产物不受影响。
+/// 用来回答「这一帧里整段文本被拷了几次」——一次整段拷贝必然是一次与文本等长的分配。
+#[cfg(test)]
+struct CountingAlloc;
+
+#[cfg(test)]
+static A_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static A_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static A_BIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static A_BIG_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+#[cfg(test)]
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        use std::sync::atomic::Ordering::Relaxed;
+        A_COUNT.fetch_add(1, Relaxed);
+        A_BYTES.fetch_add(l.size(), Relaxed);
+        if l.size() >= A_BIG_LIMIT.load(Relaxed) {
+            A_BIG.fetch_add(1, Relaxed);
+        }
+        std::alloc::System.alloc(l)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, l: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, l)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static THE_ALLOC: CountingAlloc = CountingAlloc;
+
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
@@ -1301,11 +1335,40 @@ fn perf_editor_frame_counted(
     use std::sync::atomic::Ordering;
     LAYOUT_MISSES.store(0, Ordering::Relaxed);
     LAYOUT_HITS.store(0, Ordering::Relaxed);
+    A_COUNT.store(0, Ordering::Relaxed);
+    A_BYTES.store(0, Ordering::Relaxed);
+    A_BIG.store(0, Ordering::Relaxed);
+    A_BIG_LIMIT.store(text.len(), Ordering::Relaxed);
     let (ms, _) = perf_editor_frame(ctx, text, cache, big);
+    let _ = (
+        A_COUNT.load(Ordering::Relaxed),
+        A_BYTES.load(Ordering::Relaxed),
+    );
     (
         ms,
         LAYOUT_MISSES.load(Ordering::Relaxed),
         LAYOUT_HITS.load(Ordering::Relaxed),
+    )
+}
+
+/// 跑一帧，返回（毫秒, 整段级分配次数, 这一帧分配的字节总数）。
+#[cfg(test)]
+fn frame_with_alloc_probe(
+    ctx: &egui::Context,
+    text: &mut String,
+    cache: GalleyCache,
+    big: &Path,
+) -> (f64, usize, usize) {
+    use std::sync::atomic::Ordering;
+    A_COUNT.store(0, Ordering::Relaxed);
+    A_BYTES.store(0, Ordering::Relaxed);
+    A_BIG.store(0, Ordering::Relaxed);
+    A_BIG_LIMIT.store(text.len(), Ordering::Relaxed);
+    let (ms, _) = perf_editor_frame(ctx, text, cache, big);
+    (
+        ms,
+        A_BIG.load(Ordering::Relaxed),
+        A_BYTES.load(Ordering::Relaxed),
     )
 }
 
@@ -5592,55 +5655,56 @@ mod tests {
 
     /// 按键开销拆解：只有设了 BIHE_PERF_BREAKDOWN 才跑。
     ///
-    /// 用**真实的编辑器控件**（与界面里同一套 TextEdit 配置、同一套 layouter、同一套行号槽）
-    /// 放进无窗口的 pass 里跑整帧，再逐项扣：高亮分词、排版、行号槽各单独量，剩下的落「其它」。
-    /// 另外单列一格「只清缓存不改字」——用来分离「新建一份 galley」与「文字真的变了」两件事。
-    /// 三种行数各跑一遍，看每一列是不是随总行数涨。
+    /// 文件清单从 BIHE_PERF_FILES 读（分号分隔）。每一份都跑四类帧：
+    /// 命中（文本没变）/ 清缓存不改字 / 改字（末尾加一个字）/ 三段单独量，
+    /// 「其它」= 改字那一帧减去（分词 + 排版 + 行号槽）。
+    ///
+    /// 另记两格探针：那一帧里**与文本等长的分配**发生了几次（一次整段拷贝必然对应一次
+    /// 这么大的分配），以及这一帧总共分配了多少字节。哈希不分配内存，所以它数不出来；
+    /// 哈希那一头用「单次整文哈希多少毫秒」去反推——170 毫秒要上千次哈希才够，那不可能。
     #[test]
     fn perf_breakdown_keystroke() {
         let Ok(out) = std::env::var("BIHE_PERF_BREAKDOWN") else { return };
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let big = match std::env::var("BIHE_PERF_FILE") {
-            Ok(p) => PathBuf::from(p),
-            Err(_) => root.join("tmp").join("perf-20k.rs"),
+        let files: Vec<PathBuf> = match std::env::var("BIHE_PERF_FILES") {
+            Ok(s) => s.split(';').filter(|x| !x.trim().is_empty()).map(PathBuf::from).collect(),
+            Err(_) => vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tmp").join("perf-20k.rs")],
         };
-        assert!(big.exists(), "基准文件不在：{}", big.display());
-        let full = std::fs::read_to_string(&big).unwrap();
-        let all: Vec<&str> = full.lines().collect();
         let ctx = egui::Context::default();
         let mut table = String::new();
 
-        for n in [20000usize, 5000usize, 500usize] {
+        for big in files {
+            assert!(big.exists(), "基准文件不在：{}", big.display());
+            let full = std::fs::read_to_string(&big).unwrap();
+            let bytes = full.len();
+            let nlines = full.lines().count();
             let cache: GalleyCache = Arc::new(std::sync::Mutex::new(None));
-            let mut text = all.iter().take(n).copied().collect::<Vec<&str>>().join("\n");
-            let mut warm = 0;
+            let mut text = full.clone();
             let mut hit: Vec<f64> = Vec::new();
-            let mut miss: Vec<f64> = Vec::new();
             let mut cold: Vec<f64> = Vec::new();
+            let mut miss: Vec<f64> = Vec::new();
+            let mut big_allocs: Vec<usize> = Vec::new();
+            let mut frame_bytes: Vec<usize> = Vec::new();
             let mut visible = 0usize;
 
-            while warm < 2 {
+            for _ in 0..2 {
                 let _ = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
-                warm += 1;
             }
             {
                 let (_, v) = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
                 visible = v;
             }
-            let mut calls: Vec<String> = Vec::new();
-            for _ in 0..6 {
-                text.push('x');
-                let (ms, m0, h0) = perf_editor_frame_counted(&ctx, &mut text, cache.clone(), &big);
-                miss.push(ms);
-                calls.push(format!("{}+{}", m0, h0));
-            }
-            for _ in 0..3 {
-                let (ms, m1, h1) = perf_editor_frame_counted(&ctx, &mut text, cache.clone(), &big);
+            for _ in 0..4 {
+                let (ms, _) = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
                 hit.push(ms);
-                calls.push(format!("{}+{}", m1, h1));
+            }
+            for _ in 0..5 {
+                text.push('x');
+                let (ms, bigs, bytes_now) = frame_with_alloc_probe(&ctx, &mut text, cache.clone(), &big);
+                miss.push(ms);
+                big_allocs.push(bigs);
+                frame_bytes.push(bytes_now);
             }
             for _ in 0..4 {
-                // 不改字，但把排版缓存清掉：这一步只看「新建 galley」本身贵不贵
                 if let Ok(mut g) = cache.lock() {
                     *g = None;
                 }
@@ -5672,28 +5736,31 @@ mod tests {
 
             let m = pct(&miss, 0.5);
             let parts = pct(&token, 0.5) + pct(&layout, 0.5) + pct(&gutter, 0.5);
+            let bigs = *big_allocs.iter().max().unwrap_or(&0);
+            let fbytes = *frame_bytes.iter().max().unwrap_or(&0);
             table.push_str(&format!(
-                "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} | {:.1} | {} |\n",
-                n,
-                visible,
+                "| {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} | {:.1} | {} | {} |\n",
+                big.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                bytes,
+                nlines,
                 pct(&hit, 0.5),
-                m,
                 pct(&cold, 0.5),
+                m,
                 pct(&token, 0.5),
                 pct(&layout, 0.5),
                 pct(&gutter, 0.5),
                 m - parts,
-                calls.join(" "),
+                bigs,
+                fbytes / 1024,
             ));
+            let _ = visible;
         }
 
         let report = format!(
-            "基准文件: {}\n\n\
-             单位毫秒，p50。命中＝文本没变；清缓存＝文本没变但把排版缓存清掉；\
-             改字＝末尾加一个字；其它＝改字那一帧减去分词/排版/行号槽三段。\n\n\
-             | 行数 | 可见行 | 命中 | 清缓存不改字 | 改字 | 高亮分词 | 排版 | 行号槽 | 其它 | 排版调用(未命中+命中) |\n\
-             |---|---|---|---|---|---|---|---|---|\n{}",
-            big.display(),
+            "单位毫秒，p50。「整段分配」= 与文本等长的分配次数（一次整段拷贝必然有一条）；\
+             「帧内分配」= 改字那一帧分配的总字节（KB）。\n\n\
+             | 文件 | 字节 | 行数 | 命中 | 清缓存 | 改字 | 分词 | 排版 | 行号槽 | 其它 | 整段分配 | 帧内分配KB |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|---|\n{}",
             table
         );
         std::fs::write(&out, &report).unwrap();
