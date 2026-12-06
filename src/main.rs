@@ -121,6 +121,31 @@ mod look {
     pub const ICON: f32 = 13.0;
 }
 
+/// 分词器内部两处分配的计数（只在测试构建里统计，正式产物一行都不留）：
+/// 每行那份 `Vec<char>`、以及每个片段那份 `String`。
+#[cfg(test)]
+static TOK_CHARS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOK_CHARS_B: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOK_STR_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOK_STR_B: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn note_token_string(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TOK_STR_N.fetch_add(1, Relaxed);
+    TOK_STR_B.fetch_add(bytes, Relaxed);
+}
+
+#[cfg(test)]
+fn note_line_chars(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TOK_CHARS_N.fetch_add(1, Relaxed);
+    TOK_CHARS_B.fetch_add(bytes, Relaxed);
+}
+
 /// 性能自检用的计数分配器：只在测试构建里装上，正式产物不受影响。
 /// 用来回答「这一帧里整段文本被拷了几次」——一次整段拷贝必然是一次与文本等长的分配。
 #[cfg(test)]
@@ -1351,14 +1376,14 @@ fn perf_editor_frame_counted(
     )
 }
 
-/// 跑一帧，返回（毫秒, 整段级分配次数, 这一帧分配的字节总数）。
+/// 跑一帧，返回（毫秒, 整段级分配次数, 这一帧分配的字节总数, 这一帧的分配次数）。
 #[cfg(test)]
 fn frame_with_alloc_probe(
     ctx: &egui::Context,
     text: &mut String,
     cache: GalleyCache,
     big: &Path,
-) -> (f64, usize, usize) {
+) -> (f64, usize, usize, usize) {
     use std::sync::atomic::Ordering;
     A_COUNT.store(0, Ordering::Relaxed);
     A_BYTES.store(0, Ordering::Relaxed);
@@ -1369,6 +1394,7 @@ fn frame_with_alloc_probe(
         ms,
         A_BIG.load(Ordering::Relaxed),
         A_BYTES.load(Ordering::Relaxed),
+        A_COUNT.load(Ordering::Relaxed),
     )
 }
 
@@ -3005,13 +3031,18 @@ fn code_job(
     let total_lines = text.split('\n').count();
     for (li, line) in text.split('\n').enumerate() {
         let chars: Vec<char> = line.chars().collect();
+        #[cfg(test)]
+        note_line_chars(chars.len() * std::mem::size_of::<char>());
         let mut i = 0usize;
         while i < chars.len() {
             let ch = chars[i];
             let is_comment = (hash_comment && ch == '#')
                 || (!hash_comment && ch == '/' && chars.get(i + 1) == Some(&'/'));
             if is_comment {
-                job.append(&chars[i..].iter().collect::<String>(), 0.0, fmt(color_com));
+                let seg: String = chars[i..].iter().collect();
+                #[cfg(test)]
+                note_token_string(seg.len());
+                job.append(&seg, 0.0, fmt(color_com));
                 break;
             }
             if ch == '"' || ch == '\'' || ch == '`' {
@@ -3028,7 +3059,10 @@ fn code_job(
                     }
                     j += 1;
                 }
-                job.append(&chars[i..j.min(chars.len())].iter().collect::<String>(), 0.0, fmt(color_str));
+                let seg: String = chars[i..j.min(chars.len())].iter().collect();
+                #[cfg(test)]
+                note_token_string(seg.len());
+                job.append(&seg, 0.0, fmt(color_str));
                 i = j;
                 continue;
             }
@@ -3039,7 +3073,10 @@ fn code_job(
                 {
                     j += 1;
                 }
-                job.append(&chars[i..j].iter().collect::<String>(), 0.0, fmt(color_num));
+                let seg: String = chars[i..j].iter().collect();
+                #[cfg(test)]
+                note_token_string(seg.len());
+                job.append(&seg, 0.0, fmt(color_num));
                 i = j;
                 continue;
             }
@@ -3049,12 +3086,17 @@ fn code_job(
                     j += 1;
                 }
                 let w: String = chars[i..j].iter().collect();
+                #[cfg(test)]
+                note_token_string(w.len());
                 let c = if kws.contains(&w.as_str()) { color_kw } else { color_def };
                 job.append(&w, 0.0, fmt(c));
                 i = j;
                 continue;
             }
-            job.append(&ch.to_string(), 0.0, fmt(color_def));
+            let seg = ch.to_string();
+            #[cfg(test)]
+            note_token_string(seg.len());
+            job.append(&seg, 0.0, fmt(color_def));
             i += 1;
         }
         if li + 1 < total_lines {
@@ -5653,6 +5695,78 @@ mod tests {
         }
     }
 
+    /// 分词器内部两处分配占多少：只有设了 BIHE_PERF_TOKENALLOC 才跑。
+    ///
+    /// 跑的是同一份基准、同一个「改字帧」。三行：每行 `Vec<char>`、每片段 `String`、
+    /// 以及「帧内分配总量减去这两项」的差额（差额归 egui 与其它）。
+    #[test]
+    fn perf_token_alloc() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Ok(out) = std::env::var("BIHE_PERF_TOKENALLOC") else { return };
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let big = match std::env::var("BIHE_PERF_FILE") {
+            Ok(p) => PathBuf::from(p),
+            Err(_) => root.join("tmp").join("perf-20k.rs"),
+        };
+        assert!(big.exists(), "基准文件不在：{}", big.display());
+        let full = std::fs::read_to_string(&big).unwrap();
+        let ctx = egui::Context::default();
+        let cache: GalleyCache = Arc::new(std::sync::Mutex::new(None));
+        let mut text = full;
+        for _ in 0..3 {
+            let _ = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
+        }
+
+        TOK_CHARS_N.store(0, Relaxed);
+        TOK_CHARS_B.store(0, Relaxed);
+        TOK_STR_N.store(0, Relaxed);
+        TOK_STR_B.store(0, Relaxed);
+        text.push('x');
+        let (ms, big_allocs, frame_bytes, frame_calls) =
+            frame_with_alloc_probe(&ctx, &mut text, cache.clone(), &big);
+        let chars_n = TOK_CHARS_N.load(Relaxed);
+        let chars_b = TOK_CHARS_B.load(Relaxed);
+        let str_n = TOK_STR_N.load(Relaxed);
+        let str_b = TOK_STR_B.load(Relaxed);
+
+        let own = chars_b + str_b;
+        let rest = frame_bytes.saturating_sub(own);
+        let pct = |x: usize| x as f64 / frame_bytes.max(1) as f64 * 100.0;
+        let count_share = (chars_n + str_n) as f64 / frame_calls.max(1) as f64 * 100.0;
+        let report = format!(
+            "基准: {}（{} 字节）\n改字帧整帧: {:.1} ms\n帧内分配: {} KB，共 {} 次；其中整段级 {} 次\n\n\
+             | 来源 | 次数 | 字节 | 占字节 | 占次数 |\n|---|---|---|---|---|\n\
+             | code_job 每行 Vec\u{3c}char\u{3e} | {} | {} KB | {:.1}% | {:.1}% |\n\
+             | code_job 每片段 String | {} | {} KB | {:.1}% | {:.1}% |\n\
+             | 两项合计 | {} | {} KB | {:.1}% | {:.1}% |\n\
+             | 其余（egui galley、撤销、TextEdit 等） | {} | {} KB | {:.1}% | {:.1}% |\n",
+            big.display(),
+            std::fs::metadata(&big).map(|m| m.len()).unwrap_or(0),
+            ms,
+            frame_bytes / 1024,
+            frame_calls,
+            big_allocs,
+            chars_n,
+            chars_b / 1024,
+            pct(chars_b),
+            chars_n as f64 / frame_calls.max(1) as f64 * 100.0,
+            str_n,
+            str_b / 1024,
+            pct(str_b),
+            str_n as f64 / frame_calls.max(1) as f64 * 100.0,
+            chars_n + str_n,
+            own / 1024,
+            pct(own),
+            count_share,
+            frame_calls.saturating_sub(chars_n + str_n),
+            rest / 1024,
+            pct(rest),
+            100.0 - count_share,
+        );
+        std::fs::write(&out, &report).unwrap();
+        println!("{report}");
+    }
+
     /// 按键开销拆解：只有设了 BIHE_PERF_BREAKDOWN 才跑。
     ///
     /// 文件清单从 BIHE_PERF_FILES 读（分号分隔）。每一份都跑四类帧：
@@ -5699,7 +5813,7 @@ mod tests {
             }
             for _ in 0..5 {
                 text.push('x');
-                let (ms, bigs, bytes_now) = frame_with_alloc_probe(&ctx, &mut text, cache.clone(), &big);
+                let (ms, bigs, bytes_now, _calls) = frame_with_alloc_probe(&ctx, &mut text, cache.clone(), &big);
                 miss.push(ms);
                 big_allocs.push(bigs);
                 frame_bytes.push(bytes_now);
