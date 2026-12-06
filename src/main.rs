@@ -185,6 +185,24 @@ static THE_ALLOC: CountingAlloc = CountingAlloc;
 /// 降级之后省下的是分词那一段，文字本身一字不变，只是没有颜色。
 const DEGRADE_HIGHLIGHT_LINES: usize = 10_000;
 
+/// 帧日志：只有设了 BIHE_FRAME_LOG=<文件> 才写。用来在**真程序**里确认
+/// 「先画骨架、下一帧再整篇排版」这个先后是真实发生的，而不是两条路各测各的。
+/// 平时不设这个变量，一行都不写。
+static LOG_NEXT_LAYOUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn log_t0() -> std::time::Instant {
+    use std::sync::OnceLock;
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    *T0.get_or_init(std::time::Instant::now)
+}
+fn frame_log(msg: &str) {
+    let Ok(path) = std::env::var("BIHE_FRAME_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{:>8.3} ms  {}", log_t0().elapsed().as_secs_f64() * 1000.0, msg);
+    }
+}
+
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
@@ -5121,6 +5139,9 @@ impl eframe::App for App {
                 // 原来这一帧要一口气排两万行，两百多毫秒什么都不显示。
                 if self.defer_paint {
                     self.defer_paint = false;
+                    log_t0();
+                    frame_log("骨架帧：只画「正在准备排版…」");
+                    LOG_NEXT_LAYOUT.store(true, std::sync::atomic::Ordering::Relaxed);
                     ctx.request_repaint();
                     ui.centered_and_justified(|ui| {
                         ui.label(egui::RichText::new("正在准备排版…").weak().small());
@@ -5176,6 +5197,9 @@ impl eframe::App for App {
                             d.dirty = d.text != d.saved;
                         }
                         editor_id_out = Some(output.response.id);
+                        if LOG_NEXT_LAYOUT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            frame_log("整篇排版帧：已完成，内容可以画了");
+                        }
                         // 右键：落在编辑器里就记下位置和那一行，菜单在闭包外面画。
                         if let Some(pos) = ui.input(|i| {
                             if i.pointer.secondary_released() {
