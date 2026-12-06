@@ -1289,6 +1289,61 @@ fn slice_lines_for_copy(text: &str, from: usize, to: usize) -> String {
 /// 对 galley 的每一行都调一次就是 O(行数 × 文本长度)——2 万行实测单帧 5.8 秒。
 /// galley 的 rows 是按文本顺序排的，并且每一行自己记着「末尾是不是换行」，
 /// 顺着累加就是行号：O(行数)，与文本长度无关；看不见的行连碰都不碰。
+
+/// 同 perf_editor_frame，另外返回这一帧里排版算了几次（未命中, 命中）。
+#[cfg(test)]
+fn perf_editor_frame_counted(
+    ctx: &egui::Context,
+    text: &mut String,
+    cache: GalleyCache,
+    big: &Path,
+) -> (f64, usize, usize) {
+    use std::sync::atomic::Ordering;
+    LAYOUT_MISSES.store(0, Ordering::Relaxed);
+    LAYOUT_HITS.store(0, Ordering::Relaxed);
+    let (ms, _) = perf_editor_frame(ctx, text, cache, big);
+    (
+        ms,
+        LAYOUT_MISSES.load(Ordering::Relaxed),
+        LAYOUT_HITS.load(Ordering::Relaxed),
+    )
+}
+
+/// 性能自检用：把真实的编辑器控件跑一帧，返回整帧毫秒数与可见行数。
+#[cfg(test)]
+fn perf_editor_frame(
+    ctx: &egui::Context,
+    text: &mut String,
+    cache: GalleyCache,
+    big: &Path,
+) -> (f64, usize) {
+    let mut input = egui::RawInput::default();
+    input.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1440.0, 900.0),
+    ));
+    let mut visible = 0usize;
+    let t = std::time::Instant::now();
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                let mut layouter =
+                    layouter_for(Some(big.to_path_buf()), true, false, 11.0, cache.clone());
+                let o = egui::TextEdit::multiline(text)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .frame(false)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(28)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                visible = visible_gutter_rows(&o.galley, o.galley_pos.y, ui.clip_rect(), 0.0, 21.0)
+                    .len();
+            });
+        });
+    });
+    (t.elapsed().as_secs_f64() * 1000.0, visible)
+}
 fn visible_gutter_rows(
     galley: &egui::Galley,
     galley_pos_y: f32,
@@ -2823,6 +2878,12 @@ fn keywords_for(path: Option<&Path>) -> &'static [&'static str] {
 
 type GalleyCache = Arc<std::sync::Mutex<Option<(u64, Arc<egui::Galley>)>>>;
 
+/// 性能自检用：一帧里排版到底算了几次。只在测试构建里计数。
+#[cfg(test)]
+static LAYOUT_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static LAYOUT_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn galley_key(text: &str, dark: bool, font_size: f32, wrap: bool, wrap_width: f32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2956,10 +3017,14 @@ fn layouter_for(
         if let Ok(guard) = cache.lock() {
             if let Some((k, g)) = guard.as_ref() {
                 if *k == key {
+                    #[cfg(test)]
+                    LAYOUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return g.clone();
                 }
             }
         }
+        #[cfg(test)]
+        LAYOUT_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let g = ui.fonts(|f| f.layout_job(code_job(text, path.as_deref(), dark, font_size, wrap, wrap_width)));
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((key, g.clone()));
@@ -5523,6 +5588,116 @@ mod tests {
                 });
             });
         }
+    }
+
+    /// 按键开销拆解：只有设了 BIHE_PERF_BREAKDOWN 才跑。
+    ///
+    /// 用**真实的编辑器控件**（与界面里同一套 TextEdit 配置、同一套 layouter、同一套行号槽）
+    /// 放进无窗口的 pass 里跑整帧，再逐项扣：高亮分词、排版、行号槽各单独量，剩下的落「其它」。
+    /// 另外单列一格「只清缓存不改字」——用来分离「新建一份 galley」与「文字真的变了」两件事。
+    /// 三种行数各跑一遍，看每一列是不是随总行数涨。
+    #[test]
+    fn perf_breakdown_keystroke() {
+        let Ok(out) = std::env::var("BIHE_PERF_BREAKDOWN") else { return };
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let big = match std::env::var("BIHE_PERF_FILE") {
+            Ok(p) => PathBuf::from(p),
+            Err(_) => root.join("tmp").join("perf-20k.rs"),
+        };
+        assert!(big.exists(), "基准文件不在：{}", big.display());
+        let full = std::fs::read_to_string(&big).unwrap();
+        let all: Vec<&str> = full.lines().collect();
+        let ctx = egui::Context::default();
+        let mut table = String::new();
+
+        for n in [20000usize, 5000usize, 500usize] {
+            let cache: GalleyCache = Arc::new(std::sync::Mutex::new(None));
+            let mut text = all.iter().take(n).copied().collect::<Vec<&str>>().join("\n");
+            let mut warm = 0;
+            let mut hit: Vec<f64> = Vec::new();
+            let mut miss: Vec<f64> = Vec::new();
+            let mut cold: Vec<f64> = Vec::new();
+            let mut visible = 0usize;
+
+            while warm < 2 {
+                let _ = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
+                warm += 1;
+            }
+            {
+                let (_, v) = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
+                visible = v;
+            }
+            let mut calls: Vec<String> = Vec::new();
+            for _ in 0..6 {
+                text.push('x');
+                let (ms, m0, h0) = perf_editor_frame_counted(&ctx, &mut text, cache.clone(), &big);
+                miss.push(ms);
+                calls.push(format!("{}+{}", m0, h0));
+            }
+            for _ in 0..3 {
+                let (ms, m1, h1) = perf_editor_frame_counted(&ctx, &mut text, cache.clone(), &big);
+                hit.push(ms);
+                calls.push(format!("{}+{}", m1, h1));
+            }
+            for _ in 0..4 {
+                // 不改字，但把排版缓存清掉：这一步只看「新建 galley」本身贵不贵
+                if let Ok(mut g) = cache.lock() {
+                    *g = None;
+                }
+                let (ms, _) = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
+                cold.push(ms);
+            }
+
+            let mut token: Vec<f64> = Vec::new();
+            let mut layout: Vec<f64> = Vec::new();
+            let mut gutter: Vec<f64> = Vec::new();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    for _ in 0..3 {
+                        let t = std::time::Instant::now();
+                        let job =
+                            code_job(&text, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                        token.push(t.elapsed().as_secs_f64() * 1000.0);
+                        let t = std::time::Instant::now();
+                        let g = ctx.fonts(|f| f.layout_job(job));
+                        layout.push(t.elapsed().as_secs_f64() * 1000.0);
+                        let clip =
+                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+                        let t = std::time::Instant::now();
+                        visible_gutter_rows(&g, 0.0, clip, 0.0, 21.0);
+                        gutter.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                });
+            });
+
+            let m = pct(&miss, 0.5);
+            let parts = pct(&token, 0.5) + pct(&layout, 0.5) + pct(&gutter, 0.5);
+            table.push_str(&format!(
+                "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} | {:.1} | {} |\n",
+                n,
+                visible,
+                pct(&hit, 0.5),
+                m,
+                pct(&cold, 0.5),
+                pct(&token, 0.5),
+                pct(&layout, 0.5),
+                pct(&gutter, 0.5),
+                m - parts,
+                calls.join(" "),
+            ));
+        }
+
+        let report = format!(
+            "基准文件: {}\n\n\
+             单位毫秒，p50。命中＝文本没变；清缓存＝文本没变但把排版缓存清掉；\
+             改字＝末尾加一个字；其它＝改字那一帧减去分词/排版/行号槽三段。\n\n\
+             | 行数 | 可见行 | 命中 | 清缓存不改字 | 改字 | 高亮分词 | 排版 | 行号槽 | 其它 | 排版调用(未命中+命中) |\n\
+             |---|---|---|---|---|---|---|---|---|\n{}",
+            big.display(),
+            table
+        );
+        std::fs::write(&out, &report).unwrap();
+        println!("{report}");
     }
 
     fn pct(v: &[f64], q: f64) -> f64 {
