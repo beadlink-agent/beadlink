@@ -262,7 +262,7 @@ fn widen_hit_vertical(ui: &mut egui::Ui, resp: &egui::Response, extra: f32, tag:
 /// 顶栏里那些低频操作：宽的时候平铺成图标，窄的时候收进「更多」菜单，
 /// 两种情况走同一套动作，免得改了两处行为不一致。
 #[derive(Clone, Copy)]
-enum TopAct { NewFile, Rename, Delete, Map, Refresh, Reload }
+enum TopAct { NewFile, NewDir, Rename, Delete, Map, Refresh, Reload }
 
 /// 键盘聚焦时画一圈描边：egui 没有 CSS 那种 :focus-visible，
 /// 只能靠 has_focus()。键盘 Tab 走一圈时，至少能看见当前落在哪个控件上。
@@ -957,12 +957,15 @@ struct FileDialog {
     kind: DlgKind,
     value: String,
     hint: String,
+    /// 建文件夹时名字不合法：当场红字写在这里，不静默失败。
+    err: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum DlgKind {
     #[default]
     New,
+    NewDir,
     Rename,
 }
 
@@ -1087,6 +1090,11 @@ struct App {
     collapsed_dirs: std::collections::HashSet<PathBuf>,
     /// 大文件打开时要先让窗口出来：这一帧只画骨架，排版留给下一帧
     defer_paint: bool,
+    /// 「新建文件夹」的落点：右键点的那一层，或者当前选中的目录
+    dir_menu_target: Option<std::path::PathBuf>,
+    dialog_parent: Option<std::path::PathBuf>,
+    /// 对话框刚打开：下一帧把焦点交给输入框
+    dialog_focus: bool,
     /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
     galley_cache: GalleyCache,
 }
@@ -1535,6 +1543,42 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(dir.to_path_buf())
 }
 
+/// 校验「新建文件夹」的名字。按顺序查，返回第一条问题。
+/// 规则来自需求：空、含路径分隔符、`..` 想跳出项目、同名已存在，都要当场说清楚。
+fn validate_dir_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("名字不能为空".into());
+    }
+    if n.contains('/') || n.contains('\\') {
+        return Err("名字里不能带路径分隔符（/ 或 \\）".into());
+    }
+    if n == "." || n == ".." || n.contains("..") {
+        return Err("不能用 . 或 .. 之类的相对路径".into());
+    }
+    // Windows 上不允许的字符，顺手挡掉，否则 create_dir 会回一个难懂的系统错误
+    if n.chars().any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Err("名字里不能有 : * ? \" < > | 这些字符".into());
+    }
+    Ok(n.to_string())
+}
+
+/// 算出「新建文件夹」该落在哪：父目录必须仍在项目根之内，目标不能已经存在。
+fn new_dir_target(root: &std::path::Path, parent: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
+    let name = validate_dir_name(name)?;
+    // 父目录得在项目里：拿规范化后的路径比，防止 parent 本身已经越界
+    let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let parent_c = parent.canonicalize().map_err(|e| format!("父目录不可用：{e}"))?;
+    if !parent_c.starts_with(&root_c) {
+        return Err("父目录不在项目里".into());
+    }
+    let target = parent_c.join(&name);
+    if target.exists() {
+        return Err(format!("「{name}」已经存在"));
+    }
+    Ok(target)
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
         let mut fonts = egui::FontDefinitions::default();
@@ -1743,6 +1787,9 @@ impl App {
             collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             defer_paint: false,
+            dir_menu_target: None,
+            dialog_parent: None,
+            dialog_focus: false,
             brand_tex: None,
             git: GitInfo::default(),
             pending_close: None,
@@ -1815,6 +1862,15 @@ impl App {
         }
         if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
             app.show_settings = true;
+        }
+        if let Ok(name) = std::env::var("BIHE_NEWDIR_DEMO") {
+            // 右键菜单与对话框在这台机器上点不了，这条自检走的是同一套建目录代码：
+            // 校验 → create_dir → 刷新树 → 选中新目录。平时不生效。
+            let root = app.root.clone();
+            match app.create_dir_here(root, &name) {
+                Ok(p) => eprintln!("NEWDIR_OK {}", p.display()),
+                Err(e) => eprintln!("NEWDIR_ERR {e}"),
+            }
         }
         if std::env::var("BIHE_PROBLEMS_DEMO").is_ok() {
             // 这台机器上没法给 egui 窗口模拟点击，问题那一栏只能靠它确认画得对；平时不生效。
@@ -1947,6 +2003,69 @@ impl App {
             files,
             numstat,
         };
+    }
+
+    /// 打开「新建文件夹」对话框。工具栏与右键菜单都走这里，只有一份。
+    fn open_new_dir_dialog(&mut self, parent: std::path::PathBuf) {
+        self.dialog = FileDialog {
+            open: true,
+            kind: DlgKind::NewDir,
+            value: String::new(),
+            hint: format!(
+                "建在 {}",
+                parent.strip_prefix(&self.root).unwrap_or(&parent).display()
+            ),
+            err: None,
+        };
+        self.dialog_parent = Some(parent);
+        self.dialog_focus = true;
+    }
+
+    /// 当前选中的那一行如果是目录就用它，是文件就用它所在目录；什么都没选就项目根。
+    fn selected_dir_or_root(&self) -> std::path::PathBuf {
+        let rows = build_tree_rows(&self.root, &self.files, &self.collapsed_dirs);
+        if let Some(i) = self.tree_sel {
+            if let Some(row) = rows.get(i) {
+                return match row {
+                    TreeRow::Dir(p, _, _) => p.clone(),
+                    TreeRow::File(p, _) => p
+                        .parent()
+                        .map(|x| x.to_path_buf())
+                        .unwrap_or_else(|| self.root.clone()),
+                };
+            }
+        }
+        self.root.clone()
+    }
+
+    /// 在当前选中的目录（没选就是根）里建一个文件夹。名字不合法就把原因交回去，
+    /// 不静默失败、也不在磁盘上留下半个东西。
+    fn create_dir_here(&mut self, parent: std::path::PathBuf, name: &str) -> Result<std::path::PathBuf, String> {
+        let target = new_dir_target(&self.root, &parent, name)?;
+        std::fs::create_dir(&target).map_err(|e| format!("建不出来：{e}"))?;
+        // 一路上的父目录都展开，否则新目录会藏在收起的文件夹里看不见
+        let mut d = target.parent().map(|p| p.to_path_buf());
+        while let Some(p) = d {
+            self.collapsed_dirs.remove(&p);
+            if p == self.root {
+                break;
+            }
+            d = p.parent().map(|x| x.to_path_buf());
+        }
+        self.tree_filter.clear();
+        self.refresh();
+        // 刷新之后把选中态落到新目录那一行
+        let rows = build_tree_rows(&self.root, &self.files, &self.collapsed_dirs);
+        self.tree_sel = rows.iter().position(|r| match r {
+            TreeRow::Dir(p, _, _) => *p == target,
+            TreeRow::File(_, _) => false,
+        });
+        self.tree_focus = true;
+        self.status = format!(
+            "已建文件夹 {}",
+            target.strip_prefix(&self.root).unwrap_or(&target).display()
+        );
+        Ok(target)
     }
 
     fn refresh(&mut self) {
@@ -3673,6 +3792,10 @@ impl eframe::App for App {
                             top_act = Some(TopAct::NewFile);
                             ui.close_menu();
                         }
+                        if ui.button("新建文件夹").clicked() {
+                            top_act = Some(TopAct::NewDir);
+                            ui.close_menu();
+                        }
                         if ui.button("重命名当前文件").clicked() {
                             top_act = Some(TopAct::Rename);
                             ui.close_menu();
@@ -3698,6 +3821,9 @@ impl eframe::App for App {
                 } else {
                     if icon_button(ui, "\u{E710}", "新建文件").clicked() {
                         top_act = Some(TopAct::NewFile);
+                    }
+                    if icon_button(ui, "\u{E8F4}", "新建文件夹").clicked() {
+                        top_act = Some(TopAct::NewDir);
                     }
                     if icon_button(ui, "\u{E8AC}", "重命名当前文件").clicked() {
                         top_act = Some(TopAct::Rename);
@@ -3807,7 +3933,16 @@ impl eframe::App for App {
                     kind: DlgKind::New,
                     value: String::new(),
                     hint: "相对路径，如 test.py".into(),
+                    err: None,
                 };
+            }
+            Some(TopAct::NewDir) => {
+                // 建在「右键点的那一层」或「当前选中的目录」里；都没有就建在根下。
+                let parent = self
+                    .dir_menu_target
+                    .take()
+                    .unwrap_or_else(|| self.selected_dir_or_root());
+                self.open_new_dir_dialog(parent);
             }
             Some(TopAct::Rename) => {
                 if let Some(d) = self.tabs.get(self.active) {
@@ -3821,6 +3956,7 @@ impl eframe::App for App {
                             .unwrap_or("")
                             .to_string(),
                         hint: "新文件名（只改名字，不改目录）".into(),
+                        err: None,
                     };
                 }
             }
@@ -4829,6 +4965,7 @@ impl eframe::App for App {
                 let mut clicked_row: Option<usize> = None;
                 // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
                 let git_marks = self.git.marks.clone();
+                let mut menu_new_dir: Option<std::path::PathBuf> = None;
                 egui::ScrollArea::vertical().show_rows(ui, row_h, rows.len(), |ui, range| {
                     for (offset, row) in rows[range.clone()].iter().enumerate() {
                         let abs = range.start + offset;
@@ -5066,6 +5203,25 @@ impl eframe::App for App {
                                         ),
                                     );
                                 }
+                                // 右键菜单：建在当前这一层（文件就用它所在的目录）。
+                                // sense 已经是 click，secondary 也能进来。
+                                let target_dir = if is_dir {
+                                    path.clone()
+                                } else {
+                                    path.parent()
+                                        .map(|p| p.to_path_buf())
+                                        .unwrap_or_else(|| root.clone())
+                                };
+                                tresp.context_menu(|ui| {
+                                    if ui.button("新建文件夹").clicked() {
+                                        menu_new_dir = Some(target_dir.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("复制路径").clicked() {
+                                        ui.ctx().copy_text(rel.display().to_string());
+                                        ui.close_menu();
+                                    }
+                                });
                                 if tresp.on_hover_text(rel.display().to_string()).clicked() {
                                     clicked_row = Some(abs);
                                     pick = Some(path.clone());
@@ -5074,6 +5230,10 @@ impl eframe::App for App {
                         });
                     }
                 });
+                if let Some(dir) = menu_new_dir {
+                    self.open_new_dir_dialog(dir);
+                    ctx.request_repaint();
+                }
                 if let Some(p) = pick {
                     self.open(p);
                     // 状态是这一步才改的，而这一帧已经画完了；不主动要一帧，
@@ -5577,39 +5737,86 @@ impl eframe::App for App {
             }
         }
 
-        // 新建 / 重命名
+        // 新建文件 / 新建文件夹 / 重命名
         if self.dialog.open {
             let mut open = true;
             let kind = self.dialog.kind;
-            egui::Window::new(if kind == DlgKind::New { "新建文件" } else { "重命名" })
+            let title = match kind {
+                DlgKind::New => "新建文件",
+                DlgKind::NewDir => "新建文件夹",
+                DlgKind::Rename => "重命名",
+            };
+            egui::Window::new(title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(&self.dialog.hint);
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.dialog.value).desired_width(360.0),
                     );
+                    // 刚打开那一帧把焦点交给输入框：不然回车没有落点
+                    if self.dialog_focus {
+                        self.dialog_focus = false;
+                        resp.request_focus();
+                    }
+                    // 出错的当场红字：不静默失败，也不关掉窗口让人重来一遍
+                    if let Some(e) = self.dialog.err.clone() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(e)
+                                .size(13.0)
+                                .color(egui::Color32::from_rgb(0xe5, 0x53, 0x4b)),
+                        );
+                    }
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let mut submit = false;
                     ui.horizontal(|ui| {
                         if ui.button("确定").clicked() {
-                            let v = self.dialog.value.clone();
-                            if !v.trim().is_empty() {
-                                match kind {
-                                    DlgKind::New => self.create_file(v.trim()),
-                                    DlgKind::Rename => {
-                                        if let Some(d) = self.tabs.get(self.active) {
-                                            let from = d.path.clone();
-                                            self.rename_file(&from, v.trim());
-                                        }
-                                    }
-                                }
-                            }
-                            self.dialog.open = false;
+                            submit = true;
                         }
                         if ui.button("取消").clicked() {
                             self.dialog.open = false;
                         }
                     });
+                    if enter {
+                        submit = true;
+                    }
+                    if esc {
+                        self.dialog.open = false;
+                    }
+                    if submit {
+                        match kind {
+                            DlgKind::New => {
+                                let v = self.dialog.value.clone();
+                                if !v.trim().is_empty() {
+                                    self.create_file(v.trim());
+                                }
+                                self.dialog.open = false;
+                            }
+                            DlgKind::NewDir => {
+                                let parent = self
+                                    .dialog_parent
+                                    .clone()
+                                    .unwrap_or_else(|| self.root.clone());
+                                let v = self.dialog.value.clone();
+                                match self.create_dir_here(parent, &v) {
+                                    Ok(_) => self.dialog.open = false,
+                                    // 名字不合法就留在窗口里，红字说清原因
+                                    Err(e) => self.dialog.err = Some(e),
+                                }
+                            }
+                            DlgKind::Rename => {
+                                let v = self.dialog.value.clone();
+                                if let Some(d) = self.tabs.get(self.active) {
+                                    let from = d.path.clone();
+                                    self.rename_file(&from, v.trim());
+                                }
+                                self.dialog.open = false;
+                            }
+                        }
+                    }
                 });
             if !open {
                 self.dialog.open = false;
@@ -6010,6 +6217,41 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 新建文件夹的名字规则：空、带分隔符、.. 、非法字符都要当场拒绝，合法名字原样返回。
+    #[test]
+    fn new_dir_name_rules() {
+        assert!(validate_dir_name("").is_err(), "空名字应当拒绝");
+        assert!(validate_dir_name("   ").is_err(), "全空格应当拒绝");
+        assert!(validate_dir_name("a/b").is_err(), "带 / 应当拒绝");
+        assert!(validate_dir_name("a\\b").is_err(), "带 \\ 应当拒绝");
+        assert!(validate_dir_name("..").is_err(), ".. 应当拒绝");
+        assert!(validate_dir_name("../逃逸").is_err(), "含 .. 应当拒绝");
+        assert!(validate_dir_name("a:b").is_err(), "带冒号应当拒绝");
+        assert_eq!(validate_dir_name(" 文档 ").unwrap(), "文档", "两头的空格去掉");
+    }
+
+    /// 落点：同名不许建，父目录越界不许建，正常情况返回还不存在的路径。
+    #[test]
+    fn new_dir_target_guards() {
+        let base = tmpdir("newdir");
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let t = new_dir_target(&root, &root, "docs").unwrap();
+        assert!(t.ends_with("docs"));
+        assert!(!t.exists(), "还没建，不该存在");
+
+        std::fs::create_dir_all(&t).unwrap();
+        assert!(new_dir_target(&root, &root, "docs").is_err(), "同名应当拒绝");
+
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(
+            new_dir_target(&root, &outside, "x").is_err(),
+            "父目录在项目外应当拒绝"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 行号槽装得下五位数，小文件也不会被撑开。
