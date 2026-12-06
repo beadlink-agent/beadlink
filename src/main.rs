@@ -1559,37 +1559,65 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(dir.to_path_buf())
 }
 
-/// 校验「新建文件夹」的名字。按顺序查，返回第一条问题。
-/// 规则来自需求：空、含路径分隔符、`..` 想跳出项目、同名已存在，都要当场说清楚。
-fn validate_dir_name(name: &str) -> Result<String, String> {
-    let n = name.trim();
-    if n.is_empty() {
+/// 校验「新建文件夹 / 新建文件」的输入：允许相对路径（`docs/notes`），
+/// 中间层不存在就一起建；但下面这四条一条都不能松：
+/// 空、绝对路径（`C:\`、以 `/` 或 `\` 开头）、含 `..`、Windows 非法字符。
+fn validate_rel_path(input: &str) -> Result<Vec<String>, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
         return Err("名字不能为空".into());
     }
-    if n.contains('/') || n.contains('\\') {
-        return Err("名字里不能带路径分隔符（/ 或 \\）".into());
+    let unified = raw.replace('\\', "/");
+    if unified.starts_with('/') {
+        return Err("不要绝对路径：开头别带 /".into());
     }
-    if n == "." || n == ".." || n.contains("..") {
-        return Err("不能用 . 或 .. 之类的相对路径".into());
+    // Windows 盘符：第二三个字符是 :/ 或者 :\ 都算绝对
+    let bytes: Vec<char> = unified.chars().collect();
+    if bytes.len() >= 2 && bytes[1] == ':' && bytes[0].is_ascii_alphabetic() {
+        return Err("不要绝对路径：不要带 C: 这类盘符".into());
     }
-    // Windows 上不允许的字符，顺手挡掉，否则 create_dir 会回一个难懂的系统错误
-    if n.chars().any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
-        return Err("名字里不能有 : * ? \" < > | 这些字符".into());
+    let mut out: Vec<String> = Vec::new();
+    for seg in unified.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." || s.contains("..") {
+            return Err("不能用 .. 跳出项目".into());
+        }
+        if s.chars().any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+            return Err("名字里不能有 : * ? \" < > | 这些字符".into());
+        }
+        out.push(s.to_string());
     }
-    Ok(n.to_string())
+    if out.is_empty() {
+        return Err("名字不能为空".into());
+    }
+    Ok(out)
 }
 
-/// 算出「新建文件夹」该落在哪：父目录必须仍在项目根之内，目标不能已经存在。
-fn new_dir_target(root: &std::path::Path, parent: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
-    let name = validate_dir_name(name)?;
-    // 父目录得在项目里：拿规范化后的路径比，防止 parent 本身已经越界
+/// 算出「新建文件夹」该落在哪：父目录 + 相对路径拼起来，拼完必须仍在项目根内。
+/// 中间层不要求存在——建的时候会 create_dir_all 一起建出来。
+fn new_dir_target(
+    root: &std::path::Path,
+    parent: &std::path::Path,
+    rel: &str,
+) -> Result<std::path::PathBuf, String> {
+    let segs = validate_rel_path(rel)?;
     let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let parent_c = parent.canonicalize().map_err(|e| format!("父目录不可用：{e}"))?;
     if !parent_c.starts_with(&root_c) {
         return Err("父目录不在项目里".into());
     }
+    let mut target = parent_c.clone();
+    for s in &segs {
+        target = target.join(s);
+    }
+    // 拼完还要在根里：`a/../../x` 这种已经在上面被 .. 挡了，这里再兜一层
+    if !target.starts_with(&root_c) {
+        return Err("会跑到项目外去".into());
+    }
     // canonicalize 会带 \\?\ 前缀，别让它出现在状态栏里
-    let mut target = parent_c.join(&name);
     let shown = target.to_string_lossy().to_string();
     if let Some(rest) = shown.strip_prefix(r"\\?\") {
         if !rest.starts_with("UNC") {
@@ -1597,7 +1625,13 @@ fn new_dir_target(root: &std::path::Path, parent: &std::path::Path, name: &str) 
         }
     }
     if target.exists() {
-        return Err(format!("「{name}」已经存在"));
+        return Err(format!(
+            "「{}」已经存在",
+            target
+                .strip_prefix(root)
+                .unwrap_or(&target)
+                .display()
+        ));
     }
     Ok(target)
 }
@@ -1657,6 +1691,7 @@ fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
 fn move_to_recycle_bin(_path: &std::path::Path) -> Result<(), String> {
     Err("这个平台没有回收站".into())
 }
+
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
@@ -2176,7 +2211,7 @@ impl App {
             kind: DlgKind::NewDir,
             value: String::new(),
             hint: format!(
-                "建在 {}",
+                "建在 {}（可以写相对路径，如 docs/notes）",
                 parent.strip_prefix(&self.root).unwrap_or(&parent).display()
             ),
             err: None,
@@ -2206,7 +2241,7 @@ impl App {
     /// 不静默失败、也不在磁盘上留下半个东西。
     fn create_dir_here(&mut self, parent: std::path::PathBuf, name: &str) -> Result<std::path::PathBuf, String> {
         let target = new_dir_target(&self.root, &parent, name)?;
-        std::fs::create_dir(&target).map_err(|e| format!("建不出来：{e}"))?;
+        std::fs::create_dir_all(&target).map_err(|e| format!("建不出来：{e}"))?;
         // 一路上的父目录都展开，否则新目录会藏在收起的文件夹里看不见
         let mut d = target.parent().map(|p| p.to_path_buf());
         while let Some(p) = d {
@@ -2777,7 +2812,14 @@ impl App {
     }
 
     fn create_file(&mut self, name: &str) {
-        let path = self.root.join(name);
+        let path = match new_dir_target(&self.root, &self.root.clone(), name) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = e.clone();
+                self.dialog.err = Some(e);
+                return;
+            }
+        };
         if path.exists() {
             self.status = "同名文件已存在".into();
             return;
@@ -4120,7 +4162,7 @@ impl eframe::App for App {
                     open: true,
                     kind: DlgKind::New,
                     value: String::new(),
-                    hint: "相对路径，如 test.py".into(),
+                    hint: "相对路径，如 src/app/main.rs，中间目录会一起建".into(),
                     err: None,
                 };
             }
@@ -6465,17 +6507,27 @@ mod tests {
         println!("{report}");
     }
 
-    /// 新建文件夹的名字规则：空、带分隔符、.. 、非法字符都要当场拒绝，合法名字原样返回。
+    /// 输入规则：允许相对路径（多级），四条越界一条都不许松。
     #[test]
     fn new_dir_name_rules() {
-        assert!(validate_dir_name("").is_err(), "空名字应当拒绝");
-        assert!(validate_dir_name("   ").is_err(), "全空格应当拒绝");
-        assert!(validate_dir_name("a/b").is_err(), "带 / 应当拒绝");
-        assert!(validate_dir_name("a\\b").is_err(), "带 \\ 应当拒绝");
-        assert!(validate_dir_name("..").is_err(), ".. 应当拒绝");
-        assert!(validate_dir_name("../逃逸").is_err(), "含 .. 应当拒绝");
-        assert!(validate_dir_name("a:b").is_err(), "带冒号应当拒绝");
-        assert_eq!(validate_dir_name(" 文档 ").unwrap(), "文档", "两头的空格去掉");
+        assert!(validate_rel_path("").is_err(), "空名字应当拒绝");
+        assert!(validate_rel_path("   ").is_err(), "全空格应当拒绝");
+        assert_eq!(
+            validate_rel_path("docs/notes").unwrap(),
+            vec!["docs".to_string(), "notes".to_string()],
+            "相对路径要拆成两段"
+        );
+        assert_eq!(
+            validate_rel_path("src\\app\\main.rs").unwrap().len(),
+            3,
+            "反斜杠也要认"
+        );
+        assert!(validate_rel_path("/abs").is_err(), "以 / 开头的绝对路径要拒");
+        assert!(validate_rel_path("C:\\x").is_err(), "带盘符要拒");
+        assert!(validate_rel_path("../x").is_err(), "含 .. 要拒");
+        assert!(validate_rel_path("a/../b").is_err(), "中间夹 .. 也要拒");
+        assert!(validate_rel_path("a:b").is_err(), "带冒号要拒");
+        assert_eq!(validate_rel_path(" 文档 ").unwrap(), vec!["文档".to_string()]);
     }
 
     /// 落点：同名不许建，父目录越界不许建，正常情况返回还不存在的路径。
@@ -6484,6 +6536,9 @@ mod tests {
         let base = tmpdir("newdir");
         let root = base.join("proj");
         std::fs::create_dir_all(&root).unwrap();
+        let multi = new_dir_target(&root, &root, "a/b").unwrap();
+        assert!(multi.ends_with("b") && multi.parent().unwrap().ends_with("a"),
+            "多级路径要拼出 a/b");
         let t = new_dir_target(&root, &root, "docs").unwrap();
         assert!(t.ends_with("docs"));
         assert!(!t.exists(), "还没建，不该存在");
