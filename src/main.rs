@@ -990,6 +990,8 @@ struct GitInfo {
 struct App {
     root: PathBuf,
     files: Vec<PathBuf>,
+    /// 目录列表（含空目录），与 files 一起构成树
+    dirs: Vec<PathBuf>,
     tabs: Vec<Doc>,
     active: usize,
     status: String,
@@ -1095,6 +1097,8 @@ struct App {
     dialog_parent: Option<std::path::PathBuf>,
     /// 对话框刚打开：下一帧把焦点交给输入框
     dialog_focus: bool,
+    /// 刚建完文件夹：把树滚到选中那一行，别让它停在看不见的地方
+    tree_scroll_to_sel: bool,
     /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
     galley_cache: GalleyCache,
 }
@@ -1320,11 +1324,16 @@ enum TreeRow {
 fn build_tree_rows(
     root: &Path,
     files: &[PathBuf],
+    dirs: &[PathBuf],
     collapsed: &std::collections::HashSet<PathBuf>,
 ) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     let mut done: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for f in files {
+    // 目录也当成树的一等条目：空目录没有文件路径可推，只能自己进来。
+    // 合并成一条有序流再走同一套算法，顺序与只有文件时完全一致。
+    let mut entries: Vec<&PathBuf> = files.iter().chain(dirs.iter()).collect();
+    entries.sort();
+    for f in entries {
         let rel = f.strip_prefix(root).unwrap_or(f);
         let comps: Vec<String> = rel
             .components()
@@ -1344,7 +1353,14 @@ fn build_tree_rows(
             }
         }
         if !skip {
-            rows.push(TreeRow::File(f.clone(), comps.len().saturating_sub(1)));
+            if f.is_dir() {
+                let depth = comps.len().saturating_sub(1);
+                if done.insert(f.clone()) {
+                    rows.push(TreeRow::Dir(f.clone(), depth, collapsed.contains(f)));
+                }
+            } else {
+                rows.push(TreeRow::File(f.clone(), comps.len().saturating_sub(1)));
+            }
         }
     }
     rows
@@ -1572,7 +1588,14 @@ fn new_dir_target(root: &std::path::Path, parent: &std::path::Path, name: &str) 
     if !parent_c.starts_with(&root_c) {
         return Err("父目录不在项目里".into());
     }
-    let target = parent_c.join(&name);
+    // canonicalize 会带 \\?\ 前缀，别让它出现在状态栏里
+    let mut target = parent_c.join(&name);
+    let shown = target.to_string_lossy().to_string();
+    if let Some(rest) = shown.strip_prefix(r"\\?\") {
+        if !rest.starts_with("UNC") {
+            target = std::path::PathBuf::from(rest);
+        }
+    }
     if target.exists() {
         return Err(format!("「{name}」已经存在"));
     }
@@ -1733,6 +1756,7 @@ impl App {
 
         let mut app = App {            root,
             files: Vec::new(),
+            dirs: Vec::new(),
             tabs: Vec::new(),
             active: 0,
             status: root_note.unwrap_or_else(|| String::from("就绪")),
@@ -1790,6 +1814,7 @@ impl App {
             dir_menu_target: None,
             dialog_parent: None,
             dialog_focus: false,
+            tree_scroll_to_sel: false,
             brand_tex: None,
             git: GitInfo::default(),
             pending_close: None,
@@ -1867,10 +1892,17 @@ impl App {
             // 右键菜单与对话框在这台机器上点不了，这条自检走的是同一套建目录代码：
             // 校验 → create_dir → 刷新树 → 选中新目录。平时不生效。
             let root = app.root.clone();
-            match app.create_dir_here(root, &name) {
-                Ok(p) => eprintln!("NEWDIR_OK {}", p.display()),
-                Err(e) => eprintln!("NEWDIR_ERR {e}"),
+            let line = match app.create_dir_here(root, &name) {
+                Ok(p) => format!("OK   name={name} path={}", p.display()),
+                Err(e) => format!("ERR  name={name} reason={e}"),
+            };
+            if let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                    let _ = writeln!(f, "{line}");
+                }
             }
+            eprintln!("{line}");
         }
         if std::env::var("BIHE_PROBLEMS_DEMO").is_ok() {
             // 这台机器上没法给 egui 窗口模拟点击，问题那一栏只能靠它确认画得对；平时不生效。
@@ -2023,7 +2055,7 @@ impl App {
 
     /// 当前选中的那一行如果是目录就用它，是文件就用它所在目录；什么都没选就项目根。
     fn selected_dir_or_root(&self) -> std::path::PathBuf {
-        let rows = build_tree_rows(&self.root, &self.files, &self.collapsed_dirs);
+        let rows = build_tree_rows(&self.root, &self.files, &self.dirs, &self.collapsed_dirs);
         if let Some(i) = self.tree_sel {
             if let Some(row) = rows.get(i) {
                 return match row {
@@ -2055,12 +2087,13 @@ impl App {
         self.tree_filter.clear();
         self.refresh();
         // 刷新之后把选中态落到新目录那一行
-        let rows = build_tree_rows(&self.root, &self.files, &self.collapsed_dirs);
+        let rows = build_tree_rows(&self.root, &self.files, &self.dirs, &self.collapsed_dirs);
         self.tree_sel = rows.iter().position(|r| match r {
             TreeRow::Dir(p, _, _) => *p == target,
             TreeRow::File(_, _) => false,
         });
         self.tree_focus = true;
+        self.tree_scroll_to_sel = true;
         self.status = format!(
             "已建文件夹 {}",
             target.strip_prefix(&self.root).unwrap_or(&target).display()
@@ -2072,6 +2105,9 @@ impl App {
         let mut out = Vec::new();
         walk(&self.root, &mut out);
         self.files = out;
+        let mut dout = Vec::new();
+        walk_dirs(&self.root, &mut dout);
+        self.dirs = dout;
         self.cmds = load_project_cmds(&self.root);
         self.refresh_git();
     }
@@ -2644,6 +2680,26 @@ impl App {
                 self.status = format!("已重命名为 {name}");
             }
             Err(e) => self.status = format!("改不了名：{e}"),
+        }
+    }
+}
+
+/// 收集目录（含空目录）。文件那份走 walk，两份合起来才是完整的一棵树：
+/// 只从文件路径推目录的话，刚建好的空文件夹根本进不来，点了「新建文件夹」会像没反应。
+fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut items: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    items.sort();
+    for p in items {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.')
+            || matches!(name, "target" | "node_modules" | "__pycache__" | "bin")
+        {
+            continue;
+        }
+        if p.is_dir() {
+            out.push(p.clone());
+            walk_dirs(&p, out);
         }
     }
 }
@@ -4853,7 +4909,7 @@ impl eframe::App for App {
                 };
                 let root = self.root.clone();
                 let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
-                let rows = build_tree_rows(&self.root, &shown_files, &collapsed);
+                let rows = build_tree_rows(&self.root, &shown_files, &self.dirs, &collapsed);
                 if filter.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     // 回车打开第一条命中的文件：打完字直接回车，手不离键盘
                     if let Some(p) = shown_files.first().cloned() {
@@ -4966,7 +5022,21 @@ impl eframe::App for App {
                 // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
                 let git_marks = self.git.marks.clone();
                 let mut menu_new_dir: Option<std::path::PathBuf> = None;
-                egui::ScrollArea::vertical().show_rows(ui, row_h, rows.len(), |ui, range| {
+                // 刚建完目录：这一帧把树滚到选中那一行，否则它可能停在视野外，
+                // 用户点了「新建文件夹」却看不到结果。
+                let scroll_to_sel = self.tree_scroll_to_sel;
+                let mut scrolled = false;
+                // 刚建完目录：直接把滚动位置放到那一行附近。用 scroll_to_rect 在虚拟化列表里
+                // 不一定能落到位，这里按「行号 × 行高」算偏移，确定性更好。
+                let mut area = egui::ScrollArea::vertical();
+                if self.tree_scroll_to_sel {
+                    if let Some(i) = self.tree_sel {
+                        let off = (i as f32 * row_h - 120.0).max(0.0);
+                        area = area.vertical_scroll_offset(off);
+                    }
+                    self.tree_scroll_to_sel = false;
+                }
+                area.show_rows(ui, row_h, rows.len(), |ui, range| {
                     for (offset, row) in rows[range.clone()].iter().enumerate() {
                         let abs = range.start + offset;
                         // 下一行的层级：比本行浅（或没有下一行）说明本行是这个父级最后一个孩子，
@@ -4995,6 +5065,15 @@ impl eframe::App for App {
                         let row_w = ui.available_width();
                         let indent = 8.0 + depth as f32 * 28.0;
                         let text_w = (row_w - indent - 8.0).max(24.0);
+                        // 刚建完目录：滚到这一行，否则它可能停在视野外
+                        if scroll_to_sel && sel_row == Some(abs) {
+                            let r = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(row_w, row_h),
+                            );
+                            ui.scroll_to_rect(r, Some(egui::Align::Center));
+                            scrolled = true;
+                        }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             // 层级引导线：每往里一层一条竖线，最后一级收成拐角，
@@ -5230,6 +5309,9 @@ impl eframe::App for App {
                         });
                     }
                 });
+                if scrolled {
+                    self.tree_scroll_to_sel = false;
+                }
                 if let Some(dir) = menu_new_dir {
                     self.open_new_dir_dialog(dir);
                     ctx.request_repaint();
