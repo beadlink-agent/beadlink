@@ -1057,7 +1057,7 @@ struct App {
     map: MapState,
 
     dialog: FileDialog,
-    confirm_delete: Option<PathBuf>,
+    confirm_delete: Option<DelAsk>,
 
     search: SearchState,
 
@@ -1602,6 +1602,62 @@ fn new_dir_target(root: &std::path::Path, parent: &std::path::Path, name: &str) 
     Ok(target)
 }
 
+/// 删除确认要问清的东西：删什么、是文件还是文件夹、里面几项。
+/// 第 10 行那句规矩就是写这个的——删除前必须二次确认。
+#[derive(Clone)]
+struct DelAsk {
+    path: std::path::PathBuf,
+    is_dir: bool,
+    /// 非空目录里的条目数（只数一层，够用来提醒「这不是空文件夹」）
+    items: usize,
+}
+
+/// 数一个目录里有几项（只数直接子项）。空目录返回 0。
+fn dir_item_count(p: &std::path::Path) -> usize {
+    std::fs::read_dir(p).map(|rd| rd.count()).unwrap_or(0)
+}
+
+/// 项目根不许删：删了整棵树连同仓库一起没了，没有撤销这条路。
+fn may_delete(root: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let r = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let t = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+    if t == r {
+        return Err("这是项目根，不能删".into());
+    }
+    if !t.starts_with(&r) {
+        return Err("不在项目里，不能删".into());
+    }
+    Ok(())
+}
+
+/// 移到回收站：能撤比不可撤强。用 SHFileOperationW（windows-sys 自带，不需要新依赖）。
+#[cfg(windows)]
+fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    from.push(0);
+    from.push(0); // 双 0 结尾
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && op.fAnyOperationsAborted == 0 {
+        Ok(())
+    } else {
+        Err(format!("回收站操作失败（代码 {rc}）"))
+    }
+}
+
+#[cfg(not(windows))]
+fn move_to_recycle_bin(_path: &std::path::Path) -> Result<(), String> {
+    Err("这个平台没有回收站".into())
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
         let mut fonts = egui::FontDefinitions::default();
@@ -1888,6 +1944,27 @@ impl App {
         if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
             app.show_settings = true;
         }
+        if let Ok(target) = std::env::var("BIHE_DELDEMO") {
+            // 删除这条链（校验 → 关标签 → 回收站/硬删 → 刷新）在这台机器上点不了，
+            // 用同一套代码跑一遍，结果写日志。
+            let path = PathBuf::from(&target);
+            let is_dir = path.is_dir();
+            let items = if is_dir { dir_item_count(&path) } else { 0 };
+            let line = if let Err(e) = may_delete(&app.root, &path) {
+                format!("REFUSED path={target} reason={e}")
+            } else {
+                let ask = DelAsk { path: path.clone(), is_dir, items };
+                app.delete_now(&ask);
+                format!("DELETED path={target} is_dir={is_dir} items={items} exists_after={}", path.exists())
+            };
+            if let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            eprintln!("{line}");
+        }
         if let Ok(name) = std::env::var("BIHE_NEWDIR_DEMO") {
             // 右键菜单与对话框在这台机器上点不了，这条自检走的是同一套建目录代码：
             // 校验 → create_dir → 刷新树 → 选中新目录。平时不生效。
@@ -2035,6 +2112,61 @@ impl App {
             files,
             numstat,
         };
+    }
+
+    /// 右键菜单里要用项目根做「能不能删」的判断；闭包里直接读 self 会和可变借用打架，
+    /// 所以给它一个只读入口。
+    fn root_for_menu(&self) -> std::path::PathBuf {
+        self.root.clone()
+    }
+
+    /// 当前选中的那个路径（不是目录）：树里选中的行原样返回。
+    fn selected_path_or_active(&self) -> Option<std::path::PathBuf> {
+        let rows = build_tree_rows(&self.root, &self.files, &self.dirs, &self.collapsed_dirs);
+        let i = self.tree_sel?;
+        match rows.get(i)? {
+            TreeRow::Dir(p, _, _) => Some(p.clone()),
+            TreeRow::File(p, _) => Some(p.clone()),
+        }
+    }
+
+    /// 弹删除确认。项目根直接拒绝，菜单那边已经灰掉了，这里再兜一层。
+    fn ask_delete(&mut self, path: std::path::PathBuf) {
+        if let Err(e) = may_delete(&self.root, &path) {
+            self.status = e;
+            return;
+        }
+        let is_dir = path.is_dir();
+        let items = if is_dir { dir_item_count(&path) } else { 0 };
+        self.confirm_delete = Some(DelAsk { path, is_dir, items });
+    }
+
+    /// 真删：先关掉指向它的标签，再移回收站（失败就硬删），最后刷新树。
+    fn delete_now(&mut self, ask: &DelAsk) {
+        let path = ask.path.clone();
+        // 指向被删对象的标签先关掉：文件夹要连它下面打开的文件一起关
+        self.tabs
+            .retain(|d| !(d.path == path || (ask.is_dir && d.path.starts_with(&path))));
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+        let r = move_to_recycle_bin(&path).or_else(|_| {
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).map_err(|e| e.to_string())
+            } else {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())
+            }
+        });
+        match r {
+            Ok(_) => {
+                self.refresh();
+                self.status = format!(
+                    "已删除{}",
+                    if ask.is_dir { "文件夹" } else { "文件" }
+                );
+            }
+            Err(e) => self.status = format!("删不掉：{e}"),
+        }
     }
 
     /// 打开「新建文件夹」对话框。工具栏与右键菜单都走这里，只有一份。
@@ -3856,7 +3988,7 @@ impl eframe::App for App {
                             top_act = Some(TopAct::Rename);
                             ui.close_menu();
                         }
-                        if ui.button("删除当前文件").clicked() {
+                        if ui.button("删除").clicked() {
                             top_act = Some(TopAct::Delete);
                             ui.close_menu();
                         }
@@ -3884,7 +4016,7 @@ impl eframe::App for App {
                     if icon_button(ui, "\u{E8AC}", "重命名当前文件").clicked() {
                         top_act = Some(TopAct::Rename);
                     }
-                    if icon_button(ui, "\u{E74D}", "删除当前文件").clicked() {
+                    if icon_button(ui, "\u{E74D}", "删除（当前选中的文件或文件夹）").clicked() {
                         top_act = Some(TopAct::Delete);
                     }
                     ui.separator();
@@ -4017,8 +4149,15 @@ impl eframe::App for App {
                 }
             }
             Some(TopAct::Delete) => {
-                if let Some(d) = self.tabs.get(self.active) {
-                    self.confirm_delete = Some(d.path.clone());
+                // 按当前选中的对象删：树里选了文件夹就删文件夹，选了文件就删文件，
+                // 什么都没选才退回「当前标签页那个文件」。
+                let target = self
+                    .dir_menu_target
+                    .take()
+                    .or_else(|| self.selected_path_or_active())
+                    .or_else(|| self.tabs.get(self.active).map(|d| d.path.clone()));
+                if let Some(p) = target {
+                    self.ask_delete(p);
                 }
             }
             Some(TopAct::Map) => {
@@ -5022,6 +5161,7 @@ impl eframe::App for App {
                 // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
                 let git_marks = self.git.marks.clone();
                 let mut menu_new_dir: Option<std::path::PathBuf> = None;
+                let mut menu_delete: Option<std::path::PathBuf> = None;
                 // 刚建完目录：这一帧把树滚到选中那一行，否则它可能停在视野外，
                 // 用户点了「新建文件夹」却看不到结果。
                 let scroll_to_sel = self.tree_scroll_to_sel;
@@ -5291,10 +5431,21 @@ impl eframe::App for App {
                                         .map(|p| p.to_path_buf())
                                         .unwrap_or_else(|| root.clone())
                                 };
+                                // 删除针对的是这一行本身（文件或文件夹）
+                                let target_path = path.clone();
                                 tresp.context_menu(|ui| {
                                     if ui.button("新建文件夹").clicked() {
                                         menu_new_dir = Some(target_dir.clone());
                                         ui.close_menu();
+                                    }
+                                    let can_del = may_delete(&self.root_for_menu(), &target_path).is_ok();
+                                    let del = ui.add_enabled(can_del, egui::Button::new("删除"));
+                                    if del.clicked() {
+                                        menu_delete = Some(target_path.clone());
+                                        ui.close_menu();
+                                    }
+                                    if !can_del {
+                                        del.on_hover_text("项目根不能删");
                                     }
                                     if ui.button("复制路径").clicked() {
                                         ui.ctx().copy_text(rel.display().to_string());
@@ -5311,6 +5462,10 @@ impl eframe::App for App {
                 });
                 if scrolled {
                     self.tree_scroll_to_sel = false;
+                }
+                if let Some(p) = menu_delete {
+                    self.ask_delete(p);
+                    ctx.request_repaint();
                 }
                 if let Some(dir) = menu_new_dir {
                     self.open_new_dir_dialog(dir);
@@ -5995,29 +6150,38 @@ impl eframe::App for App {
             }
         }
 
-        // 删除确认
-        if let Some(path) = self.confirm_delete.clone() {
+        // 删除确认：写清删的是什么、是文件还是文件夹、里面几项
+        if let Some(ask) = self.confirm_delete.clone() {
             egui::Window::new("确认删除")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("要删除 {} 吗？这个操作不可撤销。", path.display()));
+                    let name = ask
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("(项目根)")
+                        .to_string();
+                    if ask.is_dir {
+                        ui.label(format!("要删除文件夹「{name}」吗？"));
+                        if ask.items > 0 {
+                            ui.label(format!("里面有 {} 项，会一起删掉。", ask.items));
+                        } else {
+                            ui.label("这是个空文件夹。");
+                        }
+                    } else {
+                        ui.label(format!("要删除文件「{name}」吗？"));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("会移进回收站，需要的话可以从那里找回。")
+                            .size(12.0)
+                            .weak(),
+                    );
                     ui.horizontal(|ui| {
                         if ui.button("删除").clicked() {
-                            match std::fs::remove_file(&path) {
-                                Ok(_) => {
-                                    if let Some(i) = self.tabs.iter().position(|d| d.path == path) {
-                                        self.tabs.remove(i);
-                                        if self.active >= self.tabs.len() && !self.tabs.is_empty() {
-                                            self.active = self.tabs.len() - 1;
-                                        }
-                                    }
-                                    self.refresh();
-                                    self.status = "已删除".into();
-                                }
-                                Err(e) => self.status = format!("删不掉：{e}"),
-                            }
+                            self.delete_now(&ask);
                             self.confirm_delete = None;
                         }
                         if ui.button("取消").clicked() {
@@ -6333,6 +6497,35 @@ mod tests {
             new_dir_target(&root, &outside, "x").is_err(),
             "父目录在项目外应当拒绝"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 项目根不许删，项目外也不许删。
+    #[test]
+    fn root_cannot_be_deleted() {
+        let base = tmpdir("delroot");
+        let root = base.join("proj");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        assert!(may_delete(&root, &root).is_err(), "项目根必须拒绝");
+        assert!(may_delete(&root, &root.join("sub")).is_ok(), "子目录应当允许");
+        let outside = base.join("out");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(may_delete(&root, &outside).is_err(), "项目外必须拒绝");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 非空目录的条目数要数对：空的是 0，两个文件是 2，再建个子目录是 3。
+    #[test]
+    fn dir_item_count_is_right() {
+        let base = tmpdir("delcount");
+        let d = base.join("d");
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(dir_item_count(&d), 0, "空目录应当是 0");
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        std::fs::write(d.join("b.txt"), "b").unwrap();
+        assert_eq!(dir_item_count(&d), 2, "两个文件应当是 2");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        assert_eq!(dir_item_count(&d), 3, "再加一个子目录应当是 3");
         let _ = std::fs::remove_dir_all(&base);
     }
 
