@@ -3485,6 +3485,28 @@ impl eframe::App for App {
             self.bottom = Some(BottomView::Problems);
             self.status = "布局：全开（文件栏 + AI + 问题）".into();
         }
+        // Ctrl+Home / Ctrl+End：egui 的 TextEdit 只处理方向键、退格、删除、回车、Tab、撤销，
+        // **不认 Home/End/PageUp/PageDown**（见 egui-0.29 text_edit/builder.rs 的按键表）。
+        // 所以在大文件里按 Ctrl+End 什么都不会发生，看起来就像「文件被截断」——数据其实全在。
+        // 这里自己接上这两下，并且只在编辑器有焦点时接管，免得抢文件树的 Home/End。
+        let editor_focused = self
+            .editor_id
+            .map(|id| ctx.memory(|m| m.has_focus(id)))
+            .unwrap_or(false);
+        if editor_focused && mods && ctx.input(|i| i.key_pressed(egui::Key::End)) {
+            if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get(self.active)) {
+                set_caret(ctx, id, d.text.chars().count());
+                ctx.memory_mut(|m| m.request_focus(id));
+                self.status = format!("到文件末尾（第 {} 行）", d.text.lines().count());
+            }
+        }
+        if editor_focused && mods && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            if let Some(id) = self.editor_id {
+                set_caret(ctx, id, 0);
+                ctx.memory_mut(|m| m.request_focus(id));
+                self.status = "到文件开头（第 1 行）".into();
+            }
+        }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::P)) {
             self.quick_open = true;
             self.quick_query.clear();
@@ -5909,6 +5931,69 @@ mod tests {
             text.lines().count(),
             skeleton,
             full,
+        );
+        std::fs::write(&out, &report).unwrap();
+        println!("{report}");
+    }
+
+    /// 截断排查：一份文件从磁盘到画出来，每一层各有多少行。只有设了 BIHE_TRUNC_REPORT 才跑。
+    ///
+    /// 量四层：磁盘行数、Doc::load 读进内存的行数、交给编辑器排版的文本行数、
+    /// 排版结果（galley）的行数。四层里哪一层先变少，断点就在那一层。
+    #[test]
+    fn truncation_layers() {
+        let Ok(out) = std::env::var("BIHE_TRUNC_REPORT") else { return };
+        let file = std::env::var("BIHE_TRUNC_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(r"C:\Users\xiaoa\DeepSeek Bot\tmp\bihe-bigtest\big-file.rs")
+            });
+        assert!(file.exists(), "文件不在：{}", file.display());
+
+        let disk_bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let disk_text = std::fs::read_to_string(&file).unwrap();
+        let disk_lines = disk_text.lines().count();
+        let disk_chars = disk_text.chars().count();
+
+        // 第二层：应用真正用的那条路
+        let doc = Doc::load(file.clone()).expect("Doc::load 返回 None");
+        let mem_lines = doc.text.lines().count();
+        let mem_chars = doc.text.chars().count();
+        let tail_mem: String = doc.text.lines().last().unwrap_or("").to_string();
+
+        // 第三、四层：交给编辑器排版，排出来多少行
+        let ctx = egui::Context::default();
+        let mut rows = 0usize;
+        let mut galley_h = 0.0f32;
+        let mut text_y = 0.0f32;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_ui| {
+                let job = code_job(&doc.text, Some(file.as_path()), true, 11.0, false, f32::INFINITY);
+                let g = ctx.fonts(|f| f.layout_job(job));
+                rows = g.rows.len();
+                galley_h = g.size().y;
+                text_y = g.rect.height();
+            });
+        });
+
+        let report = format!(
+            "文件: {}\n\n| 层 | 行数 | 字符数 | 字节 |\n|---|---|---|---|\n\
+             | 磁盘 | {} | {} | {} |\n\
+             | Doc::load 读进内存 | {} | {} | {} |\n\
+             | 排版结果 galley 行 | {} | - | - |\n\n\
+             内存里最后一行：{}\n\
+             galley 高 {:.1} px，内容矩形高 {:.1} px\n",
+            file.display(),
+            disk_lines,
+            disk_chars,
+            disk_bytes,
+            mem_lines,
+            mem_chars,
+            doc.text.len(),
+            rows,
+            tail_mem,
+            galley_h,
+            text_y,
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
