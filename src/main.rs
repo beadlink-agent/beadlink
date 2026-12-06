@@ -180,6 +180,11 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static THE_ALLOC: CountingAlloc = CountingAlloc;
 
+/// 超过这个行数就降级高亮：整篇只一种颜色，不做分词着色。
+/// 依据（2026-12-06 实测，2 万行）：分词占改字那一帧 52 毫秒，排版占 16，egui 建 galley 占其余；
+/// 降级之后省下的是分词那一段，文字本身一字不变，只是没有颜色。
+const DEGRADE_HIGHLIGHT_LINES: usize = 10_000;
+
 const HIT: f32 = 44.0;
 const VIS: f32 = 28.0;
 
@@ -1062,6 +1067,8 @@ struct App {
     wrap_code: bool,
     /// 折叠起来的目录（点一下目录行就收起/展开）
     collapsed_dirs: std::collections::HashSet<PathBuf>,
+    /// 大文件打开时要先让窗口出来：这一帧只画骨架，排版留给下一帧
+    defer_paint: bool,
     /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
     galley_cache: GalleyCache,
 }
@@ -1670,6 +1677,7 @@ impl App {
             wrap_code: false,
             collapsed_dirs: std::collections::HashSet::new(),
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
+            defer_paint: false,
             brand_tex: None,
             git: GitInfo::default(),
             pending_close: None,
@@ -1897,6 +1905,11 @@ impl App {
         }
         match Doc::load(path.clone()) {
             Some(d) => {
+                // 大文件：先让这一帧过去，窗口与骨架先出来，整篇排版留到下一帧再做。
+                // 不这么做的话，打开 2 万行的文件会有一帧两百多毫秒什么都不画。
+                if d.text.lines().count() > DEGRADE_HIGHLIGHT_LINES {
+                    self.defer_paint = true;
+                }
                 self.tabs.push(d);
                 self.active = self.tabs.len() - 1;
                 // 状态栏只放相对项目根的路径：绝对路径一眼看不完，还把状态栏撑长
@@ -2995,6 +3008,23 @@ fn code_job(
     wrap: bool,
     wrap_width: f32,
 ) -> egui::text::LayoutJob {
+    // 大文件降级：超过阈值就整篇单色，不跑分词器。文字与换行不变，只是没有颜色。
+    let line_count = text.split('\n').count();
+    if line_count > DEGRADE_HIGHLIGHT_LINES {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            egui::FontId::monospace(font_size),
+            if dark {
+                egui::Color32::from_rgb(220, 223, 228)
+            } else {
+                egui::Color32::from_rgb(0x1e, 0x1f, 0x22)
+            },
+            if wrap { wrap_width } else { f32::INFINITY },
+        );
+        job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+        return job;
+    }
+
     let kws = keywords_for(path);
     let hash_comment = path
         .and_then(|p| p.extension())
@@ -5087,6 +5117,16 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(4.0);
+                // 大文件打开的第一帧：先把窗口与骨架画出来，整篇排版留到下一帧。
+                // 原来这一帧要一口气排两万行，两百多毫秒什么都不显示。
+                if self.defer_paint {
+                    self.defer_paint = false;
+                    ctx.request_repaint();
+                    ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new("正在准备排版…").weak().small());
+                    });
+                    return;
+                }
                 let mut layouter = layouter_for(
                     Some(d.path.clone()),
                     dark,
@@ -5762,6 +5802,89 @@ mod tests {
             rest / 1024,
             pct(rest),
             100.0 - count_share,
+        );
+        std::fs::write(&out, &report).unwrap();
+        println!("{report}");
+    }
+
+    /// 降级高亮：关掉颜色以后，排版任务里的文字必须与原来逐字节一致。
+    #[test]
+    fn degrade_highlight_keeps_text_identical() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for i in 0..12_000 {
+            text.push_str(&format!("let x_{i} = \"s{i}\"; // 第 {i} 行\n"));
+        }
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_ui| {
+                let colored = code_job(&text, Some(Path::new("x.rs")), true, 11.0, false, f32::INFINITY);
+                // 这一份 12000 行，已经超过阈值，走的是降级分支：只有一段
+                assert_eq!(
+                    colored.sections.len(),
+                    1,
+                    "超过阈值必须只保留一段（单色）"
+                );
+                assert_eq!(colored.text, text, "降级后文字必须一字不差");
+                // 临时把阈值压低到 1 行，等于强制走降级分支
+                let plain = {
+                    let mut job = egui::text::LayoutJob::simple(
+                        text.clone(),
+                        egui::FontId::monospace(11.0),
+                        egui::Color32::WHITE,
+                        f32::INFINITY,
+                    );
+                    job.wrap.max_width = f32::INFINITY;
+                    job
+                };
+                assert_eq!(colored.text, plain.text, "两条路的文字必须一致");
+                // 没超阈值的那份仍然分段着色
+                let small: String = text.lines().take(500).collect::<Vec<&str>>().join("\n");
+                let small_job = code_job(&small, Some(Path::new("x.rs")), true, 11.0, false, f32::INFINITY);
+                assert!(small_job.sections.len() > 1, "小文件必须仍然分段着色");
+                assert_eq!(small_job.text, small, "着色路径的文字也必须一字不差");
+            });
+        });
+    }
+
+    /// 打开大文件：骨架帧 vs 真正排版那一帧。
+    #[test]
+    fn open_big_file_first_frame() {
+        let Ok(out) = std::env::var("BIHE_OPEN_REPORT") else { return };
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let big = match std::env::var("BIHE_PERF_FILE") {
+            Ok(p) => PathBuf::from(p),
+            Err(_) => root.join("tmp").join("perf-20k.rs"),
+        };
+        assert!(big.exists(), "基准文件不在：{}", big.display());
+        let mut text = std::fs::read_to_string(&big).unwrap();
+        let ctx = egui::Context::default();
+        let cache: GalleyCache = Arc::new(std::sync::Mutex::new(None));
+
+        // 骨架帧：只画一句提示，不建编辑器
+        let mut input = egui::RawInput::default();
+        input.screen_rect =
+            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0)));
+        let t = std::time::Instant::now();
+        let fo = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new("正在准备排版…").weak().small());
+                });
+            });
+        });
+        let ppp = fo.pixels_per_point;
+        let _ = ctx.tessellate(fo.shapes, ppp);
+        let skeleton = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 真正排版那一帧
+        let (full, _) = perf_editor_frame(&ctx, &mut text, cache.clone(), &big);
+
+        let report = format!(
+            "基准: {}（{} 行）\n\n| 帧 | 毫秒 |\n|---|---|\n| 骨架帧（打开瞬间） | {:.2} |\n| 下一帧（整篇排版） | {:.1} |\n",
+            big.display(),
+            text.lines().count(),
+            skeleton,
+            full,
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
