@@ -2803,6 +2803,115 @@ fn galley_key(text: &str, dark: bool, font_size: f32, wrap: bool, wrap_width: f3
     h.finish()
 }
 
+
+/// 把整段文本切成带颜色的排版任务。抽出来是为了性能自检能直接量它：
+/// 打字时每个键都会让 galley 缓存失效（键里含整段文本的哈希），这一趟就是每键的真实开销。
+fn code_job(
+    text: &str,
+    path: Option<&Path>,
+    dark: bool,
+    font_size: f32,
+    wrap: bool,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let kws = keywords_for(path);
+    let hash_comment = path
+        .and_then(|p| p.extension())
+        .and_then(|s| s.to_str())
+        .map(|e| matches!(e.to_lowercase().as_str(), "py" | "ps1" | "psm1" | "sh"))
+        .unwrap_or(false);
+
+    let font = egui::FontId::monospace(font_size);
+    let (color_def, color_kw, color_str, color_num, color_com) = if dark {
+        (
+            egui::Color32::from_rgb(220, 223, 228),
+            egui::Color32::from_rgb(199, 146, 234),
+            egui::Color32::from_rgb(152, 195, 121),
+            egui::Color32::from_rgb(209, 154, 102),
+            egui::Color32::from_rgb(127, 138, 153),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(0x1e, 0x1f, 0x22),
+            egui::Color32::from_rgb(0x8b, 0x2a, 0xc9),
+            egui::Color32::from_rgb(0x22, 0x7a, 0x33),
+            egui::Color32::from_rgb(0xb3, 0x50, 0x00),
+            egui::Color32::from_rgb(0x74, 0x7a, 0x84),
+        )
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |c: egui::Color32| egui::TextFormat {
+        font_id: font.clone(),
+        color: c,
+        ..Default::default()
+    };
+
+    let total_lines = text.split('\n').count();
+    for (li, line) in text.split('\n').enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            let is_comment = (hash_comment && ch == '#')
+                || (!hash_comment && ch == '/' && chars.get(i + 1) == Some(&'/'));
+            if is_comment {
+                job.append(&chars[i..].iter().collect::<String>(), 0.0, fmt(color_com));
+                break;
+            }
+            if ch == '"' || ch == '\'' || ch == '`' {
+                let quote = ch;
+                let mut j = i + 1;
+                while j < chars.len() {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == quote {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                job.append(&chars[i..j.min(chars.len())].iter().collect::<String>(), 0.0, fmt(color_str));
+                i = j;
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                let mut j = i;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_')
+                {
+                    j += 1;
+                }
+                job.append(&chars[i..j].iter().collect::<String>(), 0.0, fmt(color_num));
+                i = j;
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' {
+                let mut j = i;
+                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let w: String = chars[i..j].iter().collect();
+                let c = if kws.contains(&w.as_str()) { color_kw } else { color_def };
+                job.append(&w, 0.0, fmt(c));
+                i = j;
+                continue;
+            }
+            job.append(&ch.to_string(), 0.0, fmt(color_def));
+            i += 1;
+        }
+        if li + 1 < total_lines {
+            job.append("\n", 0.0, fmt(color_def));
+        }
+    }
+    // 不折行时长行横向滚动：视觉行与逻辑行一一对应，左边行号才准。
+    // 折行交给使用者自己开——开了以后行号仍按逻辑行算，长行折出来的续行没有编号。
+    job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+    job
+}
+
 fn layouter_for(
     path: Option<PathBuf>,
     dark: bool,
@@ -2820,103 +2929,7 @@ fn layouter_for(
                 }
             }
         }
-        let kws = keywords_for(path.as_deref());
-        let hash_comment = path
-            .as_deref()
-            .and_then(|p| p.extension())
-            .and_then(|s| s.to_str())
-            .map(|e| matches!(e.to_lowercase().as_str(), "py" | "ps1" | "psm1" | "sh"))
-            .unwrap_or(false);
-
-        let font = egui::FontId::monospace(font_size);
-        let (color_def, color_kw, color_str, color_num, color_com) = if dark {
-            (
-                egui::Color32::from_rgb(220, 223, 228),
-                egui::Color32::from_rgb(199, 146, 234),
-                egui::Color32::from_rgb(152, 195, 121),
-                egui::Color32::from_rgb(209, 154, 102),
-                egui::Color32::from_rgb(127, 138, 153),
-            )
-        } else {
-            (
-                egui::Color32::from_rgb(0x1e, 0x1f, 0x22),
-                egui::Color32::from_rgb(0x8b, 0x2a, 0xc9),
-                egui::Color32::from_rgb(0x22, 0x7a, 0x33),
-                egui::Color32::from_rgb(0xb3, 0x50, 0x00),
-                egui::Color32::from_rgb(0x74, 0x7a, 0x84),
-            )
-        };
-
-        let mut job = egui::text::LayoutJob::default();
-        let fmt = |c: egui::Color32| egui::TextFormat {
-            font_id: font.clone(),
-            color: c,
-            ..Default::default()
-        };
-
-        let total_lines = text.split('\n').count();
-        for (li, line) in text.split('\n').enumerate() {
-            let chars: Vec<char> = line.chars().collect();
-            let mut i = 0usize;
-            while i < chars.len() {
-                let ch = chars[i];
-                let is_comment = (hash_comment && ch == '#')
-                    || (!hash_comment && ch == '/' && chars.get(i + 1) == Some(&'/'));
-                if is_comment {
-                    job.append(&chars[i..].iter().collect::<String>(), 0.0, fmt(color_com));
-                    break;
-                }
-                if ch == '"' || ch == '\'' || ch == '`' {
-                    let quote = ch;
-                    let mut j = i + 1;
-                    while j < chars.len() {
-                        if chars[j] == '\\' {
-                            j += 2;
-                            continue;
-                        }
-                        if chars[j] == quote {
-                            j += 1;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    job.append(&chars[i..j.min(chars.len())].iter().collect::<String>(), 0.0, fmt(color_str));
-                    i = j;
-                    continue;
-                }
-                if ch.is_ascii_digit() {
-                    let mut j = i;
-                    while j < chars.len()
-                        && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_')
-                    {
-                        j += 1;
-                    }
-                    job.append(&chars[i..j].iter().collect::<String>(), 0.0, fmt(color_num));
-                    i = j;
-                    continue;
-                }
-                if ch.is_alphabetic() || ch == '_' {
-                    let mut j = i;
-                    while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
-                        j += 1;
-                    }
-                    let w: String = chars[i..j].iter().collect();
-                    let c = if kws.contains(&w.as_str()) { color_kw } else { color_def };
-                    job.append(&w, 0.0, fmt(c));
-                    i = j;
-                    continue;
-                }
-                job.append(&ch.to_string(), 0.0, fmt(color_def));
-                i += 1;
-            }
-            if li + 1 < total_lines {
-                job.append("\n", 0.0, fmt(color_def));
-            }
-        }
-        // 不折行时长行横向滚动：视觉行与逻辑行一一对应，左边行号才准。
-        // 折行交给使用者自己开——开了以后行号仍按逻辑行算，长行折出来的续行没有编号。
-        job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
-        let g = ui.fonts(|f| f.layout_job(job));
+        let g = ui.fonts(|f| f.layout_job(code_job(text, path.as_deref(), dark, font_size, wrap, wrap_width)));
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((key, g.clone()));
         }
@@ -5451,6 +5464,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    fn pct(v: &[f64], q: f64) -> f64 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let i = ((s.len() - 1) as f64 * q).round() as usize;
+        s[i.min(s.len() - 1)]
+    }
+
+    /// 长文件性能自检：只有设了 BIHE_PERF_REPORT 才跑，平时不参与 cargo test。
+    ///
+    /// 为什么放在测试里、而不是做成界面里的一键自检：这台机器上没法给 egui 窗口投递
+    /// 真实的点击与按键，而另起一个窗口会抢走他正开着的那个璧合的焦点。这里用无窗口的
+    /// egui 上下文跑**同一套** code_job / layout_job / line_of_char，量到的是每帧真正在
+    /// 算的那几项。它不是端到端的界面延迟，报告里必须写明这一点。
+    #[test]
+    fn perf_long_file() {
+        let Ok(out) = std::env::var("BIHE_PERF_REPORT") else { return };
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let big = match std::env::var("BIHE_PERF_FILE") {
+            Ok(p) => PathBuf::from(p),
+            Err(_) => root.join("tmp").join("perf-20k.rs"),
+        };
+        assert!(big.exists(), "基准文件不在：{}", big.display());
+
+        // 一、打开：与 App::open 同一条路——读盘拿全文，再算一次内容哈希
+        let t = std::time::Instant::now();
+        let text = std::fs::read_to_string(&big).unwrap();
+        let read_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let _ = file_hash(&big);
+        let hash_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let open_ms = read_ms + hash_ms;
+
+        // 二、每帧与每次按键的两项固定开销，都在一个真实 pass 里量
+        let ctx = egui::Context::default();
+        let mut layout_ms: Vec<f64> = Vec::new();
+        let mut gutter_ms: Vec<f64> = Vec::new();
+        let mut key_ms: Vec<f64> = Vec::new();
+        let mut rows = 0usize;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_ui| {
+                for _ in 0..3 {
+                    let t = std::time::Instant::now();
+                    let job =
+                        code_job(&text, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                    let g = ctx.fonts(|f| f.layout_job(job));
+                    layout_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    rows = g.rows.len();
+                    // 现行做法：行号槽对 galley 的每个 row 调一次 line_of_char，而这个函数
+                    // 是从头扫到第 idx 个字符的，所以整趟是 O(行数 × 文本长度)。
+                    let t = std::time::Instant::now();
+                    let mut idx = 0usize;
+                    let mut acc = 0usize;
+                    for row in g.rows.iter() {
+                        idx += row.glyphs.len() + usize::from(row.ends_with_newline);
+                        acc += line_of_char(&text, idx);
+                    }
+                    gutter_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    std::hint::black_box(acc);
+                }
+                for _ in 0..20 {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(galley_key(&text, true, 11.0, false, f32::INFINITY));
+                    key_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+            });
+        });
+
+        // 三、打字：键一变，galley 缓存就失效（键里含整段文本的哈希），每键重排一次全文。
+        // 这里在文件末尾追加一百个字，逐次量「改完到排版算完」。
+        let mut type_ms: Vec<f64> = Vec::new();
+        let mut typed = text.clone();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_ui| {
+                for _ in 0..100 {
+                    typed.push('x');
+                    let t = std::time::Instant::now();
+                    let job =
+                        code_job(&typed, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                    let g = ctx.fonts(|f| f.layout_job(job));
+                    std::hint::black_box(g);
+                    type_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+            });
+        });
+
+        // 四、文件树：每帧重建的两步（扫描 + 组行）
+        let t = std::time::Instant::now();
+        let mut files: Vec<PathBuf> = Vec::new();
+        walk(&root, &mut files);
+        let walk_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let tree_rows = build_tree_rows(
+            &root,
+            &files,
+            &std::collections::HashSet::new(),
+        );
+        let rows_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        let report = format!(
+            "基准文件: {}\n字节: {}\n行数: {}\n排版行(galley rows): {}\n\n\
+             一、打开耗时: {:.2} ms（读盘 {:.2} + 内容哈希 {:.2}）\n\
+             二、一次全文排版（每次按键都要走一遍）: p50 {:.2} / p95 {:.2} / max {:.2} ms\n\
+             　  每帧行号槽遍历 line_of_char: p50 {:.2} / max {:.2} ms（{} 行）\n\
+             　  每帧 galley_key 整文哈希: p50 {:.3} ms\n\
+             　  以上两项是**每帧固定开销**（滚动时也跑），这一帧的下限约 {:.1} ms\n\
+             三、末尾连打 100 字，每次「改字到排版完成」: p50 {:.2} / p95 {:.2} / max {:.2} ms\n\
+             四、文件树: 扫描 {:.2} ms，组行 {:.2} ms（{} 条，{} 个文件）\n",
+            big.display(),
+            std::fs::metadata(&big).map(|m| m.len()).unwrap_or(0),
+            text.lines().count(),
+            rows,
+            open_ms,
+            read_ms,
+            hash_ms,
+            pct(&layout_ms, 0.5),
+            pct(&layout_ms, 0.95),
+            pct(&layout_ms, 1.0),
+            pct(&gutter_ms, 0.5),
+            pct(&gutter_ms, 1.0),
+            rows,
+            pct(&key_ms, 0.5),
+            pct(&gutter_ms, 0.5) + pct(&key_ms, 0.5),
+            pct(&type_ms, 0.5),
+            pct(&type_ms, 0.95),
+            pct(&type_ms, 1.0),
+            walk_ms,
+            rows_ms,
+            tree_rows.len(),
+            files.len(),
+        );
+        std::fs::write(&out, &report).unwrap();
+        println!("{report}");
     }
 
     #[test]
