@@ -1282,6 +1282,37 @@ fn slice_lines_for_copy(text: &str, from: usize, to: usize) -> String {
 }
 
 /// 字符下标 → 行号（1 起）。选区两端落在同一行时，取这一行。
+
+/// 每帧行号槽要画的行：只返回看得见的那些，并算出它们属于文档第几行。
+///
+/// 为什么不用 line_of_char：那个函数是从文本开头一格一格数到目标位置，
+/// 对 galley 的每一行都调一次就是 O(行数 × 文本长度)——2 万行实测单帧 5.8 秒。
+/// galley 的 rows 是按文本顺序排的，并且每一行自己记着「末尾是不是换行」，
+/// 顺着累加就是行号：O(行数)，与文本长度无关；看不见的行连碰都不碰。
+fn visible_gutter_rows(
+    galley: &egui::Galley,
+    galley_pos_y: f32,
+    clip: egui::Rect,
+    gutter_left: f32,
+    gutter_w: f32,
+) -> Vec<(usize, f32, f32)> {
+    let mut out: Vec<(usize, f32, f32)> = Vec::new();
+    let mut line = 1usize;
+    for row in &galley.rows {
+        let top = galley_pos_y + row.rect.top();
+        let h = row.rect.height();
+        if clip.intersects(egui::Rect::from_min_size(
+            egui::pos2(gutter_left, top),
+            egui::vec2(gutter_w, h),
+        )) {
+            out.push((line, top, h));
+        }
+        if row.ends_with_newline {
+            line += 1;
+        }
+    }
+    out
+}
 fn line_of_char(text: &str, idx: usize) -> usize {
     let mut line = 1;
     for (n, c) in text.chars().enumerate() {
@@ -4974,23 +5005,21 @@ impl eframe::App for App {
                         };
                         let orange = egui::Color32::from_rgb(0xd9, 0x8a, 0x3d);
                         let num_font = egui::FontId::monospace(font_size);
-                        let mut row_hits: Vec<(usize, f32, f32)> = Vec::new();
-                        let mut idx = 0usize;
-                        let mut prev_line = 0usize;
+                        // 先挑出看得见的行、算出它们属于第几行，再只画这几行。
+                        // 行号顺着 galley 的行顺序累加（行末尾有没有换行，galley 自己记着），
+                        // 不再每行从文本头部数一遍——那是 O(行数 × 文本长度)，2 万行单帧要几秒。
                         let clip = ui.clip_rect();
-                        for row in output.galley.rows.iter() {
-                            let start_idx = idx;
-                            idx += row.glyphs.len() + usize::from(row.ends_with_newline);
-                            let doc_line = line_of_char(&d.text, start_idx);
-                            let top = output.galley_pos.y + row.rect.top();
-                            let h = row.rect.height();
-                            row_hits.push((doc_line, top, h));
-                            // 只画看得见的那几行：几千行的文件不该每帧画几千个数字
-                            let visible = clip.intersects(egui::Rect::from_min_size(
-                                egui::pos2(gutter_left, top),
-                                egui::vec2(gutter_w, h),
-                            ));
-                            if visible && marked.contains(&doc_line) {
+                        let row_hits = visible_gutter_rows(
+                            &output.galley,
+                            output.galley_pos.y,
+                            clip,
+                            gutter_left,
+                            gutter_w,
+                        );
+                        let mut prev_line = 0usize;
+                        for (doc_line, top, h) in &row_hits {
+                            let (doc_line, top, h) = (*doc_line, *top, *h);
+                            if marked.contains(&doc_line) {
                                 painter.rect_filled(
                                     egui::Rect::from_min_size(
                                         egui::pos2(gutter_left, top),
@@ -5018,7 +5047,7 @@ impl eframe::App for App {
                                     orange.gamma_multiply(0.9),
                                 );
                             }
-                            if visible && doc_line != prev_line {
+                            if doc_line != prev_line {
                                 painter.text(
                                     egui::pos2(gutter_left + gutter_w - 4.0, top + h / 2.0),
                                     egui::Align2::RIGHT_CENTER,
@@ -5030,8 +5059,6 @@ impl eframe::App for App {
                                         num_color
                                     },
                                 );
-                            }
-                            if doc_line != prev_line {
                                 prev_line = doc_line;
                             }
                         }
@@ -5466,6 +5493,38 @@ mod tests {
         p
     }
 
+    /// 行号必须与「按文本数换行」逐个对得上：折行时续行不许重复编号、
+    /// 空行要占号、末行不能多算一行。这条测试是行号槽改动的护栏——
+    /// 只看毫秒数看不出画错了。
+    #[test]
+    fn gutter_line_numbers_match_text() {
+        let ctx = egui::Context::default();
+        let text = "alpha\nbeta\n\ngamma 这一行很长很长很长很长很长很长很长很长很长很长很长很长\ndelta\nomega";
+        for wrap in [false, true] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    let job = code_job(text, Some(Path::new("x.rs")), true, 11.0, wrap, 80.0);
+                    let g = ctx.fonts(|f| f.layout_job(job));
+                    let everything = egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(100_000.0, 100_000.0),
+                    );
+                    let rows = visible_gutter_rows(&g, 0.0, everything, 0.0, 21.0);
+                    // 旧算法（从文本头部数）算出来的期望值
+                    let mut idx = 0usize;
+                    let mut expect: Vec<usize> = Vec::new();
+                    for row in g.rows.iter() {
+                        expect.push(line_of_char(text, idx));
+                        idx += row.glyphs.len() + usize::from(row.ends_with_newline);
+                    }
+                    let got: Vec<usize> = rows.iter().map(|r| r.0).collect();
+                    assert_eq!(got, expect, "wrap={wrap} 行号对不上");
+                    assert!(got.windows(2).all(|w| w[0] <= w[1]), "行号必须单调不减");
+                });
+            });
+        }
+    }
+
     fn pct(v: &[f64], q: f64) -> f64 {
         if v.is_empty() {
             return 0.0;
@@ -5478,10 +5537,12 @@ mod tests {
 
     /// 长文件性能自检：只有设了 BIHE_PERF_REPORT 才跑，平时不参与 cargo test。
     ///
-    /// 为什么放在测试里、而不是做成界面里的一键自检：这台机器上没法给 egui 窗口投递
-    /// 真实的点击与按键，而另起一个窗口会抢走他正开着的那个璧合的焦点。这里用无窗口的
-    /// egui 上下文跑**同一套** code_job / layout_job / line_of_char，量到的是每帧真正在
-    /// 算的那几项。它不是端到端的界面延迟，报告里必须写明这一点。
+    /// 为什么放在测试里而不是界面里：这台机器上没法给 egui 窗口投递真实点击与按键，
+    /// 另起窗口还会抢走他正开着那个璧合的焦点。这里用无窗口的 egui 上下文跑**同一套**
+    /// code_job / layout_job / visible_gutter_rows，量的是每帧真正在算的那几项。
+    /// 它不是端到端界面延迟，报告里必须写明。
+    ///
+    /// 三种行数各量一遍（20000 / 5000 / 500），同一份基准文本切出来，别换文件。
     #[test]
     fn perf_long_file() {
         let Ok(out) = std::env::var("BIHE_PERF_REPORT") else { return };
@@ -5494,110 +5555,117 @@ mod tests {
 
         // 一、打开：与 App::open 同一条路——读盘拿全文，再算一次内容哈希
         let t = std::time::Instant::now();
-        let text = std::fs::read_to_string(&big).unwrap();
+        let full = std::fs::read_to_string(&big).unwrap();
         let read_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = std::time::Instant::now();
         let _ = file_hash(&big);
         let hash_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let open_ms = read_ms + hash_ms;
+        let all_lines: Vec<&str> = full.lines().collect();
 
-        // 二、每帧与每次按键的两项固定开销，都在一个真实 pass 里量
         let ctx = egui::Context::default();
-        let mut layout_ms: Vec<f64> = Vec::new();
-        let mut gutter_ms: Vec<f64> = Vec::new();
-        let mut key_ms: Vec<f64> = Vec::new();
-        let mut rows = 0usize;
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |_ui| {
-                for _ in 0..3 {
-                    let t = std::time::Instant::now();
-                    let job =
-                        code_job(&text, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
-                    let g = ctx.fonts(|f| f.layout_job(job));
-                    layout_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                    rows = g.rows.len();
-                    // 现行做法：行号槽对 galley 的每个 row 调一次 line_of_char，而这个函数
-                    // 是从头扫到第 idx 个字符的，所以整趟是 O(行数 × 文本长度)。
-                    let t = std::time::Instant::now();
-                    let mut idx = 0usize;
-                    let mut acc = 0usize;
-                    for row in g.rows.iter() {
-                        idx += row.glyphs.len() + usize::from(row.ends_with_newline);
-                        acc += line_of_char(&text, idx);
+        let mut table = String::new();
+        let mut rows_seen = 0usize;
+
+        for n in [20000usize, 5000usize, 500usize] {
+            let text = all_lines
+                .iter()
+                .take(n)
+                .copied()
+                .collect::<Vec<&str>>()
+                .join("\n");
+            let mut layout_ms: Vec<f64> = Vec::new();
+            let mut old_ms: Vec<f64> = Vec::new();
+            let mut new_top: Vec<f64> = Vec::new();
+            let mut new_mid: Vec<f64> = Vec::new();
+            let mut type_ms: Vec<f64> = Vec::new();
+            let mut visible = 0usize;
+
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    // 排版：每次按键都要走这一遍（缓存键含整段文本，键一变就全量重排）
+                    let mut galley = None;
+                    for _ in 0..3 {
+                        let t = std::time::Instant::now();
+                        let job = code_job(&text, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                        let g = ctx.fonts(|f| f.layout_job(job));
+                        layout_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        galley = Some(g);
                     }
-                    gutter_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                    std::hint::black_box(acc);
-                }
-                for _ in 0..20 {
-                    let t = std::time::Instant::now();
-                    std::hint::black_box(galley_key(&text, true, 11.0, false, f32::INFINITY));
-                    key_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                }
-            });
-        });
+                    let g = galley.unwrap();
+                    rows_seen = g.rows.len();
+                    let top_clip = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 700.0));
+                    let mid_clip = egui::Rect::from_min_size(
+                        egui::pos2(0.0, g.size().y * 0.5),
+                        egui::vec2(800.0, 700.0),
+                    );
 
-        // 三、打字：键一变，galley 缓存就失效（键里含整段文本的哈希），每键重排一次全文。
-        // 这里在文件末尾追加一百个字，逐次量「改完到排版算完」。
-        let mut type_ms: Vec<f64> = Vec::new();
-        let mut typed = text.clone();
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |_ui| {
-                for _ in 0..100 {
-                    typed.push('x');
-                    let t = std::time::Instant::now();
-                    let job =
-                        code_job(&typed, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
-                    let g = ctx.fonts(|f| f.layout_job(job));
-                    std::hint::black_box(g);
-                    type_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-                }
-            });
-        });
+                    // 改前的做法（参考实现，只留在测试里当对照）：每行从文本头部数一遍
+                    let rounds = if n >= 20000 { 1 } else { 3 };
+                    for _ in 0..rounds {
+                        let t = std::time::Instant::now();
+                        let mut idx = 0usize;
+                        let mut acc = 0usize;
+                        for row in g.rows.iter() {
+                            idx += row.glyphs.len() + usize::from(row.ends_with_newline);
+                            acc += line_of_char(&text, idx);
+                        }
+                        old_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        std::hint::black_box(acc);
+                    }
 
-        // 四、文件树：每帧重建的两步（扫描 + 组行）
-        let t = std::time::Instant::now();
-        let mut files: Vec<PathBuf> = Vec::new();
-        walk(&root, &mut files);
-        let walk_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let t = std::time::Instant::now();
-        let tree_rows = build_tree_rows(
-            &root,
-            &files,
-            &std::collections::HashSet::new(),
-        );
-        let rows_ms = t.elapsed().as_secs_f64() * 1000.0;
+                    for _ in 0..rounds {
+                        let t = std::time::Instant::now();
+                        let r = visible_gutter_rows(&g, 0.0, top_clip, 0.0, 21.0);
+                        new_top.push(t.elapsed().as_secs_f64() * 1000.0);
+                        visible = r.len();
+                    }
+                    for _ in 0..rounds {
+                        let t = std::time::Instant::now();
+                        let r = visible_gutter_rows(&g, 0.0, mid_clip, 0.0, 21.0);
+                        new_mid.push(t.elapsed().as_secs_f64() * 1000.0);
+                        std::hint::black_box(r.len());
+                    }
+                });
+            });
+
+            // 打字：末尾连续打一百个字，每次量「改完到排版算完」
+            let mut typed = text.clone();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    for _ in 0..100 {
+                        typed.push('x');
+                        let t = std::time::Instant::now();
+                        let job = code_job(&typed, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                        let g = ctx.fonts(|f| f.layout_job(job));
+                        std::hint::black_box(g);
+                        type_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                });
+            });
+
+            table.push_str(&format!(
+                "| {} 行 | {} | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms | {:.2} ms |\n",
+                n,
+                rows_seen,
+                pct(&layout_ms, 0.5),
+                pct(&old_ms, 0.5),
+                pct(&new_top, 0.5),
+                pct(&new_mid, 0.5),
+                pct(&type_ms, 0.5),
+            ));
+            let _ = visible;
+        }
 
         let report = format!(
-            "基准文件: {}\n字节: {}\n行数: {}\n排版行(galley rows): {}\n\n\
-             一、打开耗时: {:.2} ms（读盘 {:.2} + 内容哈希 {:.2}）\n\
-             二、一次全文排版（每次按键都要走一遍）: p50 {:.2} / p95 {:.2} / max {:.2} ms\n\
-             　  每帧行号槽遍历 line_of_char: p50 {:.2} / max {:.2} ms（{} 行）\n\
-             　  每帧 galley_key 整文哈希: p50 {:.3} ms\n\
-             　  以上两项是**每帧固定开销**（滚动时也跑），这一帧的下限约 {:.1} ms\n\
-             三、末尾连打 100 字，每次「改字到排版完成」: p50 {:.2} / p95 {:.2} / max {:.2} ms\n\
-             四、文件树: 扫描 {:.2} ms，组行 {:.2} ms（{} 条，{} 个文件）\n",
+            "基准文件: {}\n字节: {}\n\n打开（读盘 {:.2} + 内容哈希 {:.2}）= {:.2} ms\n\n\
+             | 行数 | galley 行 | 全文排版 p50 | 行号槽 旧(参考) p50 | 行号槽 新(顶部) p50 | 行号槽 新(滚到中间) p50 | 按键 p50 |\n\
+             |---|---|---|---|---|---|---|\n{}",
             big.display(),
             std::fs::metadata(&big).map(|m| m.len()).unwrap_or(0),
-            text.lines().count(),
-            rows,
-            open_ms,
             read_ms,
             hash_ms,
-            pct(&layout_ms, 0.5),
-            pct(&layout_ms, 0.95),
-            pct(&layout_ms, 1.0),
-            pct(&gutter_ms, 0.5),
-            pct(&gutter_ms, 1.0),
-            rows,
-            pct(&key_ms, 0.5),
-            pct(&gutter_ms, 0.5) + pct(&key_ms, 0.5),
-            pct(&type_ms, 0.5),
-            pct(&type_ms, 0.95),
-            pct(&type_ms, 1.0),
-            walk_ms,
-            rows_ms,
-            tree_rows.len(),
-            files.len(),
+            read_ms + hash_ms,
+            table,
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
