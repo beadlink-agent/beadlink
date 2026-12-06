@@ -704,10 +704,10 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(path, format!("{info}\n"));
     }));
 
-    let root = argv
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // 没给目录就留空，交给 App::new 用「上次用过的目录」兜底。
+    // 以前这里用当前目录：双击 exe、从快捷方式起、在别的目录里起，会得到完全不同的根，
+    // 文件树看起来就像换了项目——同一个 exe 两次启动一个 83 个文件一个 5 个文件，就是这么来的。
+    let root = argv.get(1).map(PathBuf::from).unwrap_or_default();
     let open_file = argv.get(2).cloned();
 
     let options = eframe::NativeOptions {
@@ -1495,6 +1495,22 @@ fn line_of_char(text: &str, idx: usize) -> usize {
     line
 }
 
+/// 一个文件该把文件树切到哪：往上找最近的、带 `.git` 或 `Cargo.toml` 的目录；
+/// 找不到就用它所在的目录。打不开的文件（没有父目录）返回 None。
+///
+/// 为什么要这样：文件树的根一直是「启动参数或当前目录」，跟正在打开的文件毫无关系。
+/// 于是会出现「状态栏写着已打开 bihe-desktop\Cargo.toml，左边列的却是插件目录的 5 个文件」，
+/// 搜也搜不到、点也点不着。根必须跟着文件走。
+fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = file.parent()?;
+    for anc in dir.ancestors() {
+        if anc.join(".git").exists() || anc.join("Cargo.toml").exists() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    Some(dir.to_path_buf())
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
         let mut fonts = egui::FontDefinitions::default();
@@ -1624,6 +1640,13 @@ impl App {
         // 现在退回上次用过的目录，并在状态栏说清楚，别让人对着空文件栏猜。
         let mut root = root;
         let mut root_note: Option<String> = None;
+        if root.as_os_str().is_empty() {
+            root = if !saved_cfg.last_root.is_empty() {
+                PathBuf::from(&saved_cfg.last_root)
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            };
+        }
         if !root.is_dir() {
             let fallback = if !saved_cfg.last_root.is_empty() {
                 PathBuf::from(&saved_cfg.last_root)
@@ -1930,13 +1953,29 @@ impl App {
                 }
                 self.tabs.push(d);
                 self.active = self.tabs.len() - 1;
+                // 打开的文件不在文件树那个根里，就把树切到它所在的项目：
+                // 不切的话左边列的是别的目录，「文件 N 个」和正在看的文件对不上，
+                // 筛选框里也搜不到手里这个文件。
+                let mut switched: Option<std::path::PathBuf> = None;
+                if !path.starts_with(&self.root) {
+                    if let Some(new_root) = project_root_for(&path) {
+                        if new_root != self.root {
+                            self.root = new_root;
+                            self.refresh();
+                            switched = Some(self.root.clone());
+                        }
+                    }
+                }
                 // 状态栏只放相对项目根的路径：绝对路径一眼看不完，还把状态栏撑长
                 let shown = path
                     .strip_prefix(&self.root)
                     .unwrap_or(&path)
                     .display()
                     .to_string();
-                self.status = format!("已打开 {}", shown);
+                self.status = match switched {
+                    Some(r) => format!("已打开 {}；文件树跟着切到 {}", shown, r.display()),
+                    None => format!("已打开 {}", shown),
+                };
                 self.check = CheckResult::default();
             }
             None => self.status = "读不了这个文件".into(),
@@ -5934,6 +5973,36 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 打开别的目录里的文件时，文件树该切到哪：往上找 .git 或 Cargo.toml 的目录。
+    #[test]
+    fn project_root_follows_the_file() {
+        let base = tmpdir("rootfor");
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::write(proj.join("src").join("a.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(
+            project_root_for(&proj.join("src").join("a.rs")).unwrap(),
+            proj,
+            "有 .git 就认那个目录"
+        );
+
+        // 往上一层一层找的行为也要验：把文件放在没有标记的子目录里，
+        // 期望落在外面那个真项目根上（这里就是本仓库）。
+        let deep = base.join("no-marker").join("deeper");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("y.txt"), "y\n").unwrap();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            project_root_for(&deep.join("y.txt")).unwrap(),
+            repo,
+            "子目录没有标记时，往上找到带 Cargo.toml 的项目根"
+        );
+        // 注：「一路往上都没有标记」那一支没法在本机验——测试目录之外（例如 %TEMP%）
+        // 建目录会被拒绝访问，而这个环境里所有可写位置都在仓库底下。
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 截断排查：一份文件从磁盘到画出来，每一层各有多少行。只有设了 BIHE_TRUNC_REPORT 才跑。
