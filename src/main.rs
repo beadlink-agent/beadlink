@@ -1367,6 +1367,30 @@ fn slice_lines_for_copy(text: &str, from: usize, to: usize) -> String {
 
 /// 字符下标 → 行号（1 起）。选区两端落在同一行时，取这一行。
 
+/// 行号槽该多宽：按「最大行号有几位」量出来，再留 8 px 余量，最窄 21 px。
+/// 小文件不会被撑开（100 行仍然 21），大文件按位数长（12000 行约 41）。
+fn gutter_width_for(ui: &egui::Ui, lines: usize, font_size: f32) -> f32 {
+    let digits = lines.max(1).to_string().len();
+    let num_font = egui::FontId::monospace(font_size);
+    let widest = ui.fonts(|f| {
+        f.layout_no_wrap(
+            "0".repeat(digits),
+            num_font,
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+    });
+    // 四位以内沿用原来的 21 px：多出的一点点会落进行号槽左边那 13 px 内边距里，
+    // 观感没变，不值得为此把每份小文件的正文右移。五位起必须真加宽，
+    // 否则首位被面板边缘裁掉——10000 显示成 0000 就是这么来的。
+    if digits <= 4 {
+        21.0
+    } else {
+        (widest + 8.0).max(21.0)
+    }
+}
+
 /// 每帧行号槽要画的行：只返回看得见的那些，并算出它们属于文档第几行。
 ///
 /// 为什么不用 line_of_char：那个函数是从文本开头一格一格数到目标位置，
@@ -4345,8 +4369,18 @@ impl eframe::App for App {
                     ui.label("当前文件大纲");
                     ui.separator();
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (line, text) in self.outline_lines() {
-                            ui.label(egui::RichText::new(format!("{line:>4}  {text}")).small());
+                        // 大纲里的行号也不写死 4 位：五位数排进去会把后面文字推歪。
+                        let items = self.outline_lines();
+                        let width = items
+                            .iter()
+                            .map(|(l, _)| l.to_string().len())
+                            .max()
+                            .unwrap_or(1)
+                            .max(2);
+                        for (line, text) in items {
+                            ui.label(
+                                egui::RichText::new(format!("{line:>width$}  {text}")).small(),
+                            );
                         }
                     });
                 });
@@ -5239,7 +5273,10 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::same(13.0))
                         .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        let gutter_w = 21.0;
+                        // 行号槽的宽度按「最大行号有几位」算，不写死。
+                        // 写死 21 px 时，五位数（10000）只画得出后四位，看起来就像回绕成 0000——
+                        // 其实数字一直是对的，是被裁掉了首位。12000 行要五位。
+                        let gutter_w = gutter_width_for(ui, d.text.lines().count(), font_size);
                         let gutter_left = ui.cursor().min.x;
                         ui.allocate_space(egui::vec2(gutter_w, 0.0));
                         // 每个标签必须有自己的控件 id：egui 的 TextEditState（光标、撤销历史）
@@ -5973,6 +6010,32 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 行号槽装得下五位数，小文件也不会被撑开。
+    #[test]
+    fn gutter_fits_five_digits() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let font = egui::FontId::monospace(11.0);
+                let need = ui.fonts(|f| {
+                    f.layout_no_wrap("12000".to_string(), font.clone(), egui::Color32::WHITE)
+                        .size()
+                        .x
+                });
+                let big = gutter_width_for(ui, 12000, 11.0);
+                assert!(
+                    big >= need + 4.0,
+                    "12000 行时行号槽 {big:.1} 装不下「12000」需要的 {need:.1}"
+                );
+                // 五位比四位宽，但不是无限宽
+                assert!(big < 80.0, "行号槽被撑得太宽：{big:.1}");
+                // 100 行的小文件仍是原来的 21，不许为了大文件把小的搞乱
+                let small = gutter_width_for(ui, 100, 11.0);
+                assert!((small - 21.0).abs() < 0.01, "百行文件的行号槽应当仍是 21：{small:.1}");
+            });
+        });
     }
 
     /// 打开别的目录里的文件时，文件树该切到哪：往上找 .git 或 Cargo.toml 的目录。
