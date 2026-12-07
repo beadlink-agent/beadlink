@@ -97,7 +97,9 @@
 | 键盘 ↑↓ / → / ← | ✅ | ↑↓ 走行、← 从文件跳父目录、← 在展开目录上收起、→ 展开（`tmp\a1-keys.png`、`a1-left2.png`、`a1-right.png`）；← 收起时状态栏跟着变 |
 | F2 重命名、Delete 删除 | 🟡 | F2 弹出重命名框且名字是**选中那一行**（活动标签是 gbk.txt，框里是「基本功清单.md」）`tmp\a1-f2c.png`；Delete 走同一个二次确认，需他手点 |
 | 展开状态与选中行持久化 | ✅ | `BIHE_TREE_DEMO=collapse` 收一个目录并存盘 → 重启 `check` 读回 `collapsed=1 sel=…README.md`，树里 docs 收起、README 高亮（`tmp\a1-restore.png`） |
-| 树跟随当前标签 | 🟡 | 只滚不展开，走的是与「启动恢复」同一段 reveal 逻辑（该段已验）；**切标签触发需他手点** |
+| 树跟随当前标签 | 🟡 | 只滚不展开；**切标签触发需他手点** |
+| 选中行恢复（修） | ✅ | 小满报「存了不亮」，查出来是两层：① 高亮依赖键盘焦点，没焦点就不画；② 恢复时顺手改了 `last_active_path`，下一帧被判成「切了标签」又冲回当前标签。两处都改了，高亮只认 `tree_sel`、跟随判据只看标签变化（`tmp\a-fix-restore6.png`） |
+| 双击打开（修） | ✅ | egui 默认双击阈值 0.3 秒，Windows 系统是 500 毫秒——按系统节奏点两下，egui 当成两次单击。改成读 `GetDoubleClickTime()`（实测 500ms），用 350ms 间隔注入两下，日志 `TREE_PTR click=true double=true` 并打开了文件（`tmp\a-fix-dbl.png`） |
 
 ## 怎么用
 

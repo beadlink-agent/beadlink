@@ -1359,9 +1359,13 @@ struct App {
     replace_snapshot: Vec<(PathBuf, String)>,
     /// 启动时后台扫盘的结果通道：先出窗口、再填树，别让首帧等两秒
     scan_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    /// 双击间隔只设一次
+    dbl_click_set: bool,
     /// 要在树里亮出来的那一行（启动恢复、切换标签跟随都走它）。
     /// 只记路径：行号会随展开状态变。
     tree_reveal: Option<PathBuf>,
+    /// 第一帧只记录当前标签、不触发跟随（启动时 tabs 可能还没恢复好）
+    tree_follow_ready: bool,
     /// 上一帧的当前标签文件：变了才做「树跟随」
     last_active_path: Option<PathBuf>,
     /// F2 重命名针对的是树里选中的那一行（不一定是当前标签）
@@ -2722,7 +2726,9 @@ impl App {
             replace_focus: false,
             replace_snapshot: Vec::new(),
             scan_rx: None,
+        dbl_click_set: false,
         tree_reveal: None,
+        tree_follow_ready: false,
         last_active_path: None,
         rename_target: None,
         tree_state_at: None,
@@ -2820,8 +2826,14 @@ impl App {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .collect();
+        // 启动这一帧不算「切了标签」：先把 last_active_path 钉成当前标签，
+        // 否则「树跟随」会把刚从配置恢复出来的选中行覆盖掉——真机上就是这么丢的。
+        app.last_active_path = app.tabs.get(app.active).map(|d| d.path.clone());
         if !app.cfg.tree_sel.is_empty() {
             app.tree_reveal = Some(PathBuf::from(&app.cfg.tree_sel));
+        } else if let Some(p) = app.last_active_path.clone() {
+            // 没有历史选中行时退一步：把当前打开的文件亮出来，总比一行都不亮强
+            app.tree_reveal = Some(p);
         }
         app.brand_tex = Some(cc.egui_ctx.load_texture(
             "brand",
@@ -4919,6 +4931,20 @@ impl eframe::App for App {
         // 后台扫盘扫完了就填树（启动那条路）
         self.poll_scan(ctx);
         // 窗口句柄要等系统建好窗口才有，前几帧找不到就下一帧再试
+        // 双击间隔按系统的双击时间来，别用 egui 默认的 0.3 秒。
+        // Windows 默认是 500 毫秒：用户按系统节奏点两下，egui 那边会当成两次单击，
+        // 于是「双击打不开」——真机上就是这么按出来的。
+        if !self.dbl_click_set {
+            self.dbl_click_set = true;
+            let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+            let secs = if (200..=1000).contains(&ms) {
+                ms as f64 / 1000.0
+            } else {
+                0.5
+            };
+            ctx.options_mut(|o| o.input_options.max_double_click_delay = secs);
+            tree_log(&format!("DBL_CLICK system={ms}ms use={secs:.3}s"));
+        }
         if !self.titlebar_done && set_dark_titlebar() {
             self.titlebar_done = true;
         }
@@ -7031,7 +7057,11 @@ impl eframe::App for App {
         // **不自动展开整条路径**——那会把用户自己摆好的展开状态冲掉。
         {
             let now_path = self.tabs.get(self.active).map(|d| d.path.clone());
-            if now_path != self.last_active_path {
+            if !self.tree_follow_ready {
+                // 第一帧只记住「现在是谁」，不当作切换——否则会把刚恢复的选中行冲掉
+                self.tree_follow_ready = true;
+                self.last_active_path = now_path;
+            } else if now_path != self.last_active_path {
                 match now_path {
                     Some(p) => self.tree_reveal = Some(p),
                     None => self.last_active_path = None,
@@ -7047,7 +7077,13 @@ impl eframe::App for App {
             if let Some(i) = found {
                 self.tree_sel = Some(i);
                 self.tree_scroll_to_sel = true;
-                self.last_active_path = Some(want.clone());
+                self.status = want
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&want)
+                    .display()
+                    .to_string();
+                // 这里**不许**动 last_active_path：它只表示「上一个切到的标签」。
+                // 一旦被恢复出来的选中行改写，下一帧就会误判成切了标签，把选中行冲回去。
             }
             self.tree_reveal = None;
         }
@@ -7095,7 +7131,11 @@ impl eframe::App for App {
                         };
                         let rel = path.strip_prefix(&root).unwrap_or(&path);
                         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
-                        let selected = active_path.as_deref() == Some(path.as_path());
+                        // 「选中」与「键盘焦点」是两件事：
+                // 选中行用 tree_sel 画（重启恢复出来的选中行也该亮），
+                // 焦点只决定要不要多画一圈描边。以前两件事混在一起，
+                // 于是「配置里存了 tree_sel，重开却不亮」——存了、也读了，只是没画。
+                let selected = self.tree_sel == Some(abs);
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
@@ -7366,6 +7406,14 @@ impl eframe::App for App {
                                 // 单击只选中（换高亮、状态栏显示路径），双击才开标签。
                                 // 以前单击就开，想选一个文件看路径，标签反而被换掉了。
                                 let resp = tresp.on_hover_text(rel.display().to_string());
+                                if resp.clicked() || resp.double_clicked() {
+                                    key_log(&format!(
+                                        "TREE_PTR click={} double={} row={abs} path={}",
+                                        resp.clicked(),
+                                        resp.double_clicked(),
+                                        rel.display()
+                                    ));
+                                }
                                 if resp.clicked() {
                                     clicked_row = Some(abs);
                                     self.status = rel.display().to_string();
