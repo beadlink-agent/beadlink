@@ -545,6 +545,12 @@ fn main() -> eframe::Result<()> {
     if already_running() {
         return Ok(());
     }
+    // Shell 的 SHOpenFolderAndSelectItems 走 COM；winit 不会替我们初始化。
+    // 没初始化时它返回 E_ACCESSDENIED，看起来像权限问题，其实是套间没建。
+    unsafe {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+    }
     let argv: Vec<String> = std::env::args().collect();
 
     // --set-key：从标准输入读密钥，DPAPI 加密后存进配置。密钥不经过命令行参数，
@@ -1680,16 +1686,48 @@ fn extract_code_block(s: &str) -> Option<String> {
 /// 用 `/select,<路径>` 让资源管理器直接选中它——这是各版 Windows 都认的那个开关。
 /// 路径里有空格不加引号会断成两截，所以整串当**一个**参数传（Command 会自己加引号）。
 fn reveal_in_explorer(path: &Path) {
-    let arg = format!("/select,{}", path.display());
-    let r = no_window(Command::new("explorer.exe")).arg(&arg).spawn();
-    // 用 TREE 那份日志：这一条是要给小满核的命令行原文，跟树的其它日志放一起更好找
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    // 以前用 `explorer.exe /select,<路径>` 一整串当一个参数扔过去。
+    // 真机上它开出来的窗口标题是「文档」——因为 `Command` 会给带空格的参数整体加引号，
+    // 变成 `"/select,C:\…\DeepSeek Bot\AGENTS.md"`，explorer 把开头的引号当成开关的一部分，
+    // 认不出这个开关，就退回了默认的「文档」。
+    // 改用 Shell 的正式接口：先把这个路径变成 PIDL，再让资源管理器打开它所在的目录并选中它。
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+    if pidl.is_null() {
+        tree_log(&format!(
+            "TREE_REVEAL api=SHOpenFolderAndSelectItems path={} il_create=failed（退回 explorer 开关）",
+            path.display()
+        ));
+        let arg = format!("/select,{}", path.display());
+        let _ = no_window(Command::new("explorer.exe")).arg(&arg).spawn();
+        return;
+    }
+    let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+    unsafe { ILFree(pidl) };
     tree_log(&format!(
-        "TREE_REVEAL cmd=explorer.exe {arg} -> {}",
-        match r {
-            Ok(_) => "spawned".to_string(),
-            Err(e) => format!("failed: {e}"),
-        }
+        "TREE_REVEAL api=SHOpenFolderAndSelectItems path={} hr=0x{:08X}",
+        path.display(),
+        hr as u32
     ));
+    if hr != 0 {
+        // 接口失败才退回开关式：`/select,` 与路径分两个参数给，
+        // 只让 `Command` 去引号化路径本身，开关不会被包进引号里。
+        let _ = no_window(Command::new("explorer.exe"))
+            .arg("/select,")
+            .arg(path)
+            .spawn();
+        tree_log(&format!(
+            "TREE_REVEAL fallback=explorer /select, <path>（接口失败，hr=0x{:08X}）",
+            hr as u32
+        ));
+    }
 }
 
 /// 右键菜单点出来的动作。菜单只负责收集，动作统一到循环外执行——
