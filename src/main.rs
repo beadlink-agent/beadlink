@@ -1040,6 +1040,10 @@ struct App {
     pending_run: Option<String>,
     pending_why: String,
 
+    /// 替换面板：查找词、替换词、上一次替换前的全文（给自己留的撤销点）
+    replace_open: bool,
+    replace_with: String,
+    replace_note: String,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -1568,6 +1572,23 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 中间层不存在就一起建；但下面这四条一条都不能松：
 /// 空、绝对路径（`C:\`、以 `/` 或 `\` 开头）、含 `..`、Windows 非法字符。
 /// 跳行输入：只认 1..=total 的整数，越界要说清范围。
+/// 替换的本体做成纯函数：数命中、换全部/换一处，都不碰界面与文件，便于单测。
+/// 返回（新全文, 实际替换处数）。
+fn replace_text(text: &str, needle: &str, repl: &str, all: bool) -> (String, usize) {
+    if needle.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let hits = text.matches(needle).count();
+    if hits == 0 {
+        return (text.to_string(), 0);
+    }
+    if all {
+        (text.replace(needle, repl), hits)
+    } else {
+        (text.replacen(needle, repl, 1), 1)
+    }
+}
+
 fn goto_target(raw: &str, total: usize) -> Result<usize, String> {
     match raw.trim().parse::<usize>() {
         Ok(n) if n >= 1 && n <= total.max(1) => Ok(n),
@@ -1876,6 +1897,9 @@ impl App {
             run_out: String::new(),
             pending_run: None,
             pending_why: String::new(),
+            replace_open: false,
+            replace_with: String::new(),
+            replace_note: String::new(),
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),
@@ -2467,6 +2491,33 @@ impl App {
         state.store(ctx, id);
         ctx.memory_mut(|m| m.request_focus(id));
         self.status = format!("已跳到第 {line} 行");
+    }
+
+    /// 当前文件里替换。`all` 为真就全换，否则从光标处换下一处。
+    /// 动手前把「旧全文 + 光标」喂给 egui 自己的撤销器：这样替换之后按 Ctrl+Z
+    /// 走的是编辑器原本那条撤销链，不需要我们再写一套。
+    fn replace_in_doc(&mut self, ctx: &egui::Context, needle: &str, repl: &str, all: bool) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        let Some(d) = self.tabs.get_mut(self.active) else { return 0 };
+        let old_text = d.text.clone();
+        let (new_text, done) = replace_text(&old_text, needle, repl, all);
+        if done == 0 {
+            return 0;
+        }
+        if let Some(id) = self.editor_id {
+            let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            let range = st.cursor.char_range();
+            if let Some(range) = range {
+                st.undoer()
+                    .feed_state(ctx.input(|i| i.time), &(range, old_text.clone()));
+            }
+            st.store(ctx, id);
+        }
+        d.text = new_text;
+        d.dirty = d.text != d.saved;
+        done
     }
 
     fn do_find(&mut self, ctx: &egui::Context) {
@@ -3961,6 +4012,10 @@ impl eframe::App for App {
             self.quick_query.clear();
         }
         // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
+        // Ctrl+H 打开「当前文件替换」。Ctrl+F 是查找，替换是它的邻居。
+        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::H)) {
+            self.replace_open = true;
+        }
         // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
         if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && ctx.input(|i| i.modifiers.shift) {
             self.dialog = FileDialog {
@@ -6065,6 +6120,89 @@ impl eframe::App for App {
             }
         }
 
+        // 替换面板（Ctrl+H）
+        if self.replace_open {
+            egui::Window::new("替换（当前文件）")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("查找");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_query)
+                                .hint_text("要被替换的文字")
+                                .desired_width(280.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("替换为");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.replace_with)
+                                .hint_text("留空就是把它们删掉")
+                                .desired_width(280.0),
+                        );
+                    });
+                    // 命中数：动手之前就先摊开，别让人凭感觉全换
+                    let needle = self.find_query.clone();
+                    let hits = if needle.is_empty() {
+                        0
+                    } else {
+                        self.tabs
+                            .get(self.active)
+                            .map(|d| d.text.matches(&needle).count())
+                            .unwrap_or(0)
+                    };
+                    ui.label(
+                        egui::RichText::new(if needle.is_empty() {
+                            "填了查找词才数命中有几处".to_string()
+                        } else {
+                            format!("命中有 {hits} 处")
+                        })
+                        .size(12.0)
+                        .weak(),
+                    );
+                    ui.add_space(4.0);
+                    let mut all_n: Option<usize> = None;
+                    let mut one_n: Option<usize> = None;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(hits > 0, egui::Button::new("替换下一处"))
+                            .clicked()
+                        {
+                            one_n = Some(1);
+                        }
+                        if ui
+                            .add_enabled(hits > 0, egui::Button::new(format!("全部替换（{hits} 处）")))
+                            .clicked()
+                        {
+                            all_n = Some(hits);
+                        }
+                        if ui.button("关闭").clicked() {
+                            self.replace_open = false;
+                        }
+                    });
+                    if let Some(n) = one_n {
+                        let repl = self.replace_with.clone();
+                        let done = self.replace_in_doc(ctx, &needle, &repl, false);
+                        self.replace_note = if done > 0 {
+                            format!("已替换 1 处（这次一共找到 {n} 处）")
+                        } else {
+                            "没替换：命中的位置没找到".to_string()
+                        };
+                    }
+                    if let Some(_) = all_n {
+                        let repl = self.replace_with.clone();
+                        let done = self.replace_in_doc(ctx, &needle, &repl, true);
+                        self.replace_note = format!("已替换 {done} 处；按 Ctrl+Z 可以整次撤回");
+                    }
+                    if !self.replace_note.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(&self.replace_note).size(12.0));
+                    }
+                });
+        }
+
         // 新建文件 / 新建文件夹 / 重命名
         if self.dialog.open {
             let mut open = true;
@@ -6571,6 +6709,23 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 替换：命中数要对得上，全换与换一处分开，没命中不动原文。
+    #[test]
+    fn replace_counts_and_replaces() {
+        let text = "let a = 1;\nlet b = 1;\nlet c = 2;\n";
+        let (out, n) = replace_text(text, "1", "9", true);
+        assert_eq!(n, 2, "两处 1");
+        assert_eq!(out.matches('9').count(), 2);
+        let (out2, n2) = replace_text(text, "1", "9", false);
+        assert_eq!(n2, 1, "只换一处");
+        assert_eq!(out2.matches('9').count(), 1, "剩下的 1 不许动");
+        let (out3, n3) = replace_text(text, "不存在", "x", true);
+        assert_eq!(n3, 0);
+        assert_eq!(out3, text, "没命中要一字不改");
+        let (_, n4) = replace_text(text, "", "x", true);
+        assert_eq!(n4, 0, "空查找词不换");
     }
 
     /// 跳行输入：1 到总行数收，越界和乱写都当场说清。
