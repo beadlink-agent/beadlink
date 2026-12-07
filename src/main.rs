@@ -711,8 +711,22 @@ fn main() -> eframe::Result<()> {
     // 没给目录就留空，交给 App::new 用「上次用过的目录」兜底。
     // 以前这里用当前目录：双击 exe、从快捷方式起、在别的目录里起，会得到完全不同的根，
     // 文件树看起来就像换了项目——同一个 exe 两次启动一个 83 个文件一个 5 个文件，就是这么来的。
-    let root = argv.get(1).map(PathBuf::from).unwrap_or_default();
-    let open_file = argv.get(2).cloned();
+    // 两种用法都认：
+    //   bihe.exe <目录> [文件]  —— 明确给项目根
+    //   bihe.exe <文件>         —— 只给一个文件：把它当要打开的文件，根按它所在的项目推
+    let mut root = argv.get(1).map(PathBuf::from).unwrap_or_default();
+    let mut open_file = argv.get(2).cloned();
+    if !root.as_os_str().is_empty() && !root.is_dir() {
+        if root.is_file() {
+            let f = root.clone();
+            root = project_root_for(&f).unwrap_or_else(|| {
+                f.parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            open_file = Some(f.display().to_string());
+        }
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
