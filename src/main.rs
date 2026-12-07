@@ -1109,6 +1109,10 @@ struct App {
     tree_scroll_to_sel: bool,
     /// 自检用：第一帧有编辑器时跳到这一行
     pending_goto: Option<usize>,
+    /// 缩进宽度：2 / 4 / 8 三档
+    indent_w: usize,
+    /// 回车后要补的缩进（下一帧用）
+    auto_indent_pending: Option<String>,
     /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
     galley_cache: GalleyCache,
 }
@@ -1575,6 +1579,74 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 跳行输入：只认 1..=total 的整数，越界要说清范围。
 /// 替换的本体做成纯函数：数命中、换全部/换一处，都不碰界面与文件，便于单测。
 /// 返回（新全文, 实际替换处数）。
+/// 某一行开头的空白（空格或 tab 原样保留），用来在回车后跟着上一行缩进。
+fn leading_ws(line: &str) -> String {
+    line.chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+}
+
+/// 选中范围内的整行「退一级」：每行去掉最多 width 个前导空格，或一个 tab。
+/// 返回（新全文, 覆盖同一批行的新范围）。
+fn outdent_block(text: &str, sel: (usize, usize), width: usize) -> (String, (usize, usize)) {
+    let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut starts: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut acc = 0usize;
+    for l in &lines {
+        starts.push(acc);
+        acc += l.chars().count();
+    }
+    let line_of = |idx: usize| -> usize {
+        let mut n = 0usize;
+        for (i, s) in starts.iter().enumerate() {
+            if *s <= idx {
+                n = i;
+            } else {
+                break;
+            }
+        }
+        n
+    };
+    let first = line_of(a);
+    let last = line_of(b);
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i < first || i > last {
+            out.push_str(l);
+            continue;
+        }
+        let body = l.trim_end_matches('\n');
+        let nl = if l.ends_with('\n') { "\n" } else { "" };
+        let mut removed = 0usize;
+        let mut ch = body.chars().peekable();
+        let mut rest = String::new();
+        if body.starts_with('\t') {
+            let _ = ch.next();
+            removed = 1;
+        } else {
+            while removed < width && ch.peek() == Some(&' ') {
+                let _ = ch.next();
+                removed += 1;
+            }
+        }
+        rest.extend(ch);
+        out.push_str(&rest);
+        out.push_str(nl);
+    }
+    let total_new = out.chars().count();
+    let first_start: usize = out
+        .split_inclusive('\n')
+        .take(first)
+        .map(|l| l.chars().count())
+        .sum();
+    let covered: usize = out
+        .split_inclusive('\n')
+        .skip(first)
+        .take(last + 1 - first)
+        .map(|l| l.chars().count())
+        .sum();
+    (out, (first_start, (first_start + covered).min(total_new)))
+}
+
 /// 按扩展名给注释符：返回值是（行前缀，行后缀）。html/md 这类是块注释，成对。
 fn comment_marks(path: &std::path::Path) -> (&'static str, &'static str) {
     let ext = path
@@ -2061,6 +2133,8 @@ impl App {
             dialog_parent: None,
             dialog_focus: false,
             tree_scroll_to_sel: false,
+            indent_w: 4,
+            auto_indent_pending: None,
             pending_goto: std::env::var("BIHE_GOTO_DEMO").ok().and_then(|s| s.trim().parse::<usize>().ok()),
             brand_tex: None,
             git: GitInfo::default(),
@@ -4129,8 +4203,80 @@ impl eframe::App for App {
             self.quick_query.clear();
         }
         // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
+        // 编辑器有焦点时按回车：先把当前行缩进记下来，下一帧补到新行上
+        if self.editor_id.map(|id| ctx.memory(|m| m.has_focus(id))).unwrap_or(false)
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            && !ctx.input(|i| i.modifiers.shift)
+        {
+            if let Some(d) = self.tabs.get(self.active) {
+                let cur = self
+                    .last_sel
+                    .map(|(a, _)| a)
+                    .unwrap_or(0);
+                let upto: String = d.text.chars().take(cur).collect();
+                let line = upto.rsplit('\n').next().unwrap_or("");
+                let ws = leading_ws(line);
+                let full: String = ws.chars().take(self.indent_w).collect();
+                self.auto_indent_pending = Some(full);
+            }
+        }
         // Ctrl+/ 注释切换：按扩展名选注释符，整块切换。
         let mut new_sel_out: Option<(usize, usize)> = None;
+        let mut outdent_out: Option<String> = None;
+        // Shift+Tab：选中行整体退一级
+        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && ctx.input(|i| i.modifiers.shift) {
+            if let Some(d) = self.tabs.get_mut(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let w = self.indent_w;
+                let (new_text, range) = outdent_block(&d.text, sel, w);
+                if new_text != d.text {
+                    outdent_out = Some(new_text);
+                    self.last_sel = Some(range);
+                    self.status = format!("退了一级缩进（每级 {w} 格）");
+                }
+            }
+        }
+        if let Some(t) = outdent_out {
+            if let Some(d) = self.tabs.get_mut(self.active) {
+                let old_text = d.text.clone();
+                if let Some(id) = self.editor_id {
+                    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                    if let Some(range) = st.cursor.char_range() {
+                        st.undoer()
+                            .feed_state(ctx.input(|i| i.time), &(range, old_text));
+                    }
+                    st.store(ctx, id);
+                }
+                d.text = t;
+                d.dirty = d.text != d.saved;
+            }
+        }
+        // 回车后跟着上一行缩进：记下「上一帧按过回车」，下一帧看光标前面是不是换行，
+        // 是就把这一行的缩进补上。不在回车那一帧动手，是因为那时换行还没插进文本。
+        if self.auto_indent_pending.is_some() {
+            if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get_mut(self.active)) {
+                let want = self.auto_indent_pending.take().unwrap_or_default();
+                let st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                if let Some(range) = st.cursor.char_range() {
+                    let cur = range.primary.index;
+                    let chars: Vec<char> = d.text.chars().collect();
+                    let prev_is_nl = cur > 0 && chars.get(cur - 1) == Some(&'\n');
+                    let line_still_empty = chars.get(cur).map(|c| *c != ' ' && *c != '\t').unwrap_or(true);
+                    if prev_is_nl && line_still_empty && !want.is_empty() {
+                        let byte = d
+                            .text
+                            .char_indices()
+                            .nth(cur)
+                            .map(|(b, _)| b)
+                            .unwrap_or(d.text.len());
+                        d.text.insert_str(byte, &want);
+                        d.dirty = d.text != d.saved;
+                        set_caret(ctx, id, cur + want.chars().count());
+                        self.status = "回车接着上一行的缩进".into();
+                    }
+                }
+            }
+        }
         if mods && ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
             if let Some(d) = self.tabs.get_mut(self.active) {
                 let sel = self.last_sel.unwrap_or((0, 0));
@@ -4536,6 +4682,18 @@ impl eframe::App for App {
                 }
                 // 显示类操作放在状态栏右端：顶栏留给高频的文件与结构操作。
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let iw = self.indent_w;
+                    if text_button(ui, &format!("缩进 {iw}"), "点一下在 2 / 4 / 8 之间切", false)
+                        .clicked()
+                    {
+                        self.indent_w = match iw {
+                            2 => 4,
+                            4 => 8,
+                            _ => 2,
+                        };
+                        self.status = format!("缩进改成 {} 格", self.indent_w);
+                    }
+                    ui.add_space(4.0);
                     if text_button(ui, "折行", "开关长行折行", self.wrap_code).clicked() {
                         self.wrap_code = !self.wrap_code;
                         self.status = if self.wrap_code {
@@ -6861,6 +7019,26 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 缩进：每级宽度可配，Shift+Tab 退一级；回车要能算出上一行的缩进。
+    #[test]
+    fn indent_outdent_and_leading_ws() {
+        assert_eq!(leading_ws("    let a = 1;"), "    ");
+        assert_eq!(leading_ws("\tlet a = 1;"), "\t");
+        assert_eq!(leading_ws("no indent"), "");
+
+        let text = "    let a = 1;\n        let b = 2;\n";
+        let all = (0, text.chars().count());
+        let (out4, _) = outdent_block(text, all, 4);
+        assert_eq!(out4, "let a = 1;\n    let b = 2;\n", "4 格档退一级");
+
+        let (out2, _) = outdent_block(text, all, 2);
+        assert_eq!(out2, "  let a = 1;\n      let b = 2;\n", "2 格档退一级");
+
+        // tab 开头的行退一级就是去掉那个 tab
+        let (outt, _) = outdent_block("\tx\n", (0, 3), 4);
+        assert_eq!(outt, "x\n");
     }
 
     /// 注释切换：rs 用 //，py 用 #；整块注释再整块还原，内容要一字不差。
