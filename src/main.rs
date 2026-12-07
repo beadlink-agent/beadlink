@@ -1045,6 +1045,8 @@ struct App {
     replace_open: bool,
     replace_with: String,
     replace_note: String,
+    /// 全项目替换的替换词
+    search_replace: String,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -2089,6 +2091,7 @@ impl App {
             replace_open: false,
             replace_with: String::new(),
             replace_note: String::new(),
+            search_replace: String::new(),
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),
@@ -5080,6 +5083,7 @@ impl eframe::App for App {
 
         // 全项目搜索
         if self.bottom == Some(BottomView::Search) {
+            let mut replace_all_files_out: Option<(Vec<PathBuf>, String)> = None;
             let mut run_query: Option<String> = None;
             let mut pick: Option<(PathBuf, usize)> = None;
             egui::TopBottomPanel::bottom(BottomView::Search.panel_id())
@@ -5102,6 +5106,36 @@ impl eframe::App for App {
                             run_query = Some(self.search.query.clone());
                         }
                         ui.label(egui::RichText::new(&self.search.info).weak().small());
+                    });
+                    // 全项目替换：动手前先把「几个文件、几处」写出来
+                    let needle = self.search.query.clone();
+                    let mut files: Vec<PathBuf> = Vec::new();
+                    for h in &self.search.hits {
+                        if !files.contains(&h.path) {
+                            files.push(h.path.clone());
+                        }
+                    }
+                    let total_hits = self.search.hits.len();
+                    ui.horizontal(|ui| {
+                        ui.label("替换为");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search_replace)
+                                .hint_text("留空就是删掉这些匹配")
+                                .desired_width(300.0),
+                        );
+                        let can = total_hits > 0 && !needle.is_empty();
+                        if ui
+                            .add_enabled(
+                                can,
+                                egui::Button::new(format!(
+                                    "全部替换（{} 个文件 {total_hits} 处）",
+                                    files.len()
+                                )),
+                            )
+                            .clicked()
+                        {
+                            replace_all_files_out = Some((files.clone(), needle.clone()));
+                        }
                     });
                     ui.separator();
                     let root = self.root.clone();
@@ -5129,6 +5163,56 @@ impl eframe::App for App {
                         }
                     });
                 });
+            if let Some((files, needle)) = replace_all_files_out.take() {
+                let mut changed_files = 0usize;
+                let mut changed_hits = 0usize;
+                let mut failed: Vec<String> = Vec::new();
+                for path in &files {
+                    let Ok(text) = std::fs::read_to_string(path) else {
+                        failed.push(path.display().to_string());
+                        continue;
+                    };
+                    let (new_text, n) = replace_text(&text, &needle, &self.search_replace, true);
+                    if n == 0 {
+                        continue;
+                    }
+                    if std::fs::write(path, &new_text).is_err() {
+                        failed.push(path.display().to_string());
+                        continue;
+                    }
+                    // 这个文件要是在标签里开着，把编辑器里的内容一起换掉并喂撤销器，
+                    // 这样它按 Ctrl+Z 能撤回；没打开的文件没有这条路径（见说明）
+                    if let Some(i) = self.tabs.iter().position(|d| &d.path == path) {
+                        let old = self.tabs[i].text.clone();
+                        if let Some(id) = self.editor_id {
+                            let mut st =
+                                egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                            if let Some(range) = st.cursor.char_range() {
+                                st.undoer()
+                                    .feed_state(ctx.input(|i| i.time), &(range, old));
+                            }
+                            st.store(ctx, id);
+                        }
+                        self.tabs[i].text = new_text;
+                        self.tabs[i].saved = self.tabs[i].text.clone();
+                        self.tabs[i].dirty = false;
+                    }
+                    changed_files += 1;
+                    changed_hits += n;
+                }
+                self.status = format!(
+                    "全项目替换：改了 {changed_files} 个文件 {changed_hits} 处{}",
+                    if failed.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；{} 个文件写入失败", failed.len())
+                    }
+                );
+                let (hits, info) = search_project(&self.files, &self.search.query);
+                self.search.hits = hits;
+                self.search.info = info;
+                self.refresh();
+            }
             if let Some(q) = run_query {
                 let q = q.trim().to_string();
                 if !q.is_empty() {
@@ -7019,6 +7103,25 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 全项目替换的账要先算对：几个文件、几处，跟实际改动一致才允许动手。
+    /// 这里钉的是「统计口径」——用同一份命中列表算出文件数与处数。
+    #[test]
+    fn project_replace_counts() {
+        let text_a = "foo bar foo\n";
+        let text_b = "nothing here\n";
+        let text_c = "foo\n";
+        let (na, ha) = replace_text(text_a, "foo", "baz", true);
+        let (nb, hb) = replace_text(text_b, "foo", "baz", true);
+        let (nc, hc) = replace_text(text_c, "foo", "baz", true);
+        assert_eq!((ha, hb, hc), (2, 0, 1), "每份文件各改几处");
+        assert_eq!(na, "baz bar baz\n");
+        assert_eq!(nb, text_b, "没命中的文件一个字不动");
+        assert_eq!(nc, "baz\n");
+        let files_changed = [ha, hb, hc].iter().filter(|n| **n > 0).count();
+        let hits_total: usize = ha + hb + hc;
+        assert_eq!((files_changed, hits_total), (2, 3), "2 个文件 3 处");
     }
 
     /// 缩进：每级宽度可配，Shift+Tab 退一级；回车要能算出上一行的缩进。
