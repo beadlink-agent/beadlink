@@ -107,7 +107,8 @@
 |---|---|---|
 | 空白处右键：新建文件/新建文件夹 | ✅ | 树里空白处右键弹出两项菜单（`tmp\b-blank3.png`）；动作落点用自检开关验：`MENU_DEMO newdir …\b-test exists=true`、`newfile …\c-test.txt exists=true`，磁盘上真有（`tmp\menu-newdir.log`、`menu-newfile.log`） |
 | 文件/目录右键：打开/显示/重命名/删除/复制路径 | 🟡 | 菜单五项齐全（`tmp\b-blank2.png`）；菜单项是否真按到位需他手点 |
-| 在资源管理器中显示（修） | 🟡 | 小满真机：窗口开出来了但标题是「文档」——日志原文 `TREE_REVEAL cmd=explorer.exe /select,C:\…\AGENTS.md -> spawned` 证明整串被当成一个参数、被 `Command` 整体加了引号，explorer 认不出开关就退回默认目录。改成 Shell 接口 `SHOpenFolderAndSelectItems`（`ILCreateFromPathW` → 调用 → `ILFree`），失败才退回「`/select,` 与路径两个参数」。本机日志 `hr=0x80070005`：我这边进程被限制，Shell 激活与写 `%APPDATA%` 一样被拒，**需他在真机上点一次看窗口标题** |
+| 在资源管理器中显示（修 2） | 🟡 | 真机日志默认写 `%LOCALAPPDATA%\bihe\reveal.log`（设了 `BIHE_TREE_LOG` 就写那里），失败会往状态栏写一句；回退那条可用 `BIHE_REVEAL_FALLBACK=1` 强制跑，日志里给出真正传给 explorer 的命令行。本机两条都跑通并留了原文（`tmp\reveal-a.log`、`reveal-b.log`）。**真机是否定位到文件仍需他点** |
+| 在资源管理器中显示（旧） | 🟡 | 小满真机：窗口开出来了但标题是「文档」——日志原文 `TREE_REVEAL cmd=explorer.exe /select,C:\…\AGENTS.md -> spawned` 证明整串被当成一个参数、被 `Command` 整体加了引号，explorer 认不出开关就退回默认目录。改成 Shell 接口 `SHOpenFolderAndSelectItems`（`ILCreateFromPathW` → 调用 → `ILFree`），失败才退回「`/select,` 与路径两个参数」。本机日志 `hr=0x80070005`：我这边进程被限制，Shell 激活与写 `%APPDATA%` 一样被拒，**需他在真机上点一次看窗口标题** |
 | 窄窗口下菜单不被裁 | 🟡 | 交给 egui 的 `context_menu` 自己摆位（它会翻到鼠标上方）；需他手点 |
 
 ## 怎么用

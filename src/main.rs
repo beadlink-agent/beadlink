@@ -1685,48 +1685,90 @@ fn extract_code_block(s: &str) -> Option<String> {
 /// 在资源管理器中显示：交给系统的 explorer，不自己写文件管理器。
 /// 用 `/select,<路径>` 让资源管理器直接选中它——这是各版 Windows 都认的那个开关。
 /// 路径里有空格不加引号会断成两截，所以整串当**一个**参数传（Command 会自己加引号）。
-fn reveal_in_explorer(path: &Path) {
+/// 「在资源管理器中显示」的日志。
+///
+/// 以前只往 BIHE_TREE_LOG 写，可用户正常启动时那个变量没设，于是真机上一条都没有。
+/// 现在默认写 `%LOCALAPPDATA%\bihe\reveal.log`，设了变量就写变量指的文件。
+fn reveal_log(msg: &str) {
+    use std::io::Write;
+    let path = match std::env::var("BIHE_TREE_LOG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => {
+            let base = std::env::var("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            base.join("bihe").join("reveal.log")
+        }
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{msg}");
+    }
+    tree_log(msg);
+}
+
+/// 在资源管理器中显示：成功返回 Ok，失败返回一句能写进状态栏的话。
+///
+/// 两条路：先用 Shell 自己的 `SHOpenFolderAndSelectItems`（会打开所在目录并选中它）；
+/// 失败再退回 `explorer.exe /select, <路径>`——开关和路径分两个参数给，
+/// 免得 `Command` 把整串包进引号、explorer 认不出开关（上一版落到「文档」就是这么坏的）。
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
-    // 以前用 `explorer.exe /select,<路径>` 一整串当一个参数扔过去。
-    // 真机上它开出来的窗口标题是「文档」——因为 `Command` 会给带空格的参数整体加引号，
-    // 变成 `"/select,C:\…\DeepSeek Bot\AGENTS.md"`，explorer 把开头的引号当成开关的一部分，
-    // 认不出这个开关，就退回了默认的「文档」。
-    // 改用 Shell 的正式接口：先把这个路径变成 PIDL，再让资源管理器打开它所在的目录并选中它。
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
-    if pidl.is_null() {
-        tree_log(&format!(
-            "TREE_REVEAL api=SHOpenFolderAndSelectItems path={} il_create=failed（退回 explorer 开关）",
-            path.display()
-        ));
-        let arg = format!("/select,{}", path.display());
-        let _ = no_window(Command::new("explorer.exe")).arg(&arg).spawn();
-        return;
-    }
-    let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
-    unsafe { ILFree(pidl) };
-    tree_log(&format!(
-        "TREE_REVEAL api=SHOpenFolderAndSelectItems path={} hr=0x{:08X}",
-        path.display(),
-        hr as u32
+    let t0 = std::time::Instant::now();
+    let force_fallback = std::env::var("BIHE_REVEAL_FALLBACK").is_ok();
+    reveal_log(&format!(
+        "TREE_REVEAL start path={} force_fallback={force_fallback}",
+        path.display()
     ));
-    if hr != 0 {
-        // 接口失败才退回开关式：`/select,` 与路径分两个参数给，
-        // 只让 `Command` 去引号化路径本身，开关不会被包进引号里。
-        let _ = no_window(Command::new("explorer.exe"))
-            .arg("/select,")
-            .arg(path)
-            .spawn();
-        tree_log(&format!(
-            "TREE_REVEAL fallback=explorer /select, <path>（接口失败，hr=0x{:08X}）",
-            hr as u32
-        ));
+
+    if !force_fallback {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+        if pidl.is_null() {
+            reveal_log(&format!(
+                "TREE_REVEAL api=SHOpenFolderAndSelectItems result=ILCreateFromPathW_failed path={}",
+                path.display()
+            ));
+        } else {
+            let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+            unsafe { ILFree(pidl) };
+            reveal_log(&format!(
+                "TREE_REVEAL api=SHOpenFolderAndSelectItems path={} hr=0x{:08X} ms={:.1}",
+                path.display(),
+                hr as u32,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+            if hr == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    // 回退：开关与路径分成两个参数
+    let mut cmd = no_window(Command::new("explorer.exe"));
+    cmd.arg("/select,").arg(path);
+    let shown = format!("explorer.exe /select, \"{}\"", path.display());
+    match cmd.spawn() {
+        Ok(_child) => {
+            reveal_log(&format!(
+                "TREE_REVEAL fallback cmd={shown} spawned=true ms={:.1}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+            // explorer 是异步的：spawn 成功不代表定位成功，这里只能如实写「已发起」
+            Err("已改用 explorer 开关式，请看一眼窗口标题对不对".to_string())
+        }
+        Err(e) => {
+            reveal_log(&format!("TREE_REVEAL fallback cmd={shown} spawned=false err={e}"));
+            Err(format!("打开资源管理器失败：{e}"))
+        }
     }
 }
 
@@ -5039,8 +5081,16 @@ impl eframe::App for App {
                             .cloned()
                             .or_else(|| self.files.first().cloned())
                             .unwrap_or_else(|| self.root.clone());
-                        reveal_in_explorer(&target);
-                        tree_log(&format!("MENU_DEMO reveal {}", target.display()));
+                        match reveal_in_explorer(&target) {
+                            Ok(()) => tree_log(&format!(
+                                "MENU_DEMO reveal {} -> ok",
+                                target.display()
+                            )),
+                            Err(e) => tree_log(&format!(
+                                "MENU_DEMO reveal {} -> {e}",
+                                target.display()
+                            )),
+                        }
                     }
                     "newdir" => {
                         match self.create_dir_here(self.root.clone(), "b-test") {
@@ -7653,7 +7703,10 @@ impl eframe::App for App {
                         ctx.copy_text(p);
                     }
                     if let Some(p) = act.reveal {
-                        reveal_in_explorer(&p);
+                        // 失败必须留痕：状态栏说一句，别让「点了没反应」成为唯一现象
+                        if let Err(e) = reveal_in_explorer(&p) {
+                            self.status = e;
+                        }
                     }
                     if let Some(p) = act.rename {
                         let name = p
