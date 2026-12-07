@@ -815,8 +815,10 @@ struct Doc {
     base: Option<u64>,
     /// 载入/上次保存时磁盘那一版的哈希。落盘前跟它比，能发现「别的程序改过了」。
     disk_hash: Option<u64>,
-    /// 磁盘上那份跟编辑器里比已经变了（窗口重新获得焦点时查出来的）
+    /// 磁盘上那份跟编辑器里比已经变了
     external: bool,
+    /// 读到/保存时的磁盘指纹（mtime 秒, 长度）
+    disk_fp: Option<(u64, u64)>,
 }
 
 impl Doc {
@@ -829,6 +831,7 @@ impl Doc {
             dirty: false,
             disk_hash: h,
             external: false,
+            disk_fp: None,
             path,
             base: None,
         })
@@ -1060,6 +1063,8 @@ struct App {
     draft_hash: Option<(usize, u64)>,
     /// 上一帧窗口是不是前台：只有「从别处切回来」那一刻才查盘
     was_focused: bool,
+    /// 上次做指纹比对的时间（2 秒一次）
+    last_disk_poll: std::time::Instant,
     reload_external: bool,
     keep_mine: bool,
     find_query: String,
@@ -1591,6 +1596,28 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// 草稿目录：%LOCALAPPDATA%\bihe\draft。进程被强杀时唯一还能留下东西的地方。
+/// 磁盘指纹：修改时间（秒）与长度。只 stat，不读全文，微秒级。
+/// 外部改动检测先比这个，指纹变了才去读文件算哈希。
+fn disk_fp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let secs = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((secs, m.len()))
+}
+
+/// 写一行调试日志（只有设了 BIHE_NEWDIR_LOG 才写）。
+fn ext_log(msg: &str) {
+    let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 fn draft_dir() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -2159,6 +2186,7 @@ impl App {
             drafts: load_drafts(),
             draft_hash: None,
             was_focused: true,
+            last_disk_poll: std::time::Instant::now(),
             reload_external: false,
             keep_mine: false,
             find_query: String::new(),
@@ -2280,6 +2308,16 @@ impl App {
         }
         if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
             app.show_settings = true;
+        }
+        if std::env::var("BIHE_EXTERNAL_DEMO").is_ok() {
+            if let Some(d) = app.tabs.get(app.active) {
+                let fp = disk_fp(&d.path);
+                ext_log(&format!(
+                    "EXT demo start path={} fp={fp:?} hash={:?}",
+                    d.path.display(),
+                    d.disk_hash
+                ));
+            }
         }
         if let Ok(target) = std::env::var("BIHE_DELDEMO") {
             // 删除这条链（校验 → 关标签 → 回收站/硬删 → 刷新）在这台机器上点不了，
@@ -2872,6 +2910,7 @@ impl App {
         d.dirty = false;
         d.base = None;
         d.disk_hash = file_hash(&path);
+        d.disk_fp = disk_fp(&path);
         // 存住了，草稿就没用了：留着下次开机会白问一句
         drop_draft(&path);
         self.draft_hash = None;
@@ -2900,6 +2939,8 @@ impl App {
                 d.dirty = false;
                 d.base = None;
                 d.disk_hash = file_hash(&d.path);
+                d.disk_fp = disk_fp(&d.path);
+                d.external = false;
                 self.status = "已从磁盘重读".into();
             }
             Err(e) => self.status = format!("读不出来：{e}"),
@@ -4215,17 +4256,52 @@ impl eframe::App for App {
         // 外部改动：只在「窗口重新获得焦点」这一下查一次，不轮询。
         // 查盘的时机跟着「人从别的程序切回来」走，不跟着帧走——每帧查盘会白耗磁盘。
         {
-            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-            if focused && !self.was_focused {
-                for d in self.tabs.iter_mut() {
-                    if let Some(known) = d.disk_hash {
-                        if file_hash(&d.path) != Some(known) {
+            // focused 拿不到（None）时按「没变」处理：以前按 true 处理，于是永远看不到
+            // 假→真的跳变，检测条件一次都不成立——这就是提示条不出现的原因。
+            let focused_now = ctx.input(|i| i.viewport().focused);
+            if let Some(f) = focused_now {
+                if f && !self.was_focused {
+                    ext_log(&format!("EXT focus-in fired, tabs={}", self.tabs.len()));
+                    for d in self.tabs.iter_mut() {
+                        let changed = match d.disk_hash {
+                            Some(known) => file_hash(&d.path) != Some(known),
+                            None => false,
+                        };
+                        ext_log(&format!(
+                            "EXT check path={} changed={changed}",
+                            d.path.display()
+                        ));
+                        if changed {
                             d.external = true;
                         }
                     }
                 }
+                self.was_focused = f;
             }
-            self.was_focused = focused;
+            // 兜底：焦点事件在这台机器上不一定来，所以每 2 秒比一次「内存里记的指纹」，
+            // 只对当前这个文件做一次 stat（微秒级），指纹变了才读全文算哈希。
+            // 不是每帧查盘：每帧查的是内存里的两个数。
+            if self.last_disk_poll.elapsed().as_secs_f64() > 2.0 {
+                self.last_disk_poll = std::time::Instant::now();
+                if let Some(d) = self.tabs.get_mut(self.active) {
+                    let now_fp = disk_fp(&d.path);
+                    if let (Some(old), Some(new)) = (d.disk_fp, now_fp) {
+                        if old != new {
+                            if let Some(known) = d.disk_hash {
+                                if file_hash(&d.path) != Some(known) {
+                                    d.external = true;
+                                    ext_log(&format!(
+                                        "EXT poll detected path={} fp_old={old:?} fp_new={new:?}",
+                                        d.path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    } else if d.disk_fp.is_none() {
+                        d.disk_fp = now_fp;
+                    }
+                }
+            }
         }
 
         // 草稿：这里只处理「脏了就有草稿」。每帧算一次当前文本的哈希，变了才写盘，
@@ -7353,6 +7429,21 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 磁盘指纹：文件变长了就该看得出来；同一个文件连读两次要稳定。
+    #[test]
+    fn disk_fingerprint_changes() {
+        let base = tmpdir("fp");
+        let f = base.join("a.txt");
+        std::fs::write(&f, "a\n").unwrap();
+        let f1 = disk_fp(&f).expect("要有指纹");
+        let f2 = disk_fp(&f).expect("再读一次");
+        assert_eq!(f1, f2, "没改就该稳定");
+        std::fs::write(&f, "a\nb\nc\n").unwrap();
+        let f3 = disk_fp(&f).expect("改动后");
+        assert_ne!(f1.1, f3.1, "长度变了必须看得出来");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 草稿键要稳定：同一个路径永远同一个键，不同路径不许撞。
