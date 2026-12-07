@@ -214,6 +214,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+F", "在当前文件里查找"),
     ("Ctrl+Shift+F", "全项目搜索"),
     ("Ctrl+G", "git 改动面板"),
+    ("Ctrl+Shift+G", "跳到指定行"),
     ("Ctrl+M", "跳到配对的括号"),
     ("Ctrl+1 / 2 / 3", "AI：解释 / 补注释 / 修改选中段"),
     ("Ctrl+Alt+1", "布局：专注（收起文件栏与所有面板）"),
@@ -967,6 +968,8 @@ enum DlgKind {
     New,
     NewDir,
     Rename,
+    /// 跳到指定行
+    Goto,
 }
 
 /// 关之前要问一下：关某个标签，还是关整个程序
@@ -1099,6 +1102,8 @@ struct App {
     dialog_focus: bool,
     /// 刚建完文件夹：把树滚到选中那一行，别让它停在看不见的地方
     tree_scroll_to_sel: bool,
+    /// 自检用：第一帧有编辑器时跳到这一行
+    pending_goto: Option<usize>,
     /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
     galley_cache: GalleyCache,
 }
@@ -1562,6 +1567,15 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 校验「新建文件夹 / 新建文件」的输入：允许相对路径（`docs/notes`），
 /// 中间层不存在就一起建；但下面这四条一条都不能松：
 /// 空、绝对路径（`C:\`、以 `/` 或 `\` 开头）、含 `..`、Windows 非法字符。
+/// 跳行输入：只认 1..=total 的整数，越界要说清范围。
+fn goto_target(raw: &str, total: usize) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 && n <= total.max(1) => Ok(n),
+        Ok(n) => Err(format!("第 {n} 行超出范围（本文件 {total} 行）")),
+        Err(_) => Err("只认数字，例如 8888".into()),
+    }
+}
+
 fn validate_rel_path(input: &str) -> Result<Vec<String>, String> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -1906,6 +1920,7 @@ impl App {
             dialog_parent: None,
             dialog_focus: false,
             tree_scroll_to_sel: false,
+            pending_goto: std::env::var("BIHE_GOTO_DEMO").ok().and_then(|s| s.trim().parse::<usize>().ok()),
             brand_tex: None,
             git: GitInfo::default(),
             pending_close: None,
@@ -3858,6 +3873,28 @@ impl eframe::App for App {
             self.pending_close = Some(CloseAsk::Quit);
         }
 
+        // 自检：BIHE_GOTO_DEMO 设了行号，第一帧有编辑器就跳过去，把结果写日志。
+        // 键盘在这台机器上投不进窗口，只能用这条跑同一段代码。
+        if let Some(n) = self.pending_goto.take() {
+            if self.editor_id.is_some() {
+                let total = self.tabs.get(self.active).map(|d| d.text.lines().count()).unwrap_or(0);
+                self.jump_to_line(ctx, n);
+                let line = match goto_target(&n.to_string(), total) {
+                    Ok(v) => format!("GOTO line={v} total={total}"),
+                    Err(e) => format!("GOTO_ERR {e}"),
+                };
+                if let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+                eprintln!("{line}");
+            } else {
+                self.pending_goto = Some(n);
+            }
+        }
+
         let mods = ctx.input(|i| i.modifiers.command);
         let alt = ctx.input(|i| i.modifiers.alt);
         if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
@@ -3924,7 +3961,19 @@ impl eframe::App for App {
             self.quick_query.clear();
         }
         // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) {
+        // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && ctx.input(|i| i.modifiers.shift) {
+            self.dialog = FileDialog {
+                open: true,
+                kind: DlgKind::Goto,
+                value: String::new(),
+                hint: "跳到第几行（1 到本文件行数）".into(),
+                err: None,
+            };
+            self.dialog_focus = true;
+        }
+        // 开了 shift 的那条已经处理过 G，这里把它挡掉，免得同时开关 git 面板
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && !ctx.input(|i| i.modifiers.shift) {
             self.git_panel = !self.git_panel;
             if self.git_panel && self.git_diff_path.is_empty() {
                 if let Some((p, _)) = self.git.files.first().cloned() {
@@ -6024,6 +6073,7 @@ impl eframe::App for App {
                 DlgKind::New => "新建文件",
                 DlgKind::NewDir => "新建文件夹",
                 DlgKind::Rename => "重命名",
+                DlgKind::Goto => "跳到行",
             };
             egui::Window::new(title)
                 .open(&mut open)
@@ -6093,6 +6143,22 @@ impl eframe::App for App {
                                     self.rename_file(&from, v.trim());
                                 }
                                 self.dialog.open = false;
+                            }
+                            DlgKind::Goto => {
+                                let raw = self.dialog.value.trim().to_string();
+                                let total = self
+                                    .tabs
+                                    .get(self.active)
+                                    .map(|d| d.text.lines().count())
+                                    .unwrap_or(0);
+                                match goto_target(&raw, total) {
+                                    Ok(n) => {
+                                        self.jump_to_line(ctx, n);
+                                        self.status = format!("跳到第 {n} 行（共 {total} 行）");
+                                        self.dialog.open = false;
+                                    }
+                                    Err(e) => self.dialog.err = Some(e),
+                                }
                             }
                         }
                     }
@@ -6505,6 +6571,17 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 跳行输入：1 到总行数收，越界和乱写都当场说清。
+    #[test]
+    fn goto_accepts_only_in_range() {
+        assert_eq!(goto_target("8888", 12000).unwrap(), 8888);
+        assert_eq!(goto_target(" 1 ", 12000).unwrap(), 1);
+        assert!(goto_target("0", 12000).is_err(), "0 行不存在");
+        assert!(goto_target("12001", 12000).is_err(), "超出总行数要拒");
+        assert!(goto_target("abc", 12000).is_err(), "非数字要拒");
+        assert!(goto_target("", 12000).is_err(), "空要拒");
     }
 
     /// 输入规则：允许相对路径（多级），四条越界一条都不许松。
