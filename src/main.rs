@@ -822,6 +822,17 @@ fn split_line_col(s: &str) -> Option<(usize, usize)> {
     Some((n, 0))
 }
 
+/// 会浮在编辑器上面的东西。浮层同一时刻只许出现一个——以前它们各管各的，
+/// 草稿提示、快速打开、跳到行能同时挂在屏上互相压着。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    QuickOpen,
+    Settings,
+    Dialog,
+    Replace,
+    Drafts,
+}
+
 struct Doc {
     path: PathBuf,
     text: String,
@@ -1077,6 +1088,8 @@ struct App {
     replace_snapshot: Vec<(PathBuf, String)>,
     /// 上次没存下来的草稿（路径, 内容），启动时读出来问一句要不要恢复
     drafts: Vec<(PathBuf, String)>,
+    /// 草稿提示被别的浮层让过位：不再自动弹，免得一直压在最底下
+    drafts_closed: bool,
     /// 上次写草稿时的（活动标签, 文本哈希）：没变就不重复写盘
     draft_hash: Option<(usize, u64)>,
     /// 上一帧窗口是不是前台：只有「从别处切回来」那一刻才查盘
@@ -2223,6 +2236,7 @@ impl App {
             replace_focus: false,
             replace_snapshot: Vec::new(),
             drafts: load_drafts(),
+        drafts_closed: false,
             draft_hash: None,
             was_focused: true,
             last_disk_poll: std::time::Instant::now(),
@@ -2595,6 +2609,7 @@ impl App {
 
     /// 打开「新建文件夹」对话框。工具栏与右键菜单都走这里，只有一份。
     fn open_new_dir_dialog(&mut self, parent: std::path::PathBuf) {
+        self.raise(Overlay::Dialog);
         self.dialog = FileDialog {
             open: true,
             kind: DlgKind::NewDir,
@@ -2801,6 +2816,12 @@ impl App {
                 self.active = self.tabs.len() - 1;
             }
         }
+        // 标签全关了，挂在屏上的浮层就失去对象了（跳到行指向「本文件」，
+        // 替换指向当前文件）。留着它就是在问一个不存在的文件，收掉。
+        if self.tabs.is_empty() {
+            self.dialog.open = false;
+            self.replace_open = false;
+        }
         self.save_session();
     }
 
@@ -2959,6 +2980,27 @@ impl App {
         match secret::save(&self.cfg) {
             Ok(_) => self.status = format!("字号 {}", self.cfg.font_or_default()),
             Err(e) => self.status = format!("字号改了，但没存进配置：{e}"),
+        }
+    }
+
+    /// 开浮层：先把其它浮层收起来，再开这一个。浮层不许叠着。
+    fn raise(&mut self, which: Overlay) {
+        if which != Overlay::QuickOpen {
+            self.quick_open = false;
+        }
+        if which != Overlay::Settings {
+            self.show_settings = false;
+        }
+        if which != Overlay::Dialog {
+            self.dialog.open = false;
+        }
+        if which != Overlay::Replace {
+            self.replace_open = false;
+        }
+        // 草稿提示是启动时那次询问：只要别的浮层要出来，它就退位。
+        // 数据还在草稿目录里，下次打开同一个文件照样会问。
+        if which != Overlay::Drafts {
+            self.drafts_closed = true;
         }
     }
 
@@ -4527,6 +4569,7 @@ impl eframe::App for App {
         }
         if hit(ctx, egui::Modifiers::COMMAND, egui::Key::P) {
             key_log("ctrlP hit -> quick_open=true");
+            self.raise(Overlay::QuickOpen);
             self.quick_open = true;
             self.quick_query.clear();
         }
@@ -4632,6 +4675,8 @@ impl eframe::App for App {
                 } else {
                     self.status = "这里没有可以注释的行".into();
                 }
+            } else {
+                self.status = "先打开一个文件，再切换注释".into();
             }
         }
         if let Some(r) = new_sel_out.take() {
@@ -4639,13 +4684,20 @@ impl eframe::App for App {
         }
         // Ctrl+H 打开「当前文件替换」。不看焦点在不在编辑区——按了就开。
         if hit(ctx, egui::Modifiers::COMMAND, egui::Key::H) {
-            self.replace_open = true;
-            self.replace_focus = true;
-            self.replace_note.clear();
+            if self.tabs.is_empty() {
+                self.status = "先打开一个文件，再替换".into();
+            } else {
+                self.raise(Overlay::Replace);
+                self.replace_open = true;
+                self.replace_focus = true;
+                self.replace_note.clear();
+            }
         }
         // Ctrl+W 关当前标签：走 close_tab，脏的会先弹保存三选一，不静默丢改动
         if hit(ctx, egui::Modifiers::COMMAND, egui::Key::W) {
-            if !self.tabs.is_empty() {
+            if self.tabs.is_empty() {
+                self.status = "没有打开的文件".into();
+            } else {
                 self.close_tab(self.active);
             }
         }
@@ -4658,14 +4710,20 @@ impl eframe::App for App {
         }
         // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
         if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G) {
-            self.dialog = FileDialog {
-                open: true,
-                kind: DlgKind::Goto,
-                value: String::new(),
-                hint: "跳到第几行（1 到本文件行数）".into(),
-                err: None,
-            };
-            self.dialog_focus = true;
+            // 没有打开文件时不给弹窗：本文件 0 行，写「1 到本文件行数」是句空话
+            if self.tabs.is_empty() {
+                self.status = "先打开一个文件，再跳到指定行".into();
+            } else {
+                self.raise(Overlay::Dialog);
+                self.dialog = FileDialog {
+                    open: true,
+                    kind: DlgKind::Goto,
+                    value: String::new(),
+                    hint: "跳到第几行（1 到本文件行数）".into(),
+                    err: None,
+                };
+                self.dialog_focus = true;
+            }
         }
         // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
         // 上面带 Shift 的那条已经把事件吃掉了，这里不会再同时开关面板。
@@ -4755,6 +4813,7 @@ impl eframe::App for App {
                 // E8E5 在 14px 下画出来和保存（E74E 软盘）几乎一样，都是个文档轮廓，
                 // 一排里出现两个同样的图形就是上面那次「图标显示错误」的直接原因。
                 if icon_button(ui, "\u{E838}", "打开（Ctrl+P）").clicked() {
+                    self.raise(Overlay::QuickOpen);
                     self.quick_open = true;
                     self.quick_query.clear();
                 }
@@ -4901,7 +4960,8 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     if icon_button(ui, "\u{E713}", "设置").clicked() {
-                        self.show_settings = true;
+                        self.raise(Overlay::Settings);
+                    self.show_settings = true;
                     }
                     ui.add_space(4.0);
                     let ai_on = self.right == Some(RightView::Ai);
@@ -6809,6 +6869,11 @@ impl eframe::App for App {
         // 快速打开
         if self.quick_open {
             let mut open = self.quick_open;
+            // Esc 收起面板：以前只能点右上角的叉。
+            // 不能直接在闭包里改 self.quick_open——闭包结束前那句 `self.quick_open = open`
+            // 会把它盖回去（第一次就这么白改了）；也不能改 open，它正被 .open(&mut open) 借着。
+            // 所以闭包里只落一个标记，出了闭包再决定。
+            let mut esc_close = false;
             let qo = egui::Window::new("快速打开")
                 .open(&mut open)
                 .collapsible(false)
@@ -6876,7 +6941,13 @@ impl eframe::App for App {
                         self.open(p);
                         self.quick_open = false;
                     }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        esc_close = true;
+                    }
                 });
+            if esc_close {
+                open = false;
+            }
             if let Some(inner) = &qo {
                 key_log(&format!(
                     "quick_open painted rect={:?} files={} recent={}",
@@ -6983,8 +7054,9 @@ impl eframe::App for App {
             }
         }
 
-        // 上次没存下来的草稿：开窗就问一句，不自动往编辑器里塞东西
-        if !self.drafts.is_empty() {
+        // 上次没存下来的草稿：开窗就问一句，不自动往编辑器里塞东西。
+        // 被别的浮层让过位就不再自动弹（drafts_closed），免得一直压在最底下。
+        if !self.drafts.is_empty() && !self.drafts_closed {
             let mut open = true;
             let items = self.drafts.clone();
             egui::Window::new("上次有未保存的内容，要恢复吗")
