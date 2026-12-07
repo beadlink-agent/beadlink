@@ -538,6 +538,9 @@ fn already_running() -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    // 计时起点钉在进程入口：TREE 日志里的 since 才是「从启动到这一帧多久」，
+    // 不然它是从第一次写日志那会儿才起算的，首帧永远是 0。
+    log_t0();
     // 已经有一个在跑了？把它提到前面，这个进程直接结束
     if already_running() {
         return Ok(());
@@ -628,6 +631,58 @@ fn main() -> eframe::Result<()> {
     }
 
     // --bench <文件>：量一次语法着色排版要多久，冷（第一次）与热（缓存命中）各一次。
+    // --bench-tree <根>：不开窗口，只量文件树这条路——扫盘、摊树、每帧克隆，各多少毫秒。
+    if let Some(pos) = argv.iter().position(|a| a == "--bench-tree") {
+        let root = argv
+            .iter()
+            .skip(pos + 1)
+            .find(|a| !a.starts_with("--"))
+            .cloned()
+            .unwrap_or_default();
+        if root.is_empty() {
+            println!("FAIL: 要给一个根目录");
+            std::process::exit(2);
+        }
+        let root = PathBuf::from(root);
+
+        let t = std::time::Instant::now();
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        walk_all(&root, &mut files, &mut dirs);
+        let walk_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 每帧都要克隆一遍清单：这笔成本单列出来，它跟「摊树」是两笔钱
+        let t = std::time::Instant::now();
+        let mut cloned: Vec<PathBuf> = Vec::new();
+        for _ in 0..5 {
+            cloned = files.clone();
+        }
+        let clone_ms = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let collapsed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let t = std::time::Instant::now();
+        let rows = build_tree_rows(&root, &cloned, &dirs, &collapsed);
+        let build_first_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let mut total = 0.0f64;
+        let runs = 10;
+        for _ in 0..runs {
+            let t = std::time::Instant::now();
+            let r = build_tree_rows(&root, &cloned, &dirs, &collapsed);
+            total += t.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(r.len());
+        }
+        println!(
+            "根 {}\n扫盘一趟：文件 {} 条 + 目录 {} 条，共 {walk_ms:.1} ms\n每帧克隆清单 {clone_ms:.2} ms\n摊树：第一次 {build_first_ms:.2} ms，之后每次平均 {:.2} ms\n摊出来的行数 {}\n一帧合计（克隆+摊树）约 {:.2} ms",
+            root.display(),
+            files.len(),
+            dirs.len(),
+            total / runs as f64,
+            rows.len(),
+            clone_ms + total / runs as f64,
+        );
+        std::process::exit(0);
+    }
+
     if let Some(pos) = argv.iter().position(|a| a == "--bench") {
         let file = argv
             .iter()
@@ -1300,6 +1355,13 @@ struct App {
     replace_focus: bool,
     /// 上一次全项目替换前的快照（路径, 旧内容），用来整批撤销
     replace_snapshot: Vec<(PathBuf, String)>,
+    /// 启动时后台扫盘的结果通道：先出窗口、再填树，别让首帧等两秒
+    scan_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    /// 文件树的行缓存：键没变就直接用，不再每帧重新摊一次树
+    tree_rows: Vec<TreeRow>,
+    tree_key: Option<TreeKey>,
+    /// 文件清单的代号，refresh() 每跑一次加一
+    files_gen: u64,
     /// 上次没存下来的草稿（路径, 内容），启动时读出来问一句要不要恢复
     drafts: Vec<(PathBuf, String)>,
     /// 草稿提示被别的浮层让过位：不再自动弹，免得一直压在最底下
@@ -1612,13 +1674,18 @@ fn build_tree_rows(
     dirs: &[PathBuf],
     collapsed: &std::collections::HashSet<PathBuf>,
 ) -> Vec<TreeRow> {
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(files.len() + dirs.len());
     let mut done: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // 目录也当成树的一等条目：空目录没有文件路径可推，只能自己进来。
     // 合并成一条有序流再走同一套算法，顺序与只有文件时完全一致。
-    let mut entries: Vec<&PathBuf> = files.iter().chain(dirs.iter()).collect();
-    entries.sort();
-    for f in entries {
+    //
+    // 是不是目录直接看它来自哪条清单，**不调 is_dir()**：以前每条 entry 都 stat 一次，
+    // 2 万条就是 2 万次系统调用，真机上摊一次树要 1 秒，主要就花在这。
+    let mut entries: Vec<(&PathBuf, bool)> = Vec::with_capacity(files.len() + dirs.len());
+    entries.extend(files.iter().map(|p| (p, false)));
+    entries.extend(dirs.iter().map(|p| (p, true)));
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (f, entry_is_dir) in entries {
         let rel = f.strip_prefix(root).unwrap_or(f);
         let comps: Vec<String> = rel
             .components()
@@ -1638,7 +1705,7 @@ fn build_tree_rows(
             }
         }
         if !skip {
-            if f.is_dir() {
+            if entry_is_dir {
                 let depth = comps.len().saturating_sub(1);
                 if done.insert(f.clone()) {
                     rows.push(TreeRow::Dir(f.clone(), depth, collapsed.contains(f)));
@@ -1856,6 +1923,88 @@ fn disk_fp(path: &std::path::Path) -> Option<(u64, u64)> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     Some((secs, m.len()))
+}
+
+/// 文件树行的缓存键：这些东西一变，行就得重建；否则每帧都白摊一遍。
+#[derive(Clone, PartialEq)]
+struct TreeKey {
+    root: PathBuf,
+    /// 文件清单的代号：refresh() 一次加一，比「条数有没有变」可靠
+    gen: u64,
+    filter: String,
+    collapsed: std::collections::HashSet<PathBuf>,
+}
+
+/// 文件树计时探针：只有设了 BIHE_TREE_LOG=<文件> 才写。
+///
+/// 回答的是「卡在哪一层」：每帧克隆 1.7 万条路径花多久、把清单摊成树花多久、
+/// 相邻两帧隔多久。滚动时文件树每帧都要重画，所以 dt 就是滚起来顺不顺的读数。
+fn tree_log(msg: &str) {
+    let Ok(path) = std::env::var("BIHE_TREE_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 有没有开自检开关。自检要当场看文件清单，所以那些情况下扫盘仍走同步。
+fn has_self_check() -> bool {
+    const NAMES: &[&str] = &[
+        "BIHE_SEARCH_DEMO",
+        "BIHE_PROPOSAL_DEMO",
+        "BIHE_AI_DEMO",
+        "BIHE_SETTINGS_DEMO",
+        "BIHE_EXTERNAL_DEMO",
+        "BIHE_DELDEMO",
+        "BIHE_NEWDIR_DEMO",
+        "BIHE_PROBLEMS_DEMO",
+        "BIHE_RUN_DEMO",
+        "BIHE_MAP_DEMO",
+        "BIHE_CHECK_DEMO",
+        "BIHE_WRAP_DEMO",
+        "BIHE_SEL_DEMO",
+        "BIHE_CTX_DEMO",
+        "BIHE_FIND_DEMO",
+        "BIHE_GOTO_DEMO",
+        "BIHE_ENC_DEMO",
+        "BIHE_CTRLP_DEMO",
+    ];
+    NAMES.iter().any(|n| std::env::var(n).is_ok())
+}
+
+fn tree_probe_on() -> bool {
+    std::env::var("BIHE_TREE_LOG").is_ok()
+}
+
+/// 树画完之后记一行：since=进程起到这一帧多久（首帧可用就看它），
+/// dt=离上一帧多久，clone/build=这一帧在文件树上花的两笔时间。
+fn tree_probe_end(
+    work_start: std::time::Instant,
+    rebuild: bool,
+    files: usize,
+    rows: usize,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let dt = {
+        let m = LAST.get_or_init(|| std::sync::Mutex::new(None));
+        let mut g = match m.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let dt = g.map(|p: std::time::Instant| p.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+        *g = Some(std::time::Instant::now());
+        dt
+    };
+    let work_ms = work_start.elapsed().as_secs_f64() * 1000.0;
+    let since = log_t0().elapsed().as_secs_f64() * 1000.0;
+    tree_log(&format!(
+        "TREE f={n} since={since:.1} dt={dt:.2} rebuild={} work={work_ms:.3} files={files} rows={rows}",
+        if rebuild { 1 } else { 0 }
+    ));
 }
 
 /// 写一行调试日志（只有设了 BIHE_NEWDIR_LOG 才写）。
@@ -2560,7 +2709,11 @@ impl App {
             search_replace: String::new(),
             replace_focus: false,
             replace_snapshot: Vec::new(),
-            drafts: load_drafts(),
+            scan_rx: None,
+        tree_rows: Vec::new(),
+        tree_key: None,
+        files_gen: 0,
+        drafts: load_drafts(),
         drafts_closed: false,
         prog_undo: Vec::new(),
             draft_hash: None,
@@ -2650,7 +2803,13 @@ impl App {
             brand,
             egui::TextureOptions::LINEAR,
         ));
-        app.refresh();
+        // 启动这条路：扫盘放到后台，首帧不等它。
+        // 自检开关（BIHE_*_DEMO）当场就要用文件清单，那些情况仍走同步。
+        if has_self_check() {
+            app.refresh();
+        } else {
+            app.start_scan_async();
+        }
         // 回到上次离开的地方：把上次开着的文件重新打开，并停在那个标签上。
         // 命令行显式给了文件时不覆盖它——那是「从这里打开」的意思。
         if open_file.is_none() {
@@ -3075,12 +3234,54 @@ impl App {
         Ok(target)
     }
 
+    /// 后台扫盘：窗口先出来，清单扫完再填。只给启动用——
+    /// 建完文件/目录那些地方紧接着要用新清单，那里仍是同步的 refresh()。
+    fn start_scan_async(&mut self) {
+        let root = self.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            walk_all(&root, &mut files, &mut dirs);
+            let _ = tx.send((files, dirs));
+        });
+        self.scan_rx = Some(rx);
+        self.status = "正在列目录…".into();
+    }
+
+    /// 每帧看一眼后台扫盘的结果；拿到了就填进树，并让树的行缓存失效。
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.scan_rx else { return };
+        match rx.try_recv() {
+            Ok((files, dirs)) => {
+                let n = files.len();
+                self.files = files;
+                self.dirs = dirs;
+                self.files_gen = self.files_gen.wrapping_add(1);
+                self.tree_key = None;
+                self.scan_rx = None;
+                self.cmds = load_project_cmds(&self.root);
+                self.refresh_git();
+                self.status = format!("列目录完成：{n} 个文件");
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // 还没扫完：接着要帧，扫完那一刻才能立刻填上
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.status = "列目录失败了，按顶栏刷新再试".into();
+            }
+        }
+    }
+
     fn refresh(&mut self) {
+        self.files_gen = self.files_gen.wrapping_add(1);
         let mut out = Vec::new();
-        walk(&self.root, &mut out);
-        self.files = out;
         let mut dout = Vec::new();
-        walk_dirs(&self.root, &mut dout);
+        walk_all(&self.root, &mut out, &mut dout);
+        self.files = out;
         self.dirs = dout;
         self.cmds = load_project_cmds(&self.root);
         self.refresh_git();
@@ -3818,6 +4019,37 @@ impl App {
 
 /// 收集目录（含空目录）。文件那份走 walk，两份合起来才是完整的一棵树：
 /// 只从文件路径推目录的话，刚建好的空文件夹根本进不来，点了「新建文件夹」会像没反应。
+/// 一趟扫盘同时收「要列出来的文件」与「目录」。
+///
+/// 以前是两趟递归（walk 收文件、walk_dirs 收目录），实测大根 1.4s + 1.6s。
+/// 两趟里的 read_dir、stat 完全是重复劳动，合成一趟就省一半。
+fn walk_all(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut items: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    items.sort();
+    for p in items {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.')
+            || matches!(name, "target" | "node_modules" | "__pycache__" | "bin")
+        {
+            continue;
+        }
+        if p.is_dir() {
+            dirs.push(p.clone());
+            walk_all(&p, files, dirs);
+        } else {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(
+                ext,
+                "rs" | "py" | "ps1" | "psm1" | "js" | "ts" | "java" | "md" | "json" | "toml"
+                    | "yml" | "yaml" | "html" | "css" | "txt"
+            ) {
+                files.push(p);
+            }
+        }
+    }
+}
+
 fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut items: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -4558,6 +4790,18 @@ fn layouter_for(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 首帧切一刀：这一行在 update 一进来就写，跟 TREE（树画完之后）比，
+        // 就能分出「窗口/字体初始化」和「第一帧在画什么」各占多少。
+        if tree_probe_on() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static FIRST: AtomicU64 = AtomicU64::new(0);
+            if FIRST.fetch_add(1, Ordering::Relaxed) == 0 {
+                let since = log_t0().elapsed().as_secs_f64() * 1000.0;
+                tree_log(&format!("FIRST update since={since:.1} ms"));
+            }
+        }
+        // 后台扫盘扫完了就填树（启动那条路）
+        self.poll_scan(ctx);
         // 窗口句柄要等系统建好窗口才有，前几帧找不到就下一帧再试
         if !self.titlebar_done && set_dark_titlebar() {
             self.titlebar_done = true;
@@ -6515,32 +6759,60 @@ impl eframe::App for App {
                 // 筛选时把筛选框清掉的状态另算一遍，免得回车用旧值
                 let q = self.tree_filter.trim().to_lowercase();
                 // 只在名字上匹配：路径匹配会把整目录都带出来，反而更难找
-                let shown_files: Vec<PathBuf> = if q.is_empty() {
-                    self.files.clone()
-                } else {
-                    self.files
-                        .iter()
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|s| s.to_str())
-                                .map(|n| n.to_lowercase().contains(&q))
-                                .unwrap_or(false)
-                        })
-                        .cloned()
-                        .collect()
-                };
+                let probe = tree_probe_on();
+                if probe {
+                    // 持续重绘才量得到帧间隔；平时程序是「有事才画」，空闲没有 dt 可比
+                    ctx.request_repaint();
+                }
                 // 筛选时忽略折叠状态，否则命中的文件藏在收起的目录里看不见
                 let collapsed = if filtering {
                     std::collections::HashSet::new()
                 } else {
                     self.collapsed_dirs.clone()
                 };
+                let key = TreeKey {
+                    root: self.root.clone(),
+                    gen: self.files_gen,
+                    filter: q.clone(),
+                    collapsed,
+                };
+                let rebuild = self.tree_key.as_ref() != Some(&key);
                 let root = self.root.clone();
                 let active_path = self.tabs.get(self.active).map(|d| d.path.clone());
-                let rows = build_tree_rows(&self.root, &shown_files, &self.dirs, &collapsed);
+                let t_work = std::time::Instant::now();
+                let rows: Vec<TreeRow> = if rebuild {
+                    let shown_files: Vec<PathBuf> = if q.is_empty() {
+                        self.files.clone()
+                    } else {
+                        self.files
+                            .iter()
+                            .filter(|p| {
+                                p.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(|n| n.to_lowercase().contains(&q))
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    let built = build_tree_rows(&self.root, &shown_files, &self.dirs, &key.collapsed);
+                    self.tree_key = Some(key);
+                    built
+                } else {
+                    // 借出去画，画完放回来：不复制 2 万行的 PathBuf，也不跟可变借用打架
+                    std::mem::take(&mut self.tree_rows)
+                };
+                if probe {
+                    tree_probe_end(t_work, rebuild, self.files.len(), rows.len());
+                }
                 if filter.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    // 回车打开第一条命中的文件：打完字直接回车，手不离键盘
-                    if let Some(p) = shown_files.first().cloned() {
+                    // 回车打开第一条命中的文件：打完字直接回车，手不离键盘。
+                    // 取行列表里的第一条文件行——跟屏幕上看到的一致，也省得为回车多留一份筛选清单。
+                    let first = rows.iter().find_map(|r| match r {
+                        TreeRow::File(p, _) => Some(p.clone()),
+                        _ => None,
+                    });
+                    if let Some(p) = first {
                         self.open(p);
                         ctx.request_repaint();
                     }
@@ -6987,6 +7259,8 @@ impl eframe::App for App {
                     self.open(p);
                     ctx.request_repaint();
                 }
+                // 行放回缓存：下一帧键没变就直接用
+                self.tree_rows = rows;
             });
         }
 
