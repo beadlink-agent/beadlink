@@ -836,6 +836,210 @@ enum Overlay {
     Drafts,
 }
 
+/// 文本编码。真实文件里除了 UTF-8，另一半常见的就是 GBK，
+/// 打开一个 GBK 的 .rs/.txt 直接 read_to_string 会整篇乱码甚至读失败。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextEnc {
+    Utf8,
+    Utf8Bom,
+    Gbk,
+}
+
+impl TextEnc {
+    fn label(self) -> &'static str {
+        match self {
+            TextEnc::Utf8 => "UTF-8",
+            TextEnc::Utf8Bom => "UTF-8 BOM",
+            TextEnc::Gbk => "GBK",
+        }
+    }
+
+    /// 状态栏点一下在这三种之间轮：UTF-8 → UTF-8 BOM → GBK → UTF-8
+    fn next(self) -> Self {
+        match self {
+            TextEnc::Utf8 => TextEnc::Utf8Bom,
+            TextEnc::Utf8Bom => TextEnc::Gbk,
+            TextEnc::Gbk => TextEnc::Utf8,
+        }
+    }
+}
+
+/// 换行符。编辑器里一律按 LF 存，写盘时按这里换回去——
+/// 不然一个 CRLF 文件被我们存成 LF，git 上整篇都是改动。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Eol {
+    Lf,
+    Crlf,
+}
+
+impl Eol {
+    fn label(self) -> &'static str {
+        match self {
+            Eol::Lf => "LF",
+            Eol::Crlf => "CRLF",
+        }
+    }
+    fn toggled(self) -> Self {
+        match self {
+            Eol::Lf => Eol::Crlf,
+            Eol::Crlf => Eol::Lf,
+        }
+    }
+}
+
+const CP_GBK: u32 = 936;
+/// MB_ERR_INVALID_CHARS：遇到非法字节直接报错，好让调用方退回「不是 GBK」。
+const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+/// GBK → String。失败（含非法字节）返回 None，由调用方决定怎么兜底。
+fn gbk_to_string(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let n = unsafe {
+        MultiByteToWideChar(
+            CP_GBK,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let mut buf: Vec<u16> = vec![0; n as usize];
+    let got = unsafe {
+        MultiByteToWideChar(
+            CP_GBK,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            buf.as_mut_ptr(),
+            n,
+        )
+    };
+    if got <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..got as usize]))
+}
+
+/// String → GBK。GBK 里没有的字符用 '?' 顶替（并告诉调用方顶替过几个）。
+fn string_to_gbk(text: &str) -> Option<(Vec<u8>, bool)> {
+    use windows_sys::Win32::Globalization::WideCharToMultiByte;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return Some((Vec::new(), false));
+    }
+    let mut used_default: i32 = 0;
+    // PCSTR 在这个版本里是 *const u8，'?' + 结尾 0
+    let default_char = [0x3Fu8, 0x00u8];
+    let n = unsafe {
+        WideCharToMultiByte(
+            CP_GBK,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            std::ptr::null_mut(),
+            0,
+            default_char.as_ptr(),
+            &mut used_default,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let mut buf: Vec<u8> = vec![0; n as usize];
+    let mut used_default2: i32 = 0;
+    let got = unsafe {
+        WideCharToMultiByte(
+            CP_GBK,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            buf.as_mut_ptr(),
+            n,
+            default_char.as_ptr(),
+            &mut used_default2,
+        )
+    };
+    if got <= 0 {
+        return None;
+    }
+    buf.truncate(got as usize);
+    Some((buf, used_default2 != 0))
+}
+
+/// 文件里用的是什么换行：出现任意一个 CRLF 就按 CRLF 算。
+fn detect_eol(text: &str) -> Eol {
+    if text.contains("\r\n") {
+        Eol::Crlf
+    } else {
+        Eol::Lf
+    }
+}
+
+/// 编辑器里统一按 LF：读进来先把 CRLF 折成 LF，光标与行号就没那么多怪事。
+fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// 读一份文件：BOM → 合法 UTF-8 → GBK 兜底。forced 用来在判错时手动纠正。
+fn decode_bytes(bytes: &[u8], forced: Option<TextEnc>) -> (String, TextEnc, Eol) {
+    let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let body = if has_bom { &bytes[3..] } else { bytes };
+    let (text, enc) = match forced {
+        Some(TextEnc::Gbk) => match gbk_to_string(bytes) {
+            Some(t) => (t, TextEnc::Gbk),
+            None => (String::from_utf8_lossy(body).to_string(), TextEnc::Utf8),
+        },
+        Some(TextEnc::Utf8Bom) => (
+            String::from_utf8_lossy(body).to_string(),
+            TextEnc::Utf8Bom,
+        ),
+        Some(TextEnc::Utf8) => (String::from_utf8_lossy(body).to_string(), TextEnc::Utf8),
+        None => match std::str::from_utf8(body) {
+            Ok(s) => (
+                s.to_string(),
+                if has_bom { TextEnc::Utf8Bom } else { TextEnc::Utf8 },
+            ),
+            Err(_) => match gbk_to_string(bytes) {
+                Some(t) => (t, TextEnc::Gbk),
+                // 既不是合法 UTF-8 也解不成 GBK：按 UTF-8 有损解，至少不丢内容
+                None => (
+                    String::from_utf8_lossy(body).to_string(),
+                    if has_bom { TextEnc::Utf8Bom } else { TextEnc::Utf8 },
+                ),
+            },
+        },
+    };
+    let eol = detect_eol(&text);
+    (to_lf(&text), enc, eol)
+}
+
+/// 写盘用：按文档记住的编码与换行生成字节。
+fn encode_text(text: &str, enc: TextEnc, eol: Eol) -> Result<Vec<u8>, String> {
+    let body = match eol {
+        Eol::Lf => text.to_string(),
+        Eol::Crlf => text.replace('\n', "\r\n"),
+    };
+    match enc {
+        TextEnc::Utf8 => Ok(body.into_bytes()),
+        TextEnc::Utf8Bom => {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend_from_slice(body.as_bytes());
+            Ok(v)
+        }
+        TextEnc::Gbk => match string_to_gbk(&body) {
+            Some((bytes, _)) => Ok(bytes),
+            None => Err("转不成 GBK".into()),
+        },
+    }
+}
+
 struct Doc {
     path: PathBuf,
     text: String,
@@ -849,11 +1053,16 @@ struct Doc {
     external: bool,
     /// 读到/保存时的磁盘指纹（mtime 秒, 长度）
     disk_fp: Option<(u64, u64)>,
+    /// 这份文件用什么编码读写；判错可以在状态栏点着改
+    enc: TextEnc,
+    /// 写盘时用哪种换行；编辑器内部一律 LF
+    eol: Eol,
 }
 
 impl Doc {
     fn load(path: PathBuf) -> Option<Self> {
-        let text = std::fs::read_to_string(&path).ok()?;
+        let bytes = std::fs::read(&path).ok()?;
+        let (text, enc, eol) = decode_bytes(&bytes, None);
         let h = file_hash(&path);
         Some(Doc {
             saved: text.clone(),
@@ -862,6 +1071,8 @@ impl Doc {
             disk_hash: h,
             external: false,
             disk_fp: None,
+            enc,
+            eol,
             path,
             base: None,
         })
@@ -2563,6 +2774,37 @@ impl App {
         if std::env::var("BIHE_CHECK_DEMO").is_ok() {
             app.save();
         }
+        // 自检：BIHE_ENC_DEMO=utf8|gbk|lf|crlf 启动即换编码/换行并存一次，
+        // 把「按什么编码写的、字节长什么样」写进日志。状态栏那两个按钮走的是同一段代码。
+        if let Ok(what) = std::env::var("BIHE_ENC_DEMO") {
+            match what.as_str() {
+                "utf8" => app.switch_enc(TextEnc::Utf8),
+                "utf8bom" => app.switch_enc(TextEnc::Utf8Bom),
+                "gbk" => app.switch_enc(TextEnc::Gbk),
+                "lf" => app.switch_eol(Eol::Lf),
+                "crlf" => app.switch_eol(Eol::Crlf),
+                _ => {}
+            }
+            let (path, enc, eol) = match app.tabs.get(app.active) {
+                Some(d) => (d.path.clone(), d.enc, d.eol),
+                None => (std::path::PathBuf::new(), TextEnc::Utf8, Eol::Lf),
+            };
+            app.save();
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let cr = bytes.iter().filter(|b| **b == b'\r').count();
+            let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+            let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
+            let line = format!(
+                "ENC demo what={what} path={} enc={:?} eol={:?} status={} bytes={} cr={cr} bom={bom} utf8={valid_utf8}",
+                path.display(),
+                enc,
+                eol,
+                app.status,
+                bytes.len()
+            );
+            ext_log(&line);
+            eprintln!("{line}");
+        }
         // 自检：打开折行，看行号还对不对得上。
         if std::env::var("BIHE_WRAP_DEMO").is_ok() {
             app.wrap_code = true;
@@ -2765,7 +3007,8 @@ impl App {
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::write(&target, &d.text).map_err(|e| format!("写不进去：{e}"))?;
+        let bytes = encode_text(&d.text, d.enc, d.eol)?;
+        std::fs::write(&target, &bytes).map_err(|e| format!("写不进去：{e}"))?;
         d.path = target.clone();
         d.saved = d.text.clone();
         d.dirty = false;
@@ -3146,6 +3389,36 @@ impl App {
         self.status = msg.into();
     }
 
+    /// 换编码：只改「保存时用哪种编码」，不动内存里的文本。
+    /// 判错乱码时不用它纠正——点顶栏「从磁盘重读当前文件」，reload() 会按这里选的编码重新解。
+    /// 反过来说，转码（GBK 读进来、UTF-8 存出去）就是「改标记 + 保存」，中间不能重读，
+    /// 重读会把已经正确的内容按新编码再解一遍，直接解成乱码。
+    fn switch_enc(&mut self, want: TextEnc) {
+        let Some(d) = self.tabs.get_mut(self.active) else {
+            self.status = "先打开一个文件".into();
+            return;
+        };
+        d.enc = want;
+        let label = want.label();
+        self.status = if d.dirty {
+            format!("编码改成 {label}，保存时按它写出去")
+        } else {
+            format!("保存将按 {label} 写；判错了就点顶栏「从磁盘重读当前文件」")
+        };
+    }
+
+    /// 换换行符：纯标记，保存时才写出去；所以标脏，别让人以为已经落了盘。
+    fn switch_eol(&mut self, want: Eol) {
+        let Some(d) = self.tabs.get_mut(self.active) else {
+            self.status = "先打开一个文件".into();
+            return;
+        };
+        d.eol = want;
+        d.dirty = true;
+        let label = want.label();
+        self.status = format!("换行改成 {label}，保存后磁盘上才是这个");
+    }
+
     /// 开浮层：先把其它浮层收起来，再开这一个。浮层不许叠着。
     fn raise(&mut self, which: Overlay) {
         if which != Overlay::QuickOpen {
@@ -3193,7 +3466,14 @@ impl App {
         }
         // 先写临时文件再换名：写到一半断电/被杀，原文件不会变成半截。
         let tmp = path.with_extension("bihe-tmp");
-        if let Err(e) = std::fs::write(&tmp, &d.text) {
+        let bytes = match encode_text(&d.text, d.enc, d.eol) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("保存失败：内容按 {} 写不出来（{e}）", d.enc.label());
+                return;
+            }
+        };
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
             self.status = format!(
                 "保存失败：写临时文件 {} 时出错（{e}）。改动还在编辑器里，没丢。",
                 tmp.display()
@@ -3234,8 +3514,11 @@ impl App {
     /// 从磁盘重读当前文件，丢掉编辑器里的改动。基线冲突时用它对齐。
     fn reload(&mut self) {
         let Some(d) = self.tabs.get_mut(self.active) else { return };
-        match std::fs::read_to_string(&d.path) {
-            Ok(t) => {
+        match std::fs::read(&d.path) {
+            Ok(bytes) => {
+                let (t, enc, eol) = decode_bytes(&bytes, Some(d.enc));
+                d.enc = enc;
+                d.eol = eol;
                 d.text = t.clone();
                 d.saved = t;
                 d.dirty = false;
@@ -5300,6 +5583,23 @@ impl eframe::App for App {
                 }
                 // 显示类操作放在状态栏右端：顶栏留给高频的文件与结构操作。
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 编码与换行：判错了要能当场纠正，不然一打开就是整篇乱码。
+                    if let Some(d) = self.tabs.get(self.active) {
+                        let enc = d.enc;
+                        let eol = d.eol;
+                        if text_button(ui, enc.label(), "点一下换保存用的编码；判错了去点顶栏「从磁盘重读当前文件」", false)
+                            .clicked()
+                        {
+                            self.switch_enc(enc.next());
+                        }
+                        ui.add_space(4.0);
+                        if text_button(ui, eol.label(), "点一下在 LF / CRLF 之间切，保存时写出去", false)
+                            .clicked()
+                        {
+                            self.switch_eol(eol.toggled());
+                        }
+                        ui.add_space(4.0);
+                    }
                     let iw = self.indent_w;
                     if text_button(ui, &format!("缩进 {iw}"), "点一下在 2 / 4 / 8 之间切", false)
                         .clicked()
@@ -7833,6 +8133,47 @@ mod tests {
         // 从第 1 行中间选到第 2 行中间：整块两行（aa/bb）复制一份
         let (d, _) = line_op_duplicate(t, (1, 4));
         assert_eq!(d, "aa\nbb\naa\nbb\ncc\n", "跨两行的选区复制两整行");
+    }
+
+    /// GBK 往返：中文编成 GBK 再解回来必须一字不差，而且这段字节不是合法 UTF-8
+    /// （真机上「打开 GBK 文件不乱码」靠的就是这条兜底）。
+    #[test]
+    fn gbk_roundtrip_and_not_utf8() {
+        let zh = "中文测试：璧合编辑器";
+        let (bytes, _) = string_to_gbk(zh).expect("GBK 编码");
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "这段 GBK 不该被当成合法 UTF-8"
+        );
+        let (text, enc, _) = decode_bytes(&bytes, None);
+        assert_eq!(text, zh);
+        assert_eq!(enc, TextEnc::Gbk);
+    }
+
+    /// 换行：CRLF 文件读进来内部是 LF，写回去还是 CRLF；
+    /// 切成 LF 之后写出去就真的没有 \r 了。
+    #[test]
+    fn eol_detect_and_write_back() {
+        let crlf = "one\r\ntwo\r\n";
+        let (text, _, eol) = decode_bytes(crlf.as_bytes(), None);
+        assert_eq!(text, "one\ntwo\n", "编辑器内部统一 LF");
+        assert_eq!(eol, Eol::Crlf);
+        let out = encode_text(&text, TextEnc::Utf8, eol).unwrap();
+        assert_eq!(out, crlf.as_bytes(), "原样写回 CRLF");
+        let lf = encode_text(&text, TextEnc::Utf8, Eol::Lf).unwrap();
+        assert!(!lf.contains(&b'\r'), "切成 LF 后不许留下 \\r");
+        assert_eq!(lf, b"one\ntwo\n");
+    }
+
+    /// BOM：读进来要把 BOM 去掉（不然文件头多一个看不见的字符），写回去还要带上。
+    #[test]
+    fn utf8_bom_roundtrip() {
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice("hi\n".as_bytes());
+        let (text, enc, _) = decode_bytes(&raw, None);
+        assert_eq!(text, "hi\n");
+        assert_eq!(enc, TextEnc::Utf8Bom);
+        assert_eq!(encode_text(&text, enc, Eol::Lf).unwrap(), raw);
     }
 
     /// 行号必须与「按文本数换行」逐个对得上：折行时续行不许重复编号、
