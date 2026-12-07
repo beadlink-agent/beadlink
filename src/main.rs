@@ -1676,6 +1676,83 @@ fn extract_code_block(s: &str) -> Option<String> {
     }
 }
 
+/// 在资源管理器中显示：交给系统的 explorer，不自己写文件管理器。
+/// 用 `/select,<路径>` 让资源管理器直接选中它——这是各版 Windows 都认的那个开关。
+/// 路径里有空格不加引号会断成两截，所以整串当**一个**参数传（Command 会自己加引号）。
+fn reveal_in_explorer(path: &Path) {
+    let arg = format!("/select,{}", path.display());
+    let r = no_window(Command::new("explorer.exe")).arg(&arg).spawn();
+    // 用 TREE 那份日志：这一条是要给小满核的命令行原文，跟树的其它日志放一起更好找
+    tree_log(&format!(
+        "TREE_REVEAL cmd=explorer.exe {arg} -> {}",
+        match r {
+            Ok(_) => "spawned".to_string(),
+            Err(e) => format!("failed: {e}"),
+        }
+    ));
+}
+
+/// 右键菜单点出来的动作。菜单只负责收集，动作统一到循环外执行——
+/// 在闭包里直接改状态会和借用打架，也容易一次点两个动作。
+#[derive(Default)]
+struct TreeMenuAct {
+    new_file: Option<PathBuf>,
+    new_dir: Option<PathBuf>,
+    open: Option<PathBuf>,
+    reveal: Option<PathBuf>,
+    rename: Option<PathBuf>,
+    delete: Option<PathBuf>,
+    copy: Option<String>,
+}
+
+/// 画一份文件树右键菜单。target 为 None 就是「空白处右键」，只给新建两项。
+fn tree_menu(
+    ui: &mut egui::Ui,
+    target: Option<PathBuf>,
+    is_dir: bool,
+    rel: String,
+    can_delete: bool,
+    new_dir_at: PathBuf,
+    act: &mut TreeMenuAct,
+) {
+    if let Some(t) = target.clone() {
+        let open_label = if is_dir { "展开并选中" } else { "打开" };
+        if ui.button(open_label).clicked() {
+            act.open = Some(t.clone());
+            ui.close_menu();
+        }
+        if ui.button("在资源管理器中显示").clicked() {
+            act.reveal = Some(t.clone());
+            ui.close_menu();
+        }
+        if ui.button("重命名").clicked() {
+            act.rename = Some(t.clone());
+            ui.close_menu();
+        }
+        let del = ui.add_enabled(can_delete, egui::Button::new("删除"));
+        if del.clicked() {
+            act.delete = Some(t.clone());
+            ui.close_menu();
+        }
+        if !can_delete {
+            del.on_hover_text("项目根不能删");
+        }
+        if ui.button("复制路径").clicked() {
+            act.copy = Some(rel);
+            ui.close_menu();
+        }
+        ui.separator();
+    }
+    if ui.button("新建文件").clicked() {
+        act.new_file = Some(new_dir_at.clone());
+        ui.close_menu();
+    }
+    if ui.button("新建文件夹").clicked() {
+        act.new_dir = Some(new_dir_at.clone());
+        ui.close_menu();
+    }
+}
+
 /// 文件树的一行：要么是个目录（可折叠），要么是个文件。
 enum TreeRow {
     Dir(PathBuf, usize, bool),
@@ -1984,6 +2061,7 @@ fn has_self_check() -> bool {
         "BIHE_ENC_DEMO",
         "BIHE_CTRLP_DEMO",
         "BIHE_TREE_DEMO",
+        "BIHE_TREE_MENU_DEMO",
     ];
     NAMES.iter().any(|n| std::env::var(n).is_ok())
 }
@@ -3330,7 +3408,10 @@ impl App {
                 self.scan_rx = None;
                 self.cmds = load_project_cmds(&self.root);
                 self.refresh_git();
-                self.status = format!("列目录完成：{n} 个文件");
+                // 扫描完成这句不许盖掉选中行的路径：恢复出来的选中行就在这一帧之前刚写好状态栏
+                if self.tree_sel.is_none() {
+                    self.status = format!("列目录完成：{n} 个文件");
+                }
                 ctx.request_repaint();
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -4038,8 +4119,32 @@ impl App {
         outline_of(&d.path, &d.text)
     }
 
+    /// 新建文件对话框，指定建在哪个目录下（右键菜单用；顶栏那条建在根）。
+    fn open_new_file_dialog(&mut self, parent: PathBuf) {
+        self.raise(Overlay::Dialog);
+        self.dialog = FileDialog {
+            open: true,
+            kind: DlgKind::New,
+            value: String::new(),
+            hint: format!(
+                "建在 {}（可以写相对路径，如 src/app/main.rs）",
+                parent
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&parent)
+                    .display()
+            ),
+            err: None,
+        };
+        self.dialog_parent = Some(parent);
+        self.dialog_focus = true;
+    }
+
     fn create_file(&mut self, name: &str) {
-        let path = match new_dir_target(&self.root, &self.root.clone(), name) {
+        let parent = self
+            .dialog_parent
+            .clone()
+            .unwrap_or_else(|| self.root.clone());
+        let path = match new_dir_target(&self.root, &parent, name) {
             Ok(p) => p,
             Err(e) => {
                 self.status = e.clone();
@@ -4882,6 +4987,48 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 自检：右键菜单三条动作走的是同一段代码，这里直接跑一遍并写日志。
+        if let Ok(what) = std::env::var("BIHE_TREE_MENU_DEMO") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DONE2: AtomicU64 = AtomicU64::new(0);
+            if DONE2.fetch_add(1, Ordering::Relaxed) == 0 {
+                match what.as_str() {
+                    "reveal" => {
+                        let target = self
+                            .files
+                            .iter()
+                            .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml"))
+                            .cloned()
+                            .or_else(|| self.files.first().cloned())
+                            .unwrap_or_else(|| self.root.clone());
+                        reveal_in_explorer(&target);
+                        tree_log(&format!("MENU_DEMO reveal {}", target.display()));
+                    }
+                    "newdir" => {
+                        match self.create_dir_here(self.root.clone(), "b-test") {
+                            Ok(p) => tree_log(&format!(
+                                "MENU_DEMO newdir {} exists={}",
+                                p.display(),
+                                p.is_dir()
+                            )),
+                            Err(e) => tree_log(&format!("MENU_DEMO newdir ERR {e}")),
+                        }
+                    }
+                    "newfile" => {
+                        // 走「右键 → 新建文件」那条：先记下父目录，再建
+                        self.dialog_parent = Some(self.root.clone());
+                        self.create_file("c-test.txt");
+                        let p = self.root.join("c-test.txt");
+                        tree_log(&format!(
+                            "MENU_DEMO newfile {} exists={}",
+                            p.display(),
+                            p.is_file()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // 自检：树的展开状态与选中行能不能存住、能不能读回来。
         // 真机上没法保证每次都能点鼠标，所以给它一个开关走同一段代码。
         if let Ok(what) = std::env::var("BIHE_TREE_DEMO") {
@@ -5790,6 +5937,7 @@ impl eframe::App for App {
         // 顶栏动作统一在这里执行：宽窗走图标、窄窗走菜单，行为只有一份
         match top_act {
             Some(TopAct::NewFile) => {
+                self.dialog_parent = None;
                 self.dialog = FileDialog {
                     open: true,
                     kind: DlgKind::New,
@@ -6845,6 +6993,26 @@ impl eframe::App for App {
                 // 筛选时把筛选框清掉的状态另算一遍，免得回车用旧值
                 let q = self.tree_filter.trim().to_lowercase();
                 // 只在名字上匹配：路径匹配会把整目录都带出来，反而更难找
+                // 空白处右键：先把整块面板登记成可右键，再画行——
+                // 后画的在上层，所以点在行上时行自己先吃到事件，空白处才落到这里。
+                let blank_new_at = self.selected_dir_or_root();
+                let mut blank_act = TreeMenuAct::default();
+                let blank_resp = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("tree-blank-menu"),
+                    egui::Sense::click(),
+                );
+                blank_resp.context_menu(|ui| {
+                    tree_menu(
+                        ui,
+                        None,
+                        false,
+                        String::new(),
+                        true,
+                        blank_new_at.clone(),
+                        &mut blank_act,
+                    );
+                });
                 let probe = tree_probe_on();
                 if probe {
                     // 持续重绘才量得到帧间隔；平时程序是「有事才画」，空闲没有 dt 可比
@@ -7094,6 +7262,8 @@ impl eframe::App for App {
                 let git_marks = self.git.marks.clone();
                 let mut menu_new_dir: Option<std::path::PathBuf> = None;
                 let mut menu_delete: Option<std::path::PathBuf> = None;
+                // 行上的右键菜单先攒在这里，出循环统一执行
+                let mut row_act = TreeMenuAct::default();
                 // 刚建完目录：这一帧把树滚到选中那一行，否则它可能停在视野外，
                 // 用户点了「新建文件夹」却看不到结果。
                 let scroll_to_sel = self.tree_scroll_to_sel;
@@ -7281,6 +7451,21 @@ impl eframe::App for App {
                                     resp.id.with("arrow"),
                                     egui::Sense::click(),
                                 );
+                                // 目录右键：与文件同一份菜单，只是「打开」变成展开并选中
+                                let can_del_dir =
+                                    may_delete(&self.root_for_menu(), &path).is_ok();
+                                let dir_now = path.clone();
+                                resp.context_menu(|ui| {
+                                    tree_menu(
+                                        ui,
+                                        Some(dir_now.clone()),
+                                        true,
+                                        rel.display().to_string(),
+                                        can_del_dir,
+                                        dir_now.clone(),
+                                        &mut row_act,
+                                    );
+                                });
                                 let row_resp = resp.on_hover_text("点一下收起或展开");
                                 if arrow.clicked() || row_resp.clicked() {
                                     clicked_row = Some(abs);
@@ -7382,24 +7567,17 @@ impl eframe::App for App {
                                 };
                                 // 删除针对的是这一行本身（文件或文件夹）
                                 let target_path = path.clone();
+                                let can_del = may_delete(&self.root_for_menu(), &target_path).is_ok();
                                 tresp.context_menu(|ui| {
-                                    if ui.button("新建文件夹").clicked() {
-                                        menu_new_dir = Some(target_dir.clone());
-                                        ui.close_menu();
-                                    }
-                                    let can_del = may_delete(&self.root_for_menu(), &target_path).is_ok();
-                                    let del = ui.add_enabled(can_del, egui::Button::new("删除"));
-                                    if del.clicked() {
-                                        menu_delete = Some(target_path.clone());
-                                        ui.close_menu();
-                                    }
-                                    if !can_del {
-                                        del.on_hover_text("项目根不能删");
-                                    }
-                                    if ui.button("复制路径").clicked() {
-                                        ui.ctx().copy_text(rel.display().to_string());
-                                        ui.close_menu();
-                                    }
+                                    tree_menu(
+                                        ui,
+                                        Some(target_path.clone()),
+                                        false,
+                                        rel.display().to_string(),
+                                        can_del,
+                                        target_dir.clone(),
+                                        &mut row_act,
+                                    );
                                 });
                                 // 单击只选中（换高亮、状态栏显示路径），双击才开标签。
                                 // 以前单击就开，想选一个文件看路径，标签反而被换掉了。
@@ -7430,6 +7608,53 @@ impl eframe::App for App {
                 if let Some(p) = menu_delete {
                     self.ask_delete(p);
                     ctx.request_repaint();
+                }
+                // 右键菜单的动作：空白处那份与行上那份合并执行
+                for act in [blank_act, row_act] {
+                    if let Some(p) = act.copy {
+                        ctx.copy_text(p);
+                    }
+                    if let Some(p) = act.reveal {
+                        reveal_in_explorer(&p);
+                    }
+                    if let Some(p) = act.rename {
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        self.rename_target = Some(p);
+                        self.raise(Overlay::Dialog);
+                        self.dialog = FileDialog {
+                            open: true,
+                            kind: DlgKind::Rename,
+                            value: name,
+                            hint: "新名字（只改名字，不改目录）".into(),
+                            err: None,
+                        };
+                        self.dialog_focus = true;
+                    }
+                    if let Some(p) = act.delete {
+                        self.ask_delete(p);
+                    }
+                    if let Some(p) = act.open {
+                        if p.is_dir() {
+                            // 目录的「打开」就是展开并选中
+                            self.collapsed_dirs.remove(&p);
+                            self.tree_reveal = Some(p);
+                        } else {
+                            self.open(p);
+                        }
+                        ctx.request_repaint();
+                    }
+                    if let Some(dir) = act.new_dir {
+                        self.open_new_dir_dialog(dir);
+                        ctx.request_repaint();
+                    }
+                    if let Some(dir) = act.new_file {
+                        self.open_new_file_dialog(dir);
+                        ctx.request_repaint();
+                    }
                 }
                 if let Some(dir) = menu_new_dir {
                     self.open_new_dir_dialog(dir);

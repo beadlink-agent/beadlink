@@ -101,6 +101,14 @@
 | 选中行恢复（修） | ✅ | 小满报「存了不亮」，查出来是两层：① 高亮依赖键盘焦点，没焦点就不画；② 恢复时顺手改了 `last_active_path`，下一帧被判成「切了标签」又冲回当前标签。两处都改了，高亮只认 `tree_sel`、跟随判据只看标签变化（`tmp\a-fix-restore6.png`） |
 | 双击打开（修） | ✅ | egui 默认双击阈值 0.3 秒，Windows 系统是 500 毫秒——按系统节奏点两下，egui 当成两次单击。改成读 `GetDoubleClickTime()`（实测 500ms），用 350ms 间隔注入两下，日志 `TREE_PTR click=true double=true` 并打开了文件（`tmp\a-fix-dbl.png`） |
 
+### B 批：右键菜单补齐
+
+| 功能 | 现状 | 怎么验 |
+|---|---|---|
+| 空白处右键：新建文件/新建文件夹 | ✅ | 树里空白处右键弹出两项菜单（`tmp\b-blank3.png`）；动作落点用自检开关验：`MENU_DEMO newdir …\b-test exists=true`、`newfile …\c-test.txt exists=true`，磁盘上真有（`tmp\menu-newdir.log`、`menu-newfile.log`） |
+| 文件/目录右键：打开/显示/重命名/删除/复制路径 | 🟡 | 菜单五项齐全（`tmp\b-blank2.png` 是文件那份）；「在资源管理器中显示」的命令行原文 `TREE_REVEAL cmd=explorer.exe /select,…\a.txt -> spawned`（`tmp\menu-reveal4.log`）。**菜单项用鼠标点这一下需他手点**（我的点击坐标在真机上会漂） |
+| 窄窗口下菜单不被裁 | 🟡 | 交给 egui 的 `context_menu` 自己摆位（它会翻到鼠标上方）；需他手点 |
+
 ## 怎么用
 
 1. 顺序按「会丢数据 → 挡住日常用 → 体验」排，不按好不好做排。
