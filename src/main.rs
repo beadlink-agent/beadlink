@@ -815,6 +815,8 @@ struct Doc {
     base: Option<u64>,
     /// 载入/上次保存时磁盘那一版的哈希。落盘前跟它比，能发现「别的程序改过了」。
     disk_hash: Option<u64>,
+    /// 磁盘上那份跟编辑器里比已经变了（窗口重新获得焦点时查出来的）
+    external: bool,
 }
 
 impl Doc {
@@ -826,6 +828,7 @@ impl Doc {
             text,
             dirty: false,
             disk_hash: h,
+            external: false,
             path,
             base: None,
         })
@@ -1051,6 +1054,14 @@ struct App {
     replace_focus: bool,
     /// 上一次全项目替换前的快照（路径, 旧内容），用来整批撤销
     replace_snapshot: Vec<(PathBuf, String)>,
+    /// 上次没存下来的草稿（路径, 内容），启动时读出来问一句要不要恢复
+    drafts: Vec<(PathBuf, String)>,
+    /// 上次写草稿时的（活动标签, 文本哈希）：没变就不重复写盘
+    draft_hash: Option<(usize, u64)>,
+    /// 上一帧窗口是不是前台：只有「从别处切回来」那一刻才查盘
+    was_focused: bool,
+    reload_external: bool,
+    keep_mine: bool,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -1579,6 +1590,53 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(dir.to_path_buf())
 }
 
+/// 草稿目录：%LOCALAPPDATA%\bihe\draft。进程被强杀时唯一还能留下东西的地方。
+fn draft_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("bihe").join("draft")
+}
+
+/// 一份草稿的键：文件路径的哈希。文件名里不能带路径，所以用哈希不用原名。
+fn draft_key(path: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.display().to_string().hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// 草稿文件内容：第一行是原文件路径，剩下的是正文。
+/// 一行路径 + 全文，比两份文件简单，也不怕写一半。
+fn write_draft(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let dir = draft_dir();
+    std::fs::create_dir_all(&dir)?;
+    let body = format!("{}\n{text}", path.display());
+    std::fs::write(dir.join(draft_key(path)), body)
+}
+
+fn drop_draft(path: &std::path::Path) {
+    let _ = std::fs::remove_file(draft_dir().join(draft_key(path)));
+}
+
+/// 启动时把草稿目录里剩下的都读出来：每一个都代表「上次没存下来的内容」。
+fn load_drafts() -> Vec<(std::path::PathBuf, String)> {
+    let Ok(rd) = std::fs::read_dir(draft_dir()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let Ok(body) = std::fs::read_to_string(e.path()) else { continue };
+        let mut it = body.splitn(2, '\n');
+        let (Some(p), Some(text)) = (it.next(), it.next()) else { continue };
+        if p.is_empty() {
+            continue;
+        }
+        out.push((std::path::PathBuf::from(p), text.to_string()));
+    }
+    out
+}
+
 /// 校验「新建文件夹 / 新建文件」的输入：允许相对路径（`docs/notes`），
 /// 中间层不存在就一起建；但下面这四条一条都不能松：
 /// 空、绝对路径（`C:\`、以 `/` 或 `\` 开头）、含 `..`、Windows 非法字符。
@@ -2098,6 +2156,11 @@ impl App {
             search_replace: String::new(),
             replace_focus: false,
             replace_snapshot: Vec::new(),
+            drafts: load_drafts(),
+            draft_hash: None,
+            was_focused: true,
+            reload_external: false,
+            keep_mine: false,
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),
@@ -2809,6 +2872,9 @@ impl App {
         d.dirty = false;
         d.base = None;
         d.disk_hash = file_hash(&path);
+        // 存住了，草稿就没用了：留着下次开机会白问一句
+        drop_draft(&path);
+        self.draft_hash = None;
         self.check = run_check(&path);
         // 检查没过就把「问题」那一栏顶起来——这时候用户想看的正是那几行错。
         // 检查通过不主动开：以前存一次盘弹一块板子出来，看代码的人得先去关它。
@@ -4143,6 +4209,37 @@ impl eframe::App for App {
                 eprintln!("{line}");
             } else {
                 self.pending_goto = Some(n);
+            }
+        }
+
+        // 外部改动：只在「窗口重新获得焦点」这一下查一次，不轮询。
+        // 查盘的时机跟着「人从别的程序切回来」走，不跟着帧走——每帧查盘会白耗磁盘。
+        {
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+            if focused && !self.was_focused {
+                for d in self.tabs.iter_mut() {
+                    if let Some(known) = d.disk_hash {
+                        if file_hash(&d.path) != Some(known) {
+                            d.external = true;
+                        }
+                    }
+                }
+            }
+            self.was_focused = focused;
+        }
+
+        // 草稿：这里只处理「脏了就有草稿」。每帧算一次当前文本的哈希，变了才写盘，
+        // 不是每帧都写；不动的编辑区不会有任何磁盘动作。
+        {
+            let active = self.active;
+            if let Some(d) = self.tabs.get(active) {
+                if d.dirty {
+                    let h = hash_bytes(d.text.as_bytes());
+                    if self.draft_hash != Some((active, h)) {
+                        let _ = write_draft(&d.path, &d.text);
+                        self.draft_hash = Some((active, h));
+                    }
+                }
             }
         }
 
@@ -6208,6 +6305,29 @@ impl eframe::App for App {
                         }
                     }
                 });
+                // 磁盘上那份被别的程序改过：顶部给一条提示，带上两个动作
+                if d.external {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(0x3a, 0x2d, 0x18))
+                        .inner_margin(egui::Margin::symmetric(13.0, 8.0))
+                        .rounding(look::RADIUS)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("磁盘上的版本已经变了")
+                                        .size(13.0)
+                                        .color(egui::Color32::from_rgb(0xe8, 0xa3, 0x3d)),
+                                );
+                                if ui.button("重新载入").clicked() {
+                                    self.reload_external = true;
+                                }
+                                if ui.button("保留我的").clicked() {
+                                    self.keep_mine = true;
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
                 ui.add_space(4.0);
                 // 大文件打开的第一帧：先把窗口与骨架画出来，整篇排版留到下一帧。
                 // 原来这一帧要一口气排两万行，两百多毫秒什么都不显示。
@@ -6407,6 +6527,23 @@ impl eframe::App for App {
             if let Some(id) = editor_id_out {
                 self.editor_id = Some(id);
             }
+            if self.reload_external {
+                self.reload_external = false;
+                self.reload();
+                if let Some(d) = self.tabs.get_mut(self.active) {
+                    d.external = false;
+                }
+                self.status = "已按磁盘上的版本重新载入".into();
+            }
+            if self.keep_mine {
+                self.keep_mine = false;
+                // 保留我的：把基线对齐到磁盘现在这一版，之后保存就是有意覆盖
+                if let Some(d) = self.tabs.get_mut(self.active) {
+                    d.external = false;
+                    d.disk_hash = file_hash(&d.path);
+                }
+                self.status = "保留编辑器里的内容；下次保存会覆盖磁盘那一版".into();
+            }
             if let Some((p, l, r)) = menu_at {
                 self.ctx_menu = Some((p, l));
                 self.ctx_range = Some(r);
@@ -6553,6 +6690,53 @@ impl eframe::App for App {
             }
             if !open {
                 self.show_settings = false;
+            }
+        }
+
+        // 上次没存下来的草稿：开窗就问一句，不自动往编辑器里塞东西
+        if !self.drafts.is_empty() {
+            let mut open = true;
+            let items = self.drafts.clone();
+            egui::Window::new("上次有未保存的内容，要恢复吗")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .show(ctx, |ui| {
+                    for (path, text) in &items {
+                        ui.horizontal(|ui| {
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("(未知文件)");
+                            ui.label(format!("{name}（{} 行未保存）", text.lines().count()));
+                            if ui.button("恢复").clicked() {
+                                self.open(path.clone());
+                                if let Some(i) = self.tabs.iter().position(|d| d.path == *path) {
+                                    self.tabs[i].text = text.clone();
+                                    self.tabs[i].dirty = self.tabs[i].text != self.tabs[i].saved;
+                                    self.active = i;
+                                }
+                                self.drafts.retain(|(p, _)| p != path);
+                                // 草稿先留着：用户还没保存也没说丢弃
+                                self.status = format!("已恢复 {}", path.display());
+                            }
+                            if ui.button("丢弃").clicked() {
+                                drop_draft(path);
+                                self.drafts.retain(|(p, _)| p != path);
+                                self.status = "已丢弃这份草稿".into();
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("恢复后草稿仍然留着，等你保存或者再点一次丢弃。")
+                            .size(12.0)
+                            .weak(),
+                    );
+                });
+            if !open {
+                self.drafts.clear();
             }
         }
 
@@ -7169,6 +7353,16 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 草稿键要稳定：同一个路径永远同一个键，不同路径不许撞。
+    #[test]
+    fn draft_key_is_stable() {
+        let a = std::path::Path::new(r"C:\x\a.rs");
+        let b = std::path::Path::new(r"C:\x\b.rs");
+        assert_eq!(draft_key(a), draft_key(a), "同一路径键要固定");
+        assert_ne!(draft_key(a), draft_key(b), "不同路径不许撞键");
+        assert_eq!(draft_key(a).len(), 16, "键是 16 位十六进制");
     }
 
     /// 全项目替换的快照能把一批文件整批写回：这是「没打开的文件也能撤销」的唯一办法。
