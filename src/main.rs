@@ -215,6 +215,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+F", "全项目搜索"),
     ("Ctrl+G", "git 改动面板"),
     ("Ctrl+Shift+G", "跳到指定行"),
+    ("Ctrl+/", "注释切换（按扩展名选注释符）"),
     ("Ctrl+M", "跳到配对的括号"),
     ("Ctrl+1 / 2 / 3", "AI：解释 / 补注释 / 修改选中段"),
     ("Ctrl+Alt+1", "布局：专注（收起文件栏与所有面板）"),
@@ -1574,6 +1575,122 @@ fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
 /// 跳行输入：只认 1..=total 的整数，越界要说清范围。
 /// 替换的本体做成纯函数：数命中、换全部/换一处，都不碰界面与文件，便于单测。
 /// 返回（新全文, 实际替换处数）。
+/// 按扩展名给注释符：返回值是（行前缀，行后缀）。html/md 这类是块注释，成对。
+fn comment_marks(path: &std::path::Path) -> (&'static str, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "rs" | "ts" | "js" | "java" | "c" | "h" | "cpp" | "hpp" | "go" => ("//", ""),
+        "py" | "ps1" | "psm1" | "sh" | "toml" | "yaml" | "yml" => ("#", ""),
+        "html" | "htm" | "md" | "xml" => ("<!--", "-->"),
+        _ => ("//", ""),
+    }
+}
+
+/// 选中范围内的整行注释切换：全都注释了就整块取消，否则整块注释上。
+/// 返回（新全文, 是否变成注释）。
+fn toggle_comments(
+    text: &str,
+    sel: (usize, usize),
+    marks: (&str, &str),
+) -> (String, bool, (usize, usize)) {
+    let (pre, suf) = marks;
+    let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    // 选中范围落在哪些行（按字符下标换算）
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut starts: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut acc = 0usize;
+    for l in &lines {
+        starts.push(acc);
+        acc += l.chars().count();
+    }
+    let line_of = |idx: usize| -> usize {
+        let mut n = 0usize;
+        for (i, s) in starts.iter().enumerate() {
+            if *s <= idx {
+                n = i;
+            } else {
+                break;
+            }
+        }
+        n
+    };
+    let first = line_of(a);
+    let last = line_of(b);
+    // 全都已注释？（空行不算）
+    let mut all_commented = true;
+    let mut any_content = false;
+    for i in first..=last {
+        let body = lines[i].trim_end_matches('\n').trim_end_matches('\r');
+        if body.trim().is_empty() {
+            continue;
+        }
+        any_content = true;
+        let t = body.trim_start();
+        if !(t.starts_with(pre) && (suf.is_empty() || t.ends_with(suf))) {
+            all_commented = false;
+            break;
+        }
+    }
+    if !any_content {
+        return (text.to_string(), false, sel);
+    }
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i < first || i > last {
+            out.push_str(l);
+            continue;
+        }
+        let body = l.trim_end_matches('\n');
+        let nl = if l.ends_with('\n') { "\n" } else { "" };
+        if body.trim().is_empty() {
+            out.push_str(l);
+            continue;
+        }
+        if all_commented {
+            // 还原：去掉第一个前缀与最后一个后缀（保留原来的缩进）
+            let lead = &body[..body.len() - body.trim_start().len()];
+            let rest = body.trim_start();
+            let mut r = rest.trim_start_matches(pre).trim_start().to_string();
+            if !suf.is_empty() {
+                r = r.trim_end_matches(suf).trim_end().to_string();
+            }
+            out.push_str(lead);
+            out.push_str(&r);
+        } else {
+            let lead = &body[..body.len() - body.trim_start().len()];
+            let rest = body.trim_start();
+            out.push_str(lead);
+            out.push_str(pre);
+            out.push(' ');
+            out.push_str(rest);
+            if !suf.is_empty() {
+                out.push(' ');
+                out.push_str(suf);
+            }
+        }
+        out.push_str(nl);
+    }
+    // 注释会改变文本长度，原来那段下标就失效了：按「覆盖同一批行」重算一个范围，
+    // 否则第二次按 Ctrl+/ 会落在旧位置上，末尾几行就漏掉。
+    let total_new = out.chars().count();
+    let first_start: usize = out
+        .split_inclusive('\n')
+        .take(first)
+        .map(|l| l.chars().count())
+        .sum();
+    let covered: usize = out
+        .split_inclusive('\n')
+        .skip(first)
+        .take(last + 1 - first)
+        .map(|l| l.chars().count())
+        .sum();
+    (out, !all_commented, (first_start, (first_start + covered).min(total_new)))
+}
+
 fn replace_text(text: &str, needle: &str, repl: &str, all: bool) -> (String, usize) {
     if needle.is_empty() {
         return (text.to_string(), 0);
@@ -4012,6 +4129,41 @@ impl eframe::App for App {
             self.quick_query.clear();
         }
         // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
+        // Ctrl+/ 注释切换：按扩展名选注释符，整块切换。
+        let mut new_sel_out: Option<(usize, usize)> = None;
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
+            if let Some(d) = self.tabs.get_mut(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let marks = comment_marks(&d.path);
+                let (new_text, now_commented, new_sel) = toggle_comments(&d.text, sel, marks);
+                if new_text != d.text {
+                    let old_text = d.text.clone();
+                    // 同样把旧全文喂进撤销器，Ctrl+Z 能整块撤回
+                    if let Some(id) = self.editor_id {
+                        let mut st =
+                            egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                        if let Some(range) = st.cursor.char_range() {
+                            st.undoer()
+                                .feed_state(ctx.input(|i| i.time), &(range, old_text));
+                        }
+                        st.store(ctx, id);
+                    }
+                    d.text = new_text;
+                    d.dirty = d.text != d.saved;
+                    new_sel_out = Some(new_sel);
+                    self.status = if now_commented {
+                        "已注释选中的行".into()
+                    } else {
+                        "已取消注释".into()
+                    };
+                } else {
+                    self.status = "这里没有可以注释的行".into();
+                }
+            }
+        }
+        if let Some(r) = new_sel_out.take() {
+            self.last_sel = Some(r);
+        }
         // Ctrl+H 打开「当前文件替换」。Ctrl+F 是查找，替换是它的邻居。
         if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::H)) {
             self.replace_open = true;
@@ -6709,6 +6861,30 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 注释切换：rs 用 //，py 用 #；整块注释再整块还原，内容要一字不差。
+    #[test]
+    fn comment_toggle_roundtrip() {
+        let rs = std::path::Path::new("a.rs");
+        let py = std::path::Path::new("a.py");
+        assert_eq!(comment_marks(rs), ("//", ""));
+        assert_eq!(comment_marks(py), ("#", ""));
+
+        let text = "fn a() {}\n    let b = 1;\n}\n";
+        let all = (0, text.chars().count());
+        let (commented, on, range) = toggle_comments(text, all, comment_marks(rs));
+        assert!(on, "应当是变成注释");
+        assert!(commented.contains("// fn a() {}"), "第一行加上 //");
+        // 缩进留在原处，注释符落在缩进之后（主流编辑器的做法）
+        assert!(commented.contains("    // let b = 1;"), "缩进保留、注释符在其后");
+        let (back, off, _) = toggle_comments(&commented, range, comment_marks(rs));
+        assert!(!off, "再按一次应当还原");
+        assert_eq!(back, text, "还原后必须与原文一字不差");
+
+        let pytext = "x = 1\n";
+        let (pc, _, _) = toggle_comments(pytext, (0, 6), comment_marks(py));
+        assert!(pc.contains("# x = 1"), "py 用 #");
     }
 
     /// 替换：命中数要对得上，全换与换一处分开，没命中不动原文。
