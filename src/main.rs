@@ -215,6 +215,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+F", "全项目搜索"),
     ("Ctrl+G", "git 改动面板"),
     ("Ctrl+Shift+G", "跳到指定行"),
+    ("Ctrl+W", "关闭当前标签（有改动会先问）"),
+    ("Ctrl+Tab", "切到下一个标签"),
     ("Ctrl+/", "注释切换（按扩展名选注释符）"),
     ("Ctrl+M", "跳到配对的括号"),
     ("Ctrl+1 / 2 / 3", "AI：解释 / 补注释 / 修改选中段"),
@@ -4497,6 +4499,19 @@ impl eframe::App for App {
             self.replace_open = true;
             self.replace_focus = true;
             self.replace_note.clear();
+        }
+        // Ctrl+W 关当前标签：走 close_tab，脏的会先弹保存三选一，不静默丢改动
+        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+            if !self.tabs.is_empty() {
+                self.close_tab(self.active);
+            }
+        }
+        // Ctrl+Tab 切到下一个标签（循环）
+        if mods && ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.input(|i| i.modifiers.shift) {
+            if self.tabs.len() > 1 {
+                self.active = (self.active + 1) % self.tabs.len();
+                self.status = format!("切到第 {} 个标签", self.active + 1);
+            }
         }
         // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
         if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && ctx.input(|i| i.modifiers.shift) {
