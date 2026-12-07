@@ -648,7 +648,9 @@ fn main() -> eframe::Result<()> {
         let t = std::time::Instant::now();
         let mut files = Vec::new();
         let mut dirs = Vec::new();
-        walk_all(&root, &mut files, &mut dirs);
+        // 跟程序默认口径一致：默认不列 tmp/backups；要看含它们的样子加 --with-tmp
+        let with_tmp = argv.iter().any(|a| a == "--with-tmp");
+        walk_all(&root, &mut files, &mut dirs, with_tmp);
         let walk_ms = t.elapsed().as_secs_f64() * 1000.0;
 
         // 每帧都要克隆一遍清单：这笔成本单列出来，它跟「摊树」是两笔钱
@@ -672,8 +674,9 @@ fn main() -> eframe::Result<()> {
             std::hint::black_box(r.len());
         }
         println!(
-            "根 {}\n扫盘一趟：文件 {} 条 + 目录 {} 条，共 {walk_ms:.1} ms\n每帧克隆清单 {clone_ms:.2} ms\n摊树：第一次 {build_first_ms:.2} ms，之后每次平均 {:.2} ms\n摊出来的行数 {}\n一帧合计（克隆+摊树）约 {:.2} ms",
+            "根 {}\n（tmp/backups：{}）\n扫盘一趟：文件 {} 条 + 目录 {} 条，共 {walk_ms:.1} ms\n每帧克隆清单 {clone_ms:.2} ms\n摊树：第一次 {build_first_ms:.2} ms，之后每次平均 {:.2} ms\n摊出来的行数 {}\n一帧合计（克隆+摊树）约 {:.2} ms",
             root.display(),
+            if with_tmp { "列出" } else { "不列" },
             files.len(),
             dirs.len(),
             total / runs as f64,
@@ -1316,7 +1319,6 @@ struct App {
     git_diff_path: String,
     git_diff_text: String,
     /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
-    splash_start: std::time::Instant,
     /// 深浅切换时的过渡：旧底色、起始时刻、以及从哪个点向外扩散
     theme_fade: Option<(std::time::Instant, egui::Color32, egui::Pos2)>,
     /// 左侧文件栏宽度：固定值，不跟内容走
@@ -2774,8 +2776,7 @@ impl App {
             git_panel: false,
             git_diff_path: String::new(),
             git_diff_text: String::new(),
-            splash_start: std::time::Instant::now(),
-            theme_fade: None,
+                theme_fade: None,
             tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
             tree_collapsed: saved_cfg.tree_collapsed,
@@ -3238,11 +3239,12 @@ impl App {
     /// 建完文件/目录那些地方紧接着要用新清单，那里仍是同步的 refresh()。
     fn start_scan_async(&mut self) {
         let root = self.root.clone();
+        let process_dirs = self.cfg.list_process_dirs;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut files = Vec::new();
             let mut dirs = Vec::new();
-            walk_all(&root, &mut files, &mut dirs);
+            walk_all(&root, &mut files, &mut dirs, process_dirs);
             let _ = tx.send((files, dirs));
         });
         self.scan_rx = Some(rx);
@@ -3280,7 +3282,7 @@ impl App {
         self.files_gen = self.files_gen.wrapping_add(1);
         let mut out = Vec::new();
         let mut dout = Vec::new();
-        walk_all(&self.root, &mut out, &mut dout);
+        walk_all(&self.root, &mut out, &mut dout, self.cfg.list_process_dirs);
         self.files = out;
         self.dirs = dout;
         self.cmds = load_project_cmds(&self.root);
@@ -4023,20 +4025,23 @@ impl App {
 ///
 /// 以前是两趟递归（walk 收文件、walk_dirs 收目录），实测大根 1.4s + 1.6s。
 /// 两趟里的 read_dir、stat 完全是重复劳动，合成一趟就省一半。
-fn walk_all(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+fn walk_all(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>, process_dirs: bool) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut items: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     items.sort();
     for p in items {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        // tmp 与 backups 默认不进树：它们是过程产物，光 tmp 就六千多个文件。
+        // 设置里可以打开（process_dirs），打开了就照常列。
         if name.starts_with('.')
             || matches!(name, "target" | "node_modules" | "__pycache__" | "bin")
+            || (!process_dirs && matches!(name, "tmp" | "backups"))
         {
             continue;
         }
         if p.is_dir() {
             dirs.push(p.clone());
-            walk_all(&p, files, dirs);
+            walk_all(&p, files, dirs, process_dirs);
         } else {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             if matches!(
@@ -4825,66 +4830,9 @@ impl eframe::App for App {
             ctx.set_visuals(v);
         }
 
-        // 开场：点开图标到界面出来之间，给一块安静的画面，只有标记与名字。
-        // 只在启动后的一小段时间里出现，之后完全不参与绘制，也不拖慢启动。
-        {
-            const SPLASH_SECS: f32 = 0.85;
-            const FADE_SECS: f32 = 0.25;
-            let elapsed = self.splash_start.elapsed().as_secs_f32();
-            if elapsed < SPLASH_SECS {
-                let bg = if self.dark_mode {
-                    egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
-                } else {
-                    egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
-                };
-                let fg = if self.dark_mode {
-                    egui::Color32::from_rgb(0xe6, 0xe9, 0xee)
-                } else {
-                    egui::Color32::from_rgb(0x2a, 0x2f, 0x38)
-                };
-                // 最后 FADE_SECS 秒淡出，前面保持不动：不出场炫技，只是不突兀
-                let alpha = if elapsed > SPLASH_SECS - FADE_SECS {
-                    ((SPLASH_SECS - elapsed) / FADE_SECS).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let rect = ctx.screen_rect();
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::new("splash"),
-                ));
-                painter.rect_filled(rect, 0.0, bg.gamma_multiply(alpha));
-                let c = rect.center();
-                if let Some(tex) = &self.brand_tex {
-                    let sz = 72.0;
-                    painter.image(
-                        tex.id(),
-                        egui::Rect::from_center_size(
-                            egui::pos2(c.x, c.y - 34.0),
-                            egui::vec2(sz, sz),
-                        ),
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE.gamma_multiply(alpha),
-                    );
-                }
-                painter.text(
-                    egui::pos2(c.x, c.y + 26.0),
-                    egui::Align2::CENTER_CENTER,
-                    "璧合",
-                    egui::FontId::proportional(26.0),
-                    fg.gamma_multiply(alpha),
-                );
-                painter.text(
-                    egui::pos2(c.x, c.y + 54.0),
-                    egui::Align2::CENTER_CENTER,
-                    "代码编辑器",
-                    egui::FontId::proportional(12.0),
-                    fg.gamma_multiply(0.55 * alpha),
-                );
-                ctx.request_repaint();
-                return;
-            }
-        }
+        // 开场画面已经去掉（2026-12-07 小满拍）：工具每次启动让人干等 0.85 秒，
+        // 就是从他身上抢走一点注意力，跟「把注意力还给他」的宗旨相反。
+        // 现在进程起到界面可用只剩窗口与字体那 ~250ms。
 
         // 深浅切换：旧底色盖满屏，从点击处开一个圆洞，半径匀速扩大直到吃满屏。
         // 只用圆环三角形铺面，不做位移动画，也不需要额外依赖。
@@ -7739,6 +7687,7 @@ impl eframe::App for App {
             let mut open = true;
             let mut save_clicked = false;
             let mut test_clicked = false;
+            let mut rescan = false;
             egui::Window::new("设置")
                 .open(&mut open)
                 .collapsible(false)
@@ -7779,6 +7728,19 @@ impl eframe::App for App {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(8.0);
+                    // 默认不列 tmp 与 backups：它们是过程产物，进树只是噪音。
+                    // 真要翻 tmp 里的文件就打开这个勾。
+                    let mut list_process = self.cfg.list_process_dirs;
+                    if ui
+                        .checkbox(&mut list_process, "文件树里也列出 tmp 与 backups")
+                        .on_hover_text("默认不列：这两个目录是过程产物，工作区里光 tmp 就六千多个文件")
+                        .changed()
+                    {
+                        self.cfg.list_process_dirs = list_process;
+                        let _ = secret::save(&self.cfg);
+                        rescan = true;
+                    }
+                    ui.add_space(8.0);
                     egui::CollapsingHeader::new("快捷键")
                         .id_source("settings_keys")
                         .default_open(false)
@@ -7816,6 +7778,16 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(&self.ai_test_out).small());
                 });
+            if rescan {
+                // 改了「列不列 tmp」就得重扫一遍，不然界面上的说法和树里的内容对不上
+                self.refresh();
+                self.tree_key = None;
+                self.status = if self.cfg.list_process_dirs {
+                    "文件树里也会列出 tmp 与 backups".into()
+                } else {
+                    "文件树不列 tmp 与 backups".into()
+                };
+            }
             if save_clicked {
                 self.save_settings();
             }

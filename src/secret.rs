@@ -27,6 +27,9 @@ pub struct Config {
     pub last_root: String,
     /// 最近打开过的文件（新的在前，最多留 10 个）
     pub recent: Vec<String>,
+    /// 文件树里要不要也列 `tmp` 与 `backups`。默认不列：
+    /// 这两个目录天然是过程产物，工作区里光 tmp 就六千多个文件，进树只是噪音。
+    pub list_process_dirs: bool,
 }
 
 pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
@@ -47,6 +50,7 @@ impl Config {
             tree_collapsed: false,
             last_root: String::new(),
             recent: Vec::new(),
+            list_process_dirs: false,
         }
     }
 
@@ -145,6 +149,10 @@ pub fn load_from(path: &std::path::Path) -> Config {
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
     cfg.last_root = get("last_root");
+    cfg.list_process_dirs = v
+        .get("list_process_dirs")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     cfg.recent = v
         .get("recent")
         .and_then(|x| x.as_array())
@@ -173,6 +181,7 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "tree_collapsed": cfg.tree_collapsed,
         "last_root": cfg.last_root,
         "recent": cfg.recent,
+        "list_process_dirs": cfg.list_process_dirs,
     });
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
 }
