@@ -7285,8 +7285,6 @@ impl eframe::App for App {
                                 if arrow.clicked() || row_resp.clicked() {
                                     clicked_row = Some(abs);
                                     toggle = Some(path.clone());
-                                    self.status = rel.display().to_string();
-                                    self.persist_tree_state();
                                 }
                             } else {
                                 // 文件行的字比目录行小一档（13）：层级越低越轻，
@@ -7415,9 +7413,9 @@ impl eframe::App for App {
                                     ));
                                 }
                                 if resp.clicked() {
+                                    // 这里只记「点了哪一行」：tree_sel 的赋值与落盘统一放到
+                                    // 循环之后做（以前在这里就落盘，存下去的还是上一次的选中行）
                                     clicked_row = Some(abs);
-                                    self.status = rel.display().to_string();
-                                    self.persist_tree_state();
                                 }
                                 if resp.double_clicked() {
                                     pick = Some(path.clone());
@@ -7457,6 +7455,20 @@ impl eframe::App for App {
                 if let Some(i) = clicked_row {
                     self.tree_sel = Some(i);
                     self.tree_focus = true;
+                    // 鼠标与键盘走同一条：tree_sel 变了才写状态栏与配置。
+                    // 这里在赋值之后，存下去的就是刚点中的那一行。
+                    if let Some(row) = rows.get(i) {
+                        let p = match row {
+                            TreeRow::Dir(p, _, _) => p.clone(),
+                            TreeRow::File(p, _) => p.clone(),
+                        };
+                        self.status = p
+                            .strip_prefix(&self.root)
+                            .unwrap_or(&p)
+                            .display()
+                            .to_string();
+                    }
+                    self.persist_tree_state();
                 }
                 if let Some(d) = nav_toggle {
                     if !self.collapsed_dirs.remove(&d) {
