@@ -1359,6 +1359,15 @@ struct App {
     replace_snapshot: Vec<(PathBuf, String)>,
     /// 启动时后台扫盘的结果通道：先出窗口、再填树，别让首帧等两秒
     scan_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    /// 要在树里亮出来的那一行（启动恢复、切换标签跟随都走它）。
+    /// 只记路径：行号会随展开状态变。
+    tree_reveal: Option<PathBuf>,
+    /// 上一帧的当前标签文件：变了才做「树跟随」
+    last_active_path: Option<PathBuf>,
+    /// F2 重命名针对的是树里选中的那一行（不一定是当前标签）
+    rename_target: Option<PathBuf>,
+    /// 展开状态与选中行上次落盘的时刻，按秒节流
+    tree_state_at: Option<std::time::Instant>,
     /// 文件树的行缓存：键没变就直接用，不再每帧重新摊一次树
     tree_rows: Vec<TreeRow>,
     tree_key: Option<TreeKey>,
@@ -1970,6 +1979,7 @@ fn has_self_check() -> bool {
         "BIHE_GOTO_DEMO",
         "BIHE_ENC_DEMO",
         "BIHE_CTRLP_DEMO",
+        "BIHE_TREE_DEMO",
     ];
     NAMES.iter().any(|n| std::env::var(n).is_ok())
 }
@@ -2712,6 +2722,10 @@ impl App {
             replace_focus: false,
             replace_snapshot: Vec::new(),
             scan_rx: None,
+        tree_reveal: None,
+        last_active_path: None,
+        rename_target: None,
+        tree_state_at: None,
         tree_rows: Vec::new(),
         tree_key: None,
         files_gen: 0,
@@ -2798,6 +2812,16 @@ impl App {
             if a > 0 && near_bg {
                 *px = egui::Color32::TRANSPARENT;
             }
+        }
+        app.collapsed_dirs = app
+            .cfg
+            .tree_collapsed_dirs
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
+        if !app.cfg.tree_sel.is_empty() {
+            app.tree_reveal = Some(PathBuf::from(&app.cfg.tree_sel));
         }
         app.brand_tex = Some(cc.egui_ctx.load_texture(
             "brand",
@@ -3233,6 +3257,36 @@ impl App {
             target.strip_prefix(&self.root).unwrap_or(&target).display()
         );
         Ok(target)
+    }
+
+    /// 把树的展开状态与选中行落盘。按秒节流：连按方向键不该每次都写盘。
+    fn persist_tree_state(&mut self) {
+        if let Some(t) = self.tree_state_at {
+            if t.elapsed().as_secs_f32() < 1.0 {
+                return;
+            }
+        }
+        self.tree_state_at = Some(std::time::Instant::now());
+        self.cfg.tree_collapsed_dirs = self
+            .collapsed_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        self.cfg.tree_sel = self
+            .selected_path_or_active()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        match secret::save(&self.cfg) {
+            Ok(()) => tree_log(&format!(
+                "TREE_STATE saved collapsed={} sel={}",
+                self.cfg.tree_collapsed_dirs.len(),
+                self.cfg.tree_sel
+            )),
+            Err(e) => tree_log(&format!(
+                "TREE_STATE save_failed {e} path={}",
+                secret::config_path().display()
+            )),
+        }
     }
 
     /// 后台扫盘：窗口先出来，清单扫完再填。只给启动用——
@@ -4794,7 +4848,64 @@ fn layouter_for(
 }
 
 impl eframe::App for App {
+    /// 关窗时把树的展开状态与选中行写下去。
+    /// 光靠「改一下存一下」不够：最后一次改动可能正好落在 1 秒节流窗口里。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cfg.tree_collapsed_dirs = self
+            .collapsed_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        self.cfg.tree_sel = self
+            .selected_path_or_active()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.cfg.last_files = self
+            .tabs
+            .iter()
+            .map(|d| d.path.display().to_string())
+            .collect();
+        self.cfg.last_active = self.active;
+        let _ = secret::save(&self.cfg);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 自检：树的展开状态与选中行能不能存住、能不能读回来。
+        // 真机上没法保证每次都能点鼠标，所以给它一个开关走同一段代码。
+        if let Ok(what) = std::env::var("BIHE_TREE_DEMO") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DONE: AtomicU64 = AtomicU64::new(0);
+            if DONE.fetch_add(1, Ordering::Relaxed) == 0 {
+                match what.as_str() {
+                    "collapse" => {
+                        if let Some(d) = self.dirs.first().cloned() {
+                            self.collapsed_dirs.insert(d.clone());
+                            self.tree_sel = Some(1);
+                            // 节流会把这一刻挡掉，先把时间戳清空再存
+                            self.tree_state_at = None;
+                            self.persist_tree_state();
+                            tree_log(&format!(
+                                "TREE_DEMO collapse dir={} sel=1 saved_collapsed={} saved_sel={}",
+                                d.display(),
+                                self.cfg.tree_collapsed_dirs.len(),
+                                self.cfg.tree_sel
+                            ));
+                        } else {
+                            tree_log("TREE_DEMO collapse: 还没有目录清单（扫盘没完成）");
+                        }
+                    }
+                    "check" => {
+                        tree_log(&format!(
+                            "TREE_DEMO check collapsed={} sel={} reveal={:?}",
+                            self.cfg.tree_collapsed_dirs.len(),
+                            self.cfg.tree_sel,
+                            self.tree_reveal.as_ref().map(|p| p.display().to_string())
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // 首帧切一刀：这一行在 update 一进来就写，跟 TREE（树画完之后）比，
         // 就能分出「窗口/字体初始化」和「第一帧在画什么」各占多少。
         if tree_probe_on() {
@@ -5670,6 +5781,7 @@ impl eframe::App for App {
                 self.open_new_dir_dialog(parent);
             }
             Some(TopAct::Rename) => {
+                self.rename_target = None;
                 if let Some(d) = self.tabs.get(self.active) {
                     self.dialog = FileDialog {
                         open: true,
@@ -6787,6 +6899,8 @@ impl eframe::App for App {
                 }
                 let mut nav_open: Option<PathBuf> = None;
                 let mut nav_toggle: Option<PathBuf> = None;
+                let mut nav_delete: Option<PathBuf> = None;
+                let sel_before_keys = self.tree_sel;
                 if self.tree_focus && row_count > 0 {
                     let k = ui.input(|i| {
                         [
@@ -6798,10 +6912,42 @@ impl eframe::App for App {
                             i.key_pressed(egui::Key::End),
                             i.key_pressed(egui::Key::Enter),
                             i.key_pressed(egui::Key::Escape),
+                            i.key_pressed(egui::Key::F2),
+                            i.key_pressed(egui::Key::Delete),
                         ]
                     });
                     if k[7] {
                         self.tree_focus = false;
+                    }
+                    // F2 重命名、Delete 删除：都针对树里选中的那一行。
+                    // 删除照旧走 ask_delete 的二次确认，键盘这条路不另开捷径。
+                    if let Some(i) = self.tree_sel {
+                        if let Some(row) = rows.get(i) {
+                            let target = match row {
+                                TreeRow::Dir(p, _, _) => p.clone(),
+                                TreeRow::File(p, _) => p.clone(),
+                            };
+                            if k[8] {
+                                self.rename_target = Some(target.clone());
+                                let name = target
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                self.raise(Overlay::Dialog);
+                                self.dialog = FileDialog {
+                                    open: true,
+                                    kind: DlgKind::Rename,
+                                    value: name,
+                                    hint: "新名字（只改名字，不改目录）".into(),
+                                    err: None,
+                                };
+                                self.dialog_focus = true;
+                            }
+                            if k[9] {
+                                nav_delete = Some(target.clone());
+                            }
+                        }
                     }
                     if k[0] {
                         self.tree_sel = Some(self.tree_sel.unwrap_or(row_count).saturating_sub(1));
@@ -6864,7 +7010,48 @@ impl eframe::App for App {
                         }
                     }
                 }
-                let sel_row = if self.tree_focus { self.tree_sel } else { None };
+                // 键盘把选中行挪动了：状态栏跟上、落盘跟上（以前只有鼠标点才更新）
+                if self.tree_sel != sel_before_keys {
+                    if let Some(i) = self.tree_sel {
+                        if let Some(row) = rows.get(i) {
+                            let p = match row {
+                                TreeRow::Dir(p, _, _) => p.clone(),
+                                TreeRow::File(p, _) => p.clone(),
+                            };
+                            self.status = p
+                                .strip_prefix(&self.root)
+                                .unwrap_or(&p)
+                                .display()
+                                .to_string();
+                        }
+                    }
+                    self.persist_tree_state();
+                }
+                // 树跟随当前标签：切了标签就把树滚到那个文件并亮起来。
+        // **不自动展开整条路径**——那会把用户自己摆好的展开状态冲掉。
+        {
+            let now_path = self.tabs.get(self.active).map(|d| d.path.clone());
+            if now_path != self.last_active_path {
+                match now_path {
+                    Some(p) => self.tree_reveal = Some(p),
+                    None => self.last_active_path = None,
+                }
+            }
+        }
+        // 启动恢复与切换跟随都走这里：行在就选中并滚过去，不在就算了（绝不展开）
+        if let Some(want) = self.tree_reveal.clone() {
+            let found = rows.iter().position(|r| match r {
+                TreeRow::Dir(p, _, _) => p == &want,
+                TreeRow::File(p, _) => p == &want,
+            });
+            if let Some(i) = found {
+                self.tree_sel = Some(i);
+                self.tree_scroll_to_sel = true;
+                self.last_active_path = Some(want.clone());
+            }
+            self.tree_reveal = None;
+        }
+        let sel_row = if self.tree_focus { self.tree_sel } else { None };
                 // 鼠标点了哪一行：点完把键盘选择跟焦点同步过去，接着按方向键就能上下走
                 let mut clicked_row: Option<usize> = None;
                 // 复制一份再进闭包：闭包里要可变借用 self，直接读 self.git 会打架
@@ -7042,9 +7229,24 @@ impl eframe::App for App {
                                         ),
                                     );
                                 }
-                                if resp.on_hover_text("点一下收起或展开").clicked() {
+                                // 三角那一块单独给一个宽命中区：视觉还是 12 像素的小三角，
+                                // 手可以点得大点。横向补到 44；纵向就是行高 34——
+                                // 再往上下补 5 像素就会跟邻行的三角抢点击，反而更难点。
+                                let arrow_hit = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left(), rect.top()),
+                                    egui::vec2(HIT, row_h),
+                                );
+                                let arrow = ui.interact(
+                                    arrow_hit,
+                                    resp.id.with("arrow"),
+                                    egui::Sense::click(),
+                                );
+                                let row_resp = resp.on_hover_text("点一下收起或展开");
+                                if arrow.clicked() || row_resp.clicked() {
                                     clicked_row = Some(abs);
                                     toggle = Some(path.clone());
+                                    self.status = rel.display().to_string();
+                                    self.persist_tree_state();
                                 }
                             } else {
                                 // 文件行的字比目录行小一档（13）：层级越低越轻，
@@ -7161,8 +7363,15 @@ impl eframe::App for App {
                                         ui.close_menu();
                                     }
                                 });
-                                if tresp.on_hover_text(rel.display().to_string()).clicked() {
+                                // 单击只选中（换高亮、状态栏显示路径），双击才开标签。
+                                // 以前单击就开，想选一个文件看路径，标签反而被换掉了。
+                                let resp = tresp.on_hover_text(rel.display().to_string());
+                                if resp.clicked() {
                                     clicked_row = Some(abs);
+                                    self.status = rel.display().to_string();
+                                    self.persist_tree_state();
+                                }
+                                if resp.double_clicked() {
                                     pick = Some(path.clone());
                                 }
                             }
@@ -7190,6 +7399,10 @@ impl eframe::App for App {
                     if !self.collapsed_dirs.remove(&d) {
                         self.collapsed_dirs.insert(d);
                     }
+                    ctx.request_repaint();
+                }
+                if let Some(p) = nav_delete {
+                    self.ask_delete(p);
                     ctx.request_repaint();
                 }
                 // 键盘走出来的动作：跟鼠标点出来的是同一套，不再另写一份
@@ -8028,8 +8241,12 @@ impl eframe::App for App {
                             }
                             DlgKind::Rename => {
                                 let v = self.dialog.value.clone();
-                                if let Some(d) = self.tabs.get(self.active) {
-                                    let from = d.path.clone();
+                                // 树里按 F2 时改的是选中那一行；顶栏进来的还是当前标签
+                                let from = self
+                                    .rename_target
+                                    .take()
+                                    .or_else(|| self.tabs.get(self.active).map(|d| d.path.clone()));
+                                if let Some(from) = from {
                                     self.rename_file(&from, v.trim());
                                 }
                                 self.dialog.open = false;

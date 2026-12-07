@@ -27,6 +27,10 @@ pub struct Config {
     pub last_root: String,
     /// 最近打开过的文件（新的在前，最多留 10 个）
     pub recent: Vec<String>,
+    /// 文件树里收起来的目录（绝对路径）。关掉再开要回到上次的样子。
+    pub tree_collapsed_dirs: Vec<String>,
+    /// 文件树里选中的那一行（绝对路径）。只记路径不记行号——行号会随展开状态变。
+    pub tree_sel: String,
     /// 文件树里要不要也列 `tmp` 与 `backups`。默认不列：
     /// 这两个目录天然是过程产物，工作区里光 tmp 就六千多个文件，进树只是噪音。
     pub list_process_dirs: bool,
@@ -50,6 +54,8 @@ impl Config {
             tree_collapsed: false,
             last_root: String::new(),
             recent: Vec::new(),
+            tree_collapsed_dirs: Vec::new(),
+            tree_sel: String::new(),
             list_process_dirs: false,
         }
     }
@@ -149,6 +155,12 @@ pub fn load_from(path: &std::path::Path) -> Config {
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
     cfg.last_root = get("last_root");
+    cfg.tree_collapsed_dirs = v
+        .get("tree_collapsed_dirs")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    cfg.tree_sel = get("tree_sel");
     cfg.list_process_dirs = v
         .get("list_process_dirs")
         .and_then(|x| x.as_bool())
@@ -181,9 +193,26 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "tree_collapsed": cfg.tree_collapsed,
         "last_root": cfg.last_root,
         "recent": cfg.recent,
+        "tree_collapsed_dirs": cfg.tree_collapsed_dirs,
+        "tree_sel": cfg.tree_sel,
         "list_process_dirs": cfg.list_process_dirs,
     });
-    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
+    let body = serde_json::to_string_pretty(&v).unwrap_or_default();
+    // 先写临时文件再换名：中途被杀也不会留下半个 JSON；
+    // 顺带绕开「某一瞬文件被别人捏着」导致的一次性拒绝访问。三次都失败才如实报错。
+    let tmp = path.with_extension("json.tmp");
+    let mut last: Option<std::io::Error> = None;
+    for _ in 0..3 {
+        match std::fs::write(&tmp, &body).and_then(|_| std::fs::rename(&tmp, path)) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last.unwrap_or_else(|| std::io::Error::other("写配置文件失败")))
 }
 
 // ---- DPAPI ----
