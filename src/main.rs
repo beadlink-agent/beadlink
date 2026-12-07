@@ -1049,6 +1049,8 @@ struct App {
     search_replace: String,
     /// 替换窗刚打开：下一帧把焦点交给查找框
     replace_focus: bool,
+    /// 上一次全项目替换前的快照（路径, 旧内容），用来整批撤销
+    replace_snapshot: Vec<(PathBuf, String)>,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -2095,6 +2097,7 @@ impl App {
             replace_note: String::new(),
             search_replace: String::new(),
             replace_focus: false,
+            replace_snapshot: Vec::new(),
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),
@@ -5089,6 +5092,7 @@ impl eframe::App for App {
         // 全项目搜索
         if self.bottom == Some(BottomView::Search) {
             let mut replace_all_files_out: Option<(Vec<PathBuf>, String)> = None;
+            let mut undo_replace_out = false;
             let mut run_query: Option<String> = None;
             let mut pick: Option<(PathBuf, usize)> = None;
             egui::TopBottomPanel::bottom(BottomView::Search.panel_id())
@@ -5141,6 +5145,16 @@ impl eframe::App for App {
                         {
                             replace_all_files_out = Some((files.clone(), needle.clone()));
                         }
+                        let undo_n = self.replace_snapshot.len();
+                        if ui
+                            .add_enabled(
+                                undo_n > 0,
+                                egui::Button::new(format!("撤销上次替换（{undo_n} 个文件）")),
+                            )
+                            .clicked()
+                        {
+                            undo_replace_out = true;
+                        }
                     });
                     ui.separator();
                     let root = self.root.clone();
@@ -5168,10 +5182,32 @@ impl eframe::App for App {
                         }
                     });
                 });
+            if undo_replace_out {
+                let mut back = 0usize;
+                let snap = std::mem::take(&mut self.replace_snapshot);
+                for (path, old) in &snap {
+                    if std::fs::write(path, old).is_ok() {
+                        back += 1;
+                        if let Some(i) = self.tabs.iter().position(|d| &d.path == path) {
+                            self.tabs[i].text = old.clone();
+                            self.tabs[i].saved = old.clone();
+                            self.tabs[i].dirty = false;
+                        }
+                    }
+                }
+                self.status = format!("已把 {back} 个文件写回替换前的样子");
+                let (hits, info) = search_project(&self.files, &self.search.query);
+                self.search.hits = hits;
+                self.search.info = info;
+                self.refresh();
+            }
             if let Some((files, needle)) = replace_all_files_out.take() {
                 let mut changed_files = 0usize;
                 let mut changed_hits = 0usize;
                 let mut failed: Vec<String> = Vec::new();
+                // 先留快照：没在编辑器里打开的文件没有 Ctrl+Z 这条路，
+                // 整批撤销只能靠这份旧内容写回去。
+                self.replace_snapshot.clear();
                 for path in &files {
                     let Ok(text) = std::fs::read_to_string(path) else {
                         failed.push(path.display().to_string());
@@ -5181,6 +5217,7 @@ impl eframe::App for App {
                     if n == 0 {
                         continue;
                     }
+                    self.replace_snapshot.push((path.clone(), text.clone()));
                     if std::fs::write(path, &new_text).is_err() {
                         failed.push(path.display().to_string());
                         continue;
@@ -7132,6 +7169,33 @@ mod tests {
         );
         std::fs::write(&out, &report).unwrap();
         println!("{report}");
+    }
+
+    /// 全项目替换的快照能把一批文件整批写回：这是「没打开的文件也能撤销」的唯一办法。
+    #[test]
+    fn project_replace_snapshot_roundtrip() {
+        let base = tmpdir("repsnap");
+        let a = base.join("a.txt");
+        let b = base.join("b.txt");
+        std::fs::write(&a, "foo foo\n").unwrap();
+        std::fs::write(&b, "foo\n").unwrap();
+        let mut snap: Vec<(PathBuf, String)> = Vec::new();
+        // 替换并留快照
+        for f in [&a, &b] {
+            let old = std::fs::read_to_string(f).unwrap();
+            let (new_text, n) = replace_text(&old, "foo", "bar", true);
+            assert!(n > 0);
+            snap.push((f.to_path_buf(), old));
+            std::fs::write(f, new_text).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "bar bar\n");
+        // 整批写回
+        for (path, old) in &snap {
+            std::fs::write(path, old).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "foo foo\n", "a 要回到原样");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo\n", "b 要回到原样");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 全项目替换的账要先算对：几个文件、几处，跟实际改动一致才允许动手。
