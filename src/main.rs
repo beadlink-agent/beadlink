@@ -1047,6 +1047,8 @@ struct App {
     replace_note: String,
     /// 全项目替换的替换词
     search_replace: String,
+    /// 替换窗刚打开：下一帧把焦点交给查找框
+    replace_focus: bool,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -2092,6 +2094,7 @@ impl App {
             replace_with: String::new(),
             replace_note: String::new(),
             search_replace: String::new(),
+            replace_focus: false,
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),
@@ -4313,9 +4316,11 @@ impl eframe::App for App {
         if let Some(r) = new_sel_out.take() {
             self.last_sel = Some(r);
         }
-        // Ctrl+H 打开「当前文件替换」。Ctrl+F 是查找，替换是它的邻居。
+        // Ctrl+H 打开「当前文件替换」。不看焦点在不在编辑区——按了就开。
         if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::H)) {
             self.replace_open = true;
+            self.replace_focus = true;
+            self.replace_note.clear();
         }
         // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
         if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && ctx.input(|i| i.modifiers.shift) {
@@ -6521,14 +6526,38 @@ impl eframe::App for App {
                 .resizable(false)
                 .default_width(460.0)
                 .show(ctx, |ui| {
+                    // 打开那一帧把焦点交给「查找」框：不然键盘还留在编辑器上，
+                    // 打字全进了正文，面板里永远是占位提示、命中数一直是 0。
+                    let mut asked_focus = false;
                     ui.horizontal(|ui| {
                         ui.label("查找");
-                        ui.add(
+                        let r = ui.add(
                             egui::TextEdit::singleline(&mut self.find_query)
                                 .hint_text("要被替换的文字")
                                 .desired_width(280.0),
                         );
+                        if self.replace_focus {
+                            r.request_focus();
+                            asked_focus = true;
+                        }
                     });
+                    if asked_focus {
+                        self.replace_focus = false;
+                    }
+                    // 回车 = 替换下一处；Esc = 关窗（只在这个窗口开着时生效）
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if esc {
+                        self.replace_open = false;
+                    }
+                    if enter {
+                        let needle = self.find_query.clone();
+                        if !needle.is_empty() {
+                            let repl = self.replace_with.clone();
+                            self.replace_in_doc(ctx, &needle, &repl, false);
+                            self.replace_note = "回车替换了一处；Ctrl+Z 可以撤回".into();
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.label("替换为");
                         ui.add(
