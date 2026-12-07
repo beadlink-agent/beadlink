@@ -2721,6 +2721,9 @@ impl App {
                     .unwrap_or(&path)
                     .display()
                     .to_string();
+                self.cfg.recent.retain(|p| p != &path.display().to_string());
+                self.cfg.recent.insert(0, path.display().to_string());
+                self.cfg.recent.truncate(10);
                 self.status = match switched {
                     Some(r) => format!("已打开 {}；文件树跟着切到 {}", shown, r.display()),
                     None => format!("已打开 {}", shown),
@@ -6767,7 +6770,33 @@ impl eframe::App for App {
                             .hint_text("输入文件名片段，回车打开第一个")
                             .desired_width(f32::INFINITY),
                     );
-                    let q = self.quick_query.to_lowercase();
+                    let mut pick_recent: Option<PathBuf> = None;
+            let q = self.quick_query.to_lowercase();
+            // 最近打开：文件已经不在的，标出来而不是静默失败
+            if q.is_empty() && !self.cfg.recent.is_empty() {
+                ui.label(egui::RichText::new("最近打开").size(12.0).weak());
+                let recent = self.cfg.recent.clone();
+                for r in recent {
+                    let p = PathBuf::from(&r);
+                    let gone = !p.exists();
+                    let name = if gone {
+                        format!("（文件已不在）{}", r)
+                    } else {
+                        r.clone()
+                    };
+                    let label = ui.add_enabled(
+                        !gone,
+                        egui::SelectableLabel::new(false, egui::RichText::new(name).small()),
+                    );
+                    if label.clicked() {
+                        pick_recent = Some(p.clone());
+                    }
+                    if gone {
+                        label.on_hover_text("这个文件在磁盘上找不到了");
+                    }
+                }
+                ui.separator();
+            }
                     let mut pick: Option<PathBuf> = None;
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for p in self.files.clone() {
@@ -6790,7 +6819,10 @@ impl eframe::App for App {
                             pick = Some(first);
                         }
                     }
-                    if let Some(p) = pick {
+                    if let Some(p) = pick_recent {
+                        self.open(p);
+                        self.quick_open = false;
+                    } else if let Some(p) = pick {
                         self.open(p);
                         self.quick_open = false;
                     }

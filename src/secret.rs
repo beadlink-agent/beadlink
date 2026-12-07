@@ -25,6 +25,8 @@ pub struct Config {
     /// 上次用的项目目录。命令行参数指的地方不在了时用它兜底——
     /// 快捷方式会过时（项目搬家、目录改名），但上次打开过的目录通常还在。
     pub last_root: String,
+    /// 最近打开过的文件（新的在前，最多留 10 个）
+    pub recent: Vec<String>,
 }
 
 pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
@@ -44,6 +46,7 @@ impl Config {
             tree_w: 370.0,
             tree_collapsed: false,
             last_root: String::new(),
+            recent: Vec::new(),
         }
     }
 
@@ -142,6 +145,11 @@ pub fn load_from(path: &std::path::Path) -> Config {
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
     cfg.last_root = get("last_root");
+    cfg.recent = v
+        .get("recent")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
     cfg
 }
 
@@ -164,6 +172,7 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "tree_w": cfg.tree_w,
         "tree_collapsed": cfg.tree_collapsed,
         "last_root": cfg.last_root,
+        "recent": cfg.recent,
     });
     std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default())
 }
