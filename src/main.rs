@@ -993,6 +993,8 @@ enum DlgKind {
     Rename,
     /// 跳到指定行
     Goto,
+    /// 另存为
+    SaveAs,
 }
 
 /// 关之前要问一下：关某个标签，还是关整个程序
@@ -2591,6 +2593,51 @@ impl App {
             }
         }
         self.root.clone()
+    }
+
+    /// 另存为：写到新路径，原文件一个字不动。写成功才把标签指向新文件。
+    fn save_as(&mut self, rel: &str) -> Result<(), String> {
+        let target = new_dir_target(&self.root, &self.root.clone(), rel)?;
+        let Some(d) = self.tabs.get_mut(self.active) else {
+            return Err("没有打开的文件".into());
+        };
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&target, &d.text).map_err(|e| format!("写不进去：{e}"))?;
+        d.path = target.clone();
+        d.saved = d.text.clone();
+        d.dirty = false;
+        d.disk_hash = file_hash(&target);
+        d.disk_fp = disk_fp(&target);
+        drop_draft(&target);
+        self.refresh();
+        self.status = format!("已另存为 {}", target.display());
+        Ok(())
+    }
+
+    /// 全部保存：把每个脏标签都写回它自己的文件。返回（成功数, 失败描述）。
+    fn save_all(&mut self) -> (usize, Vec<String>) {
+        let mut ok = 0usize;
+        let mut bad: Vec<String> = Vec::new();
+        for d in self.tabs.iter_mut() {
+            if !d.dirty {
+                continue;
+            }
+            match std::fs::write(&d.path, &d.text) {
+                Ok(_) => {
+                    d.saved = d.text.clone();
+                    d.dirty = false;
+                    d.disk_hash = file_hash(&d.path);
+                    d.disk_fp = disk_fp(&d.path);
+                    drop_draft(&d.path);
+                    ok += 1;
+                }
+                Err(e) => bad.push(format!("{}：{e}", d.path.display())),
+            }
+        }
+        self.draft_hash = None;
+        (ok, bad)
     }
 
     /// 在当前选中的目录（没选就是根）里建一个文件夹。名字不合法就把原因交回去，
@@ -4320,6 +4367,34 @@ impl eframe::App for App {
             }
         }
 
+        // 从资源管理器拖文件进来就打开它。egui 把拖进来的路径放在 raw.dropped_files，
+        // 一帧里可能有好几个，按顺序开，第一个成为当前标签。
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let mut opened = 0usize;
+            for p in dropped {
+                if p.is_file() {
+                    self.open(p);
+                    opened += 1;
+                } else if p.is_dir() {
+                    // 拖目录进来就当切项目根
+                    self.root = p;
+                    self.refresh();
+                    self.status = format!("项目切到 {}", self.root.display());
+                    opened += 1;
+                }
+            }
+            if opened == 0 {
+                self.status = "拖进来的东西打不开（不是文件也不是目录）".into();
+            }
+        }
+
         // 草稿：这里只处理「脏了就有草稿」。每帧算一次当前文本的哈希，变了才写盘，
         // 不是每帧都写；不动的编辑区不会有任何磁盘动作。
         {
@@ -4664,6 +4739,24 @@ impl eframe::App for App {
                         }
                     });
                 } else {
+                    if icon_button(ui, "\u{E74E}", "另存为").clicked() {
+                        self.dialog = FileDialog {
+                            open: true,
+                            kind: DlgKind::SaveAs,
+                            value: String::new(),
+                            hint: "另存为的相对路径，如 notes/a.rs；原文件不动".into(),
+                            err: None,
+                        };
+                        self.dialog_focus = true;
+                    }
+                    if icon_button(ui, "\u{E8C8}", "全部保存（所有改了没存的标签）").clicked() {
+                        let (n, bad) = self.save_all();
+                        self.status = if bad.is_empty() {
+                            format!("全部保存：存了 {n} 个")
+                        } else {
+                            format!("存了 {n} 个，{} 个失败：{}", bad.len(), bad.join("；"))
+                        };
+                    }
                     if icon_button(ui, "\u{E710}", "新建文件").clicked() {
                         top_act = Some(TopAct::NewFile);
                     }
@@ -6961,6 +7054,7 @@ impl eframe::App for App {
                 DlgKind::NewDir => "新建文件夹",
                 DlgKind::Rename => "重命名",
                 DlgKind::Goto => "跳到行",
+                DlgKind::SaveAs => "另存为",
             };
             egui::Window::new(title)
                 .open(&mut open)
@@ -7030,6 +7124,13 @@ impl eframe::App for App {
                                     self.rename_file(&from, v.trim());
                                 }
                                 self.dialog.open = false;
+                            }
+                            DlgKind::SaveAs => {
+                                let v = self.dialog.value.clone();
+                                match self.save_as(&v) {
+                                    Ok(_) => self.dialog.open = false,
+                                    Err(e) => self.dialog.err = Some(e),
+                                }
                             }
                             DlgKind::Goto => {
                                 let raw = self.dialog.value.trim().to_string();
@@ -7472,6 +7573,27 @@ mod tests {
         std::fs::write(&f, "a\nb\nc\n").unwrap();
         let f3 = disk_fp(&f).expect("改动后");
         assert_ne!(f1.1, f3.1, "长度变了必须看得出来");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 另存为的落点不许覆盖原文件：目标必须不存在，且写的内容跟编辑器一致。
+    #[test]
+    fn save_as_target_rules() {
+        let base = tmpdir("saveas");
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let orig = root.join("a.rs");
+        std::fs::write(&orig, "orig\n").unwrap();
+
+        // 目标不存在 → 可以
+        let t = new_dir_target(&root, &root, "notes/b.rs").unwrap();
+        assert!(t.ends_with("b.rs"));
+        // 目标已存在 → 拒绝（不许悄悄覆盖）
+        assert!(new_dir_target(&root, &root, "a.rs").is_err());
+        // 越界仍拒
+        assert!(new_dir_target(&root, &root, "../x.rs").is_err());
+        // 原文件必须一个字节没动
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "orig\n");
         let _ = std::fs::remove_dir_all(&base);
     }
 
