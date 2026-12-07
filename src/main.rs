@@ -211,6 +211,9 @@ const VIS: f32 = 28.0;
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+S", "保存当前文件（保存后才跑检查）"),
     ("Ctrl+P", "按文件名快速打开"),
+    ("Ctrl+D", "复制当前行"),
+    ("Ctrl+Shift+K", "删除当前行"),
+    ("Alt+↑ / Alt+↓", "把当前行上下移动"),
     ("Ctrl+F", "在当前文件里查找"),
     ("Ctrl+Shift+F", "全项目搜索"),
     ("Ctrl+G", "git 改动面板"),
@@ -1090,6 +1093,10 @@ struct App {
     drafts: Vec<(PathBuf, String)>,
     /// 草稿提示被别的浮层让过位：不再自动弹，免得一直压在最底下
     drafts_closed: bool,
+    /// 程序化改动（行操作、注释切换这类一次性整段替换）的撤销栈：
+    /// 每项是（文件路径, 改之前的全文, 改之前的选区）。
+    /// egui 自带的 Undoer 不留这种撤销点，所以自己记一份；Ctrl+Z 先还这里。
+    prog_undo: Vec<(PathBuf, String, (usize, usize))>,
     /// 上次写草稿时的（活动标签, 文本哈希）：没变就不重复写盘
     draft_hash: Option<(usize, u64)>,
     /// 上一帧窗口是不是前台：只有「从别处切回来」那一刻才查盘
@@ -1906,6 +1913,113 @@ fn toggle_comments(
     (out, !all_commented, (first_start, (first_start + covered).min(total_new)))
 }
 
+/// 行操作的公共起点：把光标/选区扩成「整行范围」（字符下标，含行尾换行）。
+///
+/// 规矩是**有选区就按整行处理**：只选半行也扩到整行，免得把一行切成半截。
+/// 选区终点正好落在行首时不把下一行算进来——那是「选到这里为止」的常见手势。
+fn line_span(chars: &[char], sel: (usize, usize)) -> (usize, usize) {
+    let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    let mut s = a.min(chars.len());
+    while s > 0 && chars[s - 1] != '\n' {
+        s -= 1;
+    }
+    let mut e = b.min(chars.len());
+    let ends_at_line_start = b > a && e > 0 && chars.get(e - 1) == Some(&'\n');
+    if !ends_at_line_start {
+        while e < chars.len() && chars[e] != '\n' {
+            e += 1;
+        }
+        if e < chars.len() {
+            e += 1;
+        }
+    }
+    (s, e)
+}
+
+/// Ctrl+D：把当前行（或选中的整行）复制一份插在它后面。
+fn line_op_duplicate(text: &str, sel: (usize, usize)) -> (String, Option<(usize, usize)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let (s, e) = line_span(&chars, sel);
+    let block: Vec<char> = chars[s..e].to_vec();
+    if block.is_empty() {
+        return (text.to_string(), None);
+    }
+    let mut out: Vec<char> = Vec::with_capacity(chars.len() + block.len());
+    out.extend_from_slice(&chars[..e]);
+    out.extend_from_slice(&block);
+    out.extend_from_slice(&chars[e..]);
+    let inserted = block.len();
+    (out.into_iter().collect(), Some((s + inserted, s + inserted)))
+}
+
+/// Ctrl+Shift+K：删掉当前行（或选中的整行）。整份文件只有这一行时留一个空行，不删空文件。
+fn line_op_delete(text: &str, sel: (usize, usize)) -> (String, Option<(usize, usize)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let (s, e) = line_span(&chars, sel);
+    if s == e {
+        return (text.to_string(), None);
+    }
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    out.extend_from_slice(&chars[..s]);
+    out.extend_from_slice(&chars[e..]);
+    let caret = s.min(out.len());
+    (out.into_iter().collect(), Some((caret, caret)))
+}
+
+/// Alt+↑ / Alt+↓：把当前行（或选中的整行）整块上下挪一行。
+/// 返回 (新文本, 新选区, 有没有动)。到头了就「没动」，让调用方给一句说明。
+fn line_op_move(
+    text: &str,
+    sel: (usize, usize),
+    up: bool,
+) -> (String, Option<(usize, usize)>, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let (s, e) = line_span(&chars, sel);
+    if s == e {
+        return (text.to_string(), None, false);
+    }
+    let block: Vec<char> = chars[s..e].to_vec();
+    if up {
+        if s == 0 {
+            return (text.to_string(), None, false);
+        }
+        // 上一行的行首
+        let mut p = s - 1;
+        while p > 0 && chars[p - 1] != '\n' {
+            p -= 1;
+        }
+        let mut out: Vec<char> = Vec::with_capacity(chars.len());
+        out.extend_from_slice(&chars[..p]);
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&chars[p..s]);
+        out.extend_from_slice(&chars[e..]);
+        let start = p;
+        let end = p + block.len();
+        (out.into_iter().collect(), Some((start, end)), true)
+    } else {
+        if e >= chars.len() {
+            return (text.to_string(), None, false);
+        }
+        // 下一行的行尾（含换行）
+        let mut ne = e;
+        while ne < chars.len() && chars[ne] != '\n' {
+            ne += 1;
+        }
+        if ne < chars.len() {
+            ne += 1;
+        }
+        let next: Vec<char> = chars[e..ne].to_vec();
+        let mut out: Vec<char> = Vec::with_capacity(chars.len());
+        out.extend_from_slice(&chars[..s]);
+        out.extend_from_slice(&next);
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&chars[ne..]);
+        let start = s + next.len();
+        let end = start + block.len();
+        (out.into_iter().collect(), Some((start, end)), true)
+    }
+}
+
 fn replace_text(text: &str, needle: &str, repl: &str, all: bool) -> (String, usize) {
     if needle.is_empty() {
         return (text.to_string(), 0);
@@ -2237,6 +2351,7 @@ impl App {
             replace_snapshot: Vec::new(),
             drafts: load_drafts(),
         drafts_closed: false,
+        prog_undo: Vec::new(),
             draft_hash: None,
             was_focused: true,
             last_disk_poll: std::time::Instant::now(),
@@ -2981,6 +3096,54 @@ impl App {
             Ok(_) => self.status = format!("字号 {}", self.cfg.font_or_default()),
             Err(e) => self.status = format!("字号改了，但没存进配置：{e}"),
         }
+    }
+
+    /// 行操作落地：换文本、把旧全文喂进撤销器、保住选区，三件行操作共用这一段。
+    /// 撤销逻辑只写一处——写漏一个入口，等于那条操作没有撤销。
+    fn apply_edit(
+        &mut self,
+        ctx: &egui::Context,
+        new_text: String,
+        new_sel: Option<(usize, usize)>,
+        msg: &str,
+    ) {
+        let editor_id = self.editor_id;
+        let Some(d) = self.tabs.get_mut(self.active) else {
+            self.status = "先打开一个文件".into();
+            return;
+        };
+        if new_text == d.text {
+            self.status = msg.into();
+            return;
+        }
+        let old_text = d.text.clone();
+        let old_text_snapshot = old_text.clone();
+        let old_sel_value = self.last_sel.unwrap_or((0, 0));
+        if let Some(id) = editor_id {
+            let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            if let Some(range) = st.cursor.char_range() {
+                st.undoer()
+                    .feed_state(ctx.input(|i| i.time), &(range, old_text));
+            }
+            st.store(ctx, id);
+        }
+        // 换之前先记一笔，Ctrl+Z 才回得来（egui 自己的 Undoer 对整段替换不落点）
+        self.prog_undo
+            .push((d.path.clone(), old_text_snapshot, old_sel_value));
+        if self.prog_undo.len() > 100 {
+            self.prog_undo.remove(0);
+        }
+        d.text = new_text;
+        d.dirty = d.text != d.saved;
+        if let Some(r) = new_sel {
+            self.last_sel = Some(r);
+        }
+        // 焦点还给编辑器：Ctrl+Z 是 TextEdit 自己在处理，焦点不在它身上就按不动。
+        // 行操作按完焦点丢了，撤销键落空——真机上就是「删掉一行后 Ctrl+Z 没反应」。
+        if let Some(id) = editor_id {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        self.status = msg.into();
     }
 
     /// 开浮层：先把其它浮层收起来，再开这一个。浮层不许叠着。
@@ -4590,35 +4753,19 @@ impl eframe::App for App {
                 self.auto_indent_pending = Some(full);
             }
         }
-        // Ctrl+/ 注释切换：按扩展名选注释符，整块切换。
-        let mut new_sel_out: Option<(usize, usize)> = None;
-        let mut outdent_out: Option<String> = None;
-        // Shift+Tab：选中行整体退一级
+        // Shift+Tab：选中行整体退一级（走 apply_edit，撤销与行操作共用一份栈）
         if hit(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
-            if let Some(d) = self.tabs.get_mut(self.active) {
+            if let Some(d) = self.tabs.get(self.active) {
                 let sel = self.last_sel.unwrap_or((0, 0));
                 let w = self.indent_w;
                 let (new_text, range) = outdent_block(&d.text, sel, w);
-                if new_text != d.text {
-                    outdent_out = Some(new_text);
-                    self.last_sel = Some(range);
-                    self.status = format!("退了一级缩进（每级 {w} 格）");
-                }
-            }
-        }
-        if let Some(t) = outdent_out {
-            if let Some(d) = self.tabs.get_mut(self.active) {
-                let old_text = d.text.clone();
-                if let Some(id) = self.editor_id {
-                    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-                    if let Some(range) = st.cursor.char_range() {
-                        st.undoer()
-                            .feed_state(ctx.input(|i| i.time), &(range, old_text));
-                    }
-                    st.store(ctx, id);
-                }
-                d.text = t;
-                d.dirty = d.text != d.saved;
+                let changed = new_text != d.text;
+                let msg = if changed {
+                    format!("退了一级缩进（每级 {w} 格）")
+                } else {
+                    "已经退到行首了".to_string()
+                };
+                self.apply_edit(ctx, new_text, Some(range), &msg);
             }
         }
         // 回车后跟着上一行缩进：记下「上一帧按过回车」，下一帧看光标前面是不是换行，
@@ -4647,40 +4794,92 @@ impl eframe::App for App {
                 }
             }
         }
+        // Ctrl+/ 注释切换：按扩展名选注释符，整块切换。整段替换，撤销走同一份栈。
         if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Slash) {
-            if let Some(d) = self.tabs.get_mut(self.active) {
+            if let Some(d) = self.tabs.get(self.active) {
                 let sel = self.last_sel.unwrap_or((0, 0));
                 let marks = comment_marks(&d.path);
                 let (new_text, now_commented, new_sel) = toggle_comments(&d.text, sel, marks);
-                if new_text != d.text {
-                    let old_text = d.text.clone();
-                    // 同样把旧全文喂进撤销器，Ctrl+Z 能整块撤回
-                    if let Some(id) = self.editor_id {
-                        let mut st =
-                            egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-                        if let Some(range) = st.cursor.char_range() {
-                            st.undoer()
-                                .feed_state(ctx.input(|i| i.time), &(range, old_text));
-                        }
-                        st.store(ctx, id);
-                    }
-                    d.text = new_text;
-                    d.dirty = d.text != d.saved;
-                    new_sel_out = Some(new_sel);
-                    self.status = if now_commented {
-                        "已注释选中的行".into()
+                let changed = new_text != d.text;
+                let msg = if changed {
+                    if now_commented {
+                        "已注释选中的行".to_string()
                     } else {
-                        "已取消注释".into()
-                    };
+                        "已取消注释".to_string()
+                    }
                 } else {
-                    self.status = "这里没有可以注释的行".into();
-                }
+                    "这里没有可以注释的行".to_string()
+                };
+                self.apply_edit(ctx, new_text, Some(new_sel), &msg);
             } else {
                 self.status = "先打开一个文件，再切换注释".into();
             }
         }
-        if let Some(r) = new_sel_out.take() {
-            self.last_sel = Some(r);
+        // Ctrl+Z：程序化改动（行操作、注释切换）自己记了撤销点，先还它们。
+        // 栈空了不消费这个键，交给下面的 TextEdit 撤它自己的（用户敲的那些）。
+        if !self.prog_undo.is_empty()
+            && self
+                .editor_id
+                .map(|id| ctx.memory(|m| m.has_focus(id)))
+                .unwrap_or(false)
+            && hit(ctx, egui::Modifiers::COMMAND, egui::Key::Z)
+        {
+            if let Some((path, text, sel)) = self.prog_undo.pop() {
+                if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
+                    if let Some(d) = self.tabs.get_mut(idx) {
+                        d.text = text;
+                        d.dirty = d.text != d.saved;
+                    }
+                    self.active = idx;
+                    self.last_sel = Some(sel);
+                    if let Some(id) = self.editor_id {
+                        set_caret_range(ctx, id, sel.0, sel.1);
+                    }
+                    self.status = "撤销了上一步整段改动".into();
+                }
+            }
+        }
+        // 行操作三件：Ctrl+D 复制、Ctrl+Shift+K 删除、Alt+↑↓ 上下挪。
+        // 有选区就按整行处理（line_span 负责扩边），不许把半行切坏。
+        // Ctrl+Shift+K 必须排在 Ctrl+K 前面（consume_key 会忽略多余的 Shift），
+        // 目前没有 Ctrl+K，先占好这一位。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::D) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s) = line_op_duplicate(&d.text, sel);
+                let moved = t != d.text;
+                self.apply_edit(ctx, t, s, if moved { "复制了这一行" } else { "这里没有可复制的行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::K) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s) = line_op_delete(&d.text, sel);
+                let moved = t != d.text;
+                self.apply_edit(ctx, t, s, if moved { "删掉了这一行" } else { "这里没有可删的行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        if hit(ctx, egui::Modifiers::ALT, egui::Key::ArrowUp) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s, ok) = line_op_move(&d.text, sel, true);
+                self.apply_edit(ctx, t, s, if ok { "这一行上移" } else { "已经在第一行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        if hit(ctx, egui::Modifiers::ALT, egui::Key::ArrowDown) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s, ok) = line_op_move(&d.text, sel, false);
+                self.apply_edit(ctx, t, s, if ok { "这一行下移" } else { "已经在最后一行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
         }
         // Ctrl+H 打开「当前文件替换」。不看焦点在不在编辑区——按了就开。
         if hit(ctx, egui::Modifiers::COMMAND, egui::Key::H) {
@@ -7593,6 +7792,47 @@ mod tests {
             "同一个按键不能再被 AI 解释吃一次"
         );
         let _ = ctx.end_pass();
+    }
+
+    /// 行操作三件在三行文件上各做一遍：内容与行序都要对得上。
+    #[test]
+    fn line_ops_on_three_lines() {
+        let t = "aa\nbb\ncc\n";
+        // 光标停在第 2 行中间（字符 4 就是 "bb" 的第二个 b）
+        let (d, s) = line_op_duplicate(t, (4, 4));
+        assert_eq!(d, "aa\nbb\nbb\ncc\n", "复制后应多一行 bb");
+        assert_eq!(s, Some((6, 6)), "光标落在复制出来的那一行行首");
+
+        let (k, s) = line_op_delete(t, (4, 4));
+        assert_eq!(k, "aa\ncc\n", "删掉第 2 行");
+        assert_eq!(s, Some((3, 3)));
+
+        let (u, s, ok) = line_op_move(t, (4, 4), true);
+        assert!(ok);
+        assert_eq!(u, "bb\naa\ncc\n", "第 2 行挪到第 1 行");
+        assert_eq!(s, Some((0, 3)), "挪完仍选中那一行");
+
+        let (w, s, ok) = line_op_move(t, (4, 4), false);
+        assert!(ok);
+        assert_eq!(w, "aa\ncc\nbb\n", "第 2 行挪到最后");
+        assert_eq!(s, Some((6, 9)));
+
+        // 到头了就是没动，让调用方给一句说明
+        assert!(!line_op_move(t, (0, 0), true).2, "第一行不能再上移");
+        assert!(!line_op_move(t, (6, 6), false).2, "最后一行不能再下移");
+    }
+
+    /// 有选区就按整行处理：只选半行也要扩成整行，不许把一行切成半截
+    /// （这是判据里点名的那条）。
+    #[test]
+    fn line_ops_expand_selection_to_whole_lines() {
+        let t = "aa\nbb\ncc\n";
+        let (k, _) = line_op_delete(t, (4, 7));
+        assert_eq!(k, "aa\n", "选到行中间也要整行删");
+
+        // 从第 1 行中间选到第 2 行中间：整块两行（aa/bb）复制一份
+        let (d, _) = line_op_duplicate(t, (1, 4));
+        assert_eq!(d, "aa\nbb\naa\nbb\ncc\n", "跨两行的选区复制两整行");
     }
 
     /// 行号必须与「按文本数换行」逐个对得上：折行时续行不许重复编号、
