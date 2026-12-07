@@ -1636,6 +1636,27 @@ fn ext_log(msg: &str) {
     }
 }
 
+/// 按键自检日志：只有设了 BIHE_KEY_LOG=<文件> 才写。
+/// 用来分开回答两件事——egui 到底收到了哪个键、快速打开面板有没有被画出来。
+fn key_log(msg: &str) {
+    let Ok(log) = std::env::var("BIHE_KEY_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 快捷键判定的唯一入口：只看**按键事件自带的修饰键**，不看帧级 `i.modifiers`。
+///
+/// 真机实测（2026-12-07）：同一帧里事件的 `modifiers` 已经是 COMMAND，帧级的
+/// `i.modifiers` 还是 `Modifiers::NONE`，于是 `mods && key_pressed(P)` 永远不成立——
+/// Ctrl+P 打不开快速打开面板就是这个原因。`consume_key` 比对的是事件自带的修饰键
+/// （egui-0.29 input_state/mod.rs 的 count_and_consume_key），不吃帧级状态；
+/// 命中后把事件吃掉，同一个键不会再被后面处理第二遍。
+fn hit(ctx: &egui::Context, mods: egui::Modifiers, key: egui::Key) -> bool {
+    ctx.input_mut(|i| i.consume_key(mods, key))
+}
+
 fn draft_dir() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -2326,6 +2347,16 @@ impl App {
         }
         if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
             app.show_settings = true;
+        }
+        // 自检：设了 BIHE_CTRLP_DEMO 就直接把快速打开面板打开，不经过键盘。
+        // 用来分开判断——键盘没到，还是到了但面板画不出来。
+        if std::env::var("BIHE_CTRLP_DEMO").is_ok() {
+            app.quick_open = true;
+            key_log(&format!(
+                "CTRLP demo set quick_open=true files={} recent={}",
+                app.files.len(),
+                app.cfg.recent.len()
+            ));
         }
         if std::env::var("BIHE_EXTERNAL_DEMO").is_ok() {
             if let Some(d) = app.tabs.get(app.active) {
@@ -4413,44 +4444,45 @@ impl eframe::App for App {
             }
         }
 
-        let mods = ctx.input(|i| i.modifiers.command);
-        let alt = ctx.input(|i| i.modifiers.alt);
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+        // 快捷键一律走 hit()：看按键事件自带的修饰键，不看帧级 i.modifiers（原因见 hit）。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::S) {
             self.save();
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::M)) {
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::M) {
             self.jump_to_bracket(ctx);
         }
-        // Ctrl+1/2/3 一直是 AI 三连，不动它。布局预设另占 Ctrl+Alt+1/2/3：
-        // 带上 Alt 就不再走 AI 那条，两个手势互不吞。
-        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
-            self.start_ai_on_selection(ctx, AiTask::Explain);
-        }
-        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
-            self.start_ai_on_selection(ctx, AiTask::Annotate);
-        }
-        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
-            self.start_ai_on_selection(ctx, AiTask::Edit);
-        }
+        // Ctrl+Alt+1/2/3 必须排在 Ctrl+1/2/3 前面：consume_key 会忽略多余的 Alt，
+        // 先判不带 Alt 的那条，Ctrl+Alt+1 就会被吃成「AI 解释」。
+        let alt_cmd = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
         // 布局预设三档：只动「哪几块面板开着」，不动编辑器里的东西，
         // 所以随时按、随时能按回去，不留副作用。
-        if mods && alt && ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+        if hit(ctx, alt_cmd, egui::Key::Num1) {
             self.tree_collapsed = true;
             self.right = None;
             self.bottom = None;
             self.status = "布局：专注（只剩编辑器）".into();
         }
-        if mods && alt && ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+        if hit(ctx, alt_cmd, egui::Key::Num2) {
             self.tree_collapsed = false;
             self.right = Some(RightView::Outline);
             self.bottom = None;
             self.status = "布局：结构（文件栏 + 大纲）".into();
         }
-        if mods && alt && ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
+        if hit(ctx, alt_cmd, egui::Key::Num3) {
             self.tree_collapsed = false;
             self.right = Some(RightView::Ai);
             self.bottom = Some(BottomView::Problems);
             self.status = "布局：全开（文件栏 + AI + 问题）".into();
+        }
+        // Ctrl+1/2/3 一直是 AI 三连，不动它。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Num1) {
+            self.start_ai_on_selection(ctx, AiTask::Explain);
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Num2) {
+            self.start_ai_on_selection(ctx, AiTask::Annotate);
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Num3) {
+            self.start_ai_on_selection(ctx, AiTask::Edit);
         }
         // Ctrl+Home / Ctrl+End：egui 的 TextEdit 只处理方向键、退格、删除、回车、Tab、撤销，
         // **不认 Home/End/PageUp/PageDown**（见 egui-0.29 text_edit/builder.rs 的按键表）。
@@ -4460,25 +4492,44 @@ impl eframe::App for App {
             .editor_id
             .map(|id| ctx.memory(|m| m.has_focus(id)))
             .unwrap_or(false);
-        if editor_focused && mods && ctx.input(|i| i.key_pressed(egui::Key::End)) {
+        if editor_focused && hit(ctx, egui::Modifiers::COMMAND, egui::Key::End) {
             if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get(self.active)) {
                 set_caret(ctx, id, d.text.chars().count());
                 ctx.memory_mut(|m| m.request_focus(id));
                 self.status = format!("到文件末尾（第 {} 行）", d.text.lines().count());
             }
         }
-        if editor_focused && mods && ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+        if editor_focused && hit(ctx, egui::Modifiers::COMMAND, egui::Key::Home) {
             if let Some(id) = self.editor_id {
                 set_caret(ctx, id, 0);
                 ctx.memory_mut(|m| m.request_focus(id));
                 self.status = "到文件开头（第 1 行）".into();
             }
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::P)) {
+        // Ctrl+P 两段分开记录：egui 收到的按键事件、面板是否被置为打开。
+        // 「按了没反应」可能是键没到，也可能是到了但面板没画，混着查只会猜。
+        {
+            let pressed: Vec<String> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                            Some(format!("{key:?}{}", if modifiers.command { "+cmd" } else { "" }))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            if !pressed.is_empty() {
+                let m = ctx.input(|i| format!("{:?}", i.modifiers));
+                key_log(&format!("keys {pressed:?} frame_mods={m} tabs={}", self.tabs.len()));
+            }
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::P) {
+            key_log("ctrlP hit -> quick_open=true");
             self.quick_open = true;
             self.quick_query.clear();
         }
-        // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
         // 编辑器有焦点时按回车：先把当前行缩进记下来，下一帧补到新行上
         if self.editor_id.map(|id| ctx.memory(|m| m.has_focus(id))).unwrap_or(false)
             && ctx.input(|i| i.key_pressed(egui::Key::Enter))
@@ -4500,7 +4551,7 @@ impl eframe::App for App {
         let mut new_sel_out: Option<(usize, usize)> = None;
         let mut outdent_out: Option<String> = None;
         // Shift+Tab：选中行整体退一级
-        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && ctx.input(|i| i.modifiers.shift) {
+        if hit(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
             if let Some(d) = self.tabs.get_mut(self.active) {
                 let sel = self.last_sel.unwrap_or((0, 0));
                 let w = self.indent_w;
@@ -4553,7 +4604,7 @@ impl eframe::App for App {
                 }
             }
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Slash) {
             if let Some(d) = self.tabs.get_mut(self.active) {
                 let sel = self.last_sel.unwrap_or((0, 0));
                 let marks = comment_marks(&d.path);
@@ -4587,26 +4638,26 @@ impl eframe::App for App {
             self.last_sel = Some(r);
         }
         // Ctrl+H 打开「当前文件替换」。不看焦点在不在编辑区——按了就开。
-        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::H)) {
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::H) {
             self.replace_open = true;
             self.replace_focus = true;
             self.replace_note.clear();
         }
         // Ctrl+W 关当前标签：走 close_tab，脏的会先弹保存三选一，不静默丢改动
-        if mods && !alt && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::W) {
             if !self.tabs.is_empty() {
                 self.close_tab(self.active);
             }
         }
         // Ctrl+Tab 切到下一个标签（循环）
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::Tab)) && !ctx.input(|i| i.modifiers.shift) {
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Tab) {
             if self.tabs.len() > 1 {
                 self.active = (self.active + 1) % self.tabs.len();
                 self.status = format!("切到第 {} 个标签", self.active + 1);
             }
         }
         // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && ctx.input(|i| i.modifiers.shift) {
+        if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G) {
             self.dialog = FileDialog {
                 open: true,
                 kind: DlgKind::Goto,
@@ -4616,8 +4667,9 @@ impl eframe::App for App {
             };
             self.dialog_focus = true;
         }
-        // 开了 shift 的那条已经处理过 G，这里把它挡掉，免得同时开关 git 面板
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::G)) && !ctx.input(|i| i.modifiers.shift) {
+        // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
+        // 上面带 Shift 的那条已经把事件吃掉了，这里不会再同时开关面板。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::G) {
             self.git_panel = !self.git_panel;
             if self.git_panel && self.git_diff_path.is_empty() {
                 if let Some((p, _)) = self.git.files.first().cloned() {
@@ -4625,12 +4677,10 @@ impl eframe::App for App {
                 }
             }
         }
-        if mods && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-            if ctx.input(|i| i.modifiers.shift) {
-                self.bottom = Some(BottomView::Search);
-            } else {
-                self.bottom = Some(BottomView::Find);
-            }
+        if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F) {
+            self.bottom = Some(BottomView::Search);
+        } else if hit(ctx, egui::Modifiers::COMMAND, egui::Key::F) {
+            self.bottom = Some(BottomView::Find);
         }
 
         // 宽度预算：文件栏和右轨都得给编辑区让位。
@@ -6759,7 +6809,7 @@ impl eframe::App for App {
         // 快速打开
         if self.quick_open {
             let mut open = self.quick_open;
-            egui::Window::new("快速打开")
+            let qo = egui::Window::new("快速打开")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -6827,6 +6877,16 @@ impl eframe::App for App {
                         self.quick_open = false;
                     }
                 });
+            if let Some(inner) = &qo {
+                key_log(&format!(
+                    "quick_open painted rect={:?} files={} recent={}",
+                    inner.response.rect,
+                    self.files.len(),
+                    self.cfg.recent.len()
+                ));
+            } else {
+                key_log("quick_open NOT painted (window.show returned None)");
+            }
             self.quick_open = open;
         }
 
@@ -7404,6 +7464,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// 快捷键必须看「按键事件自带的修饰键」，不能看帧级 `i.modifiers`。
+    ///
+    /// 真机实测（2026-12-07）：同一帧里事件的 modifiers 已经是 COMMAND，帧级的
+    /// `i.modifiers` 还是 NONE，于是 `mods && key_pressed(P)` 永不成立——Ctrl+P
+    /// 打不开面板就是这个原因。这条测试把那种输入原样喂进 egui：帧级留空，
+    /// 只有事件自己带 COMMAND。
+    #[test]
+    fn shortcut_reads_event_modifiers_not_frame_state() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.modifiers = egui::Modifiers::NONE;
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::P,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        ctx.begin_pass(raw);
+        assert!(
+            !ctx.input(|i| i.modifiers.command),
+            "帧级修饰键是空的——这正是 bug 的现场，先钉住它"
+        );
+        assert!(
+            hit(&ctx, egui::Modifiers::COMMAND, egui::Key::P),
+            "事件自带 COMMAND，Ctrl+P 必须命中"
+        );
+        assert!(
+            !hit(&ctx, egui::Modifiers::COMMAND, egui::Key::P),
+            "同一个按键只能算一次，不能被两处动作各吃一遍"
+        );
+        let _ = ctx.end_pass();
+    }
+
+    /// Ctrl+Alt+1 不能被 Ctrl+1（AI 解释）吃掉：consume_key 忽略多余的 Alt，
+    /// 所以带 Alt 的那条必须先判。改顺序就会同时触发两个动作。
+    #[test]
+    fn alt_shortcut_wins_over_plain() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+        });
+        ctx.begin_pass(raw);
+        let alt_cmd = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        assert!(hit(&ctx, alt_cmd, egui::Key::Num1), "布局预设该命中");
+        assert!(
+            !hit(&ctx, egui::Modifiers::COMMAND, egui::Key::Num1),
+            "同一个按键不能再被 AI 解释吃一次"
+        );
+        let _ = ctx.end_pass();
     }
 
     /// 行号必须与「按文本数换行」逐个对得上：折行时续行不许重复编号、
