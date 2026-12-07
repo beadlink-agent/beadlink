@@ -4923,7 +4923,9 @@ fn code_job(
             egui::Color32::from_rgb(0x8b, 0x2a, 0xc9),
             egui::Color32::from_rgb(0x22, 0x7a, 0x33),
             egui::Color32::from_rgb(0xb3, 0x50, 0x00),
-            egui::Color32::from_rgb(0x74, 0x7a, 0x84),
+            // 注释色原来 0x747a84：在米白底 #f7f4ef 上只有 3.94:1，13 号等宽字不够看。
+            // 换成 0x666c74（4.83:1）——仍比正文浅一档，但到线了。
+            egui::Color32::from_rgb(0x66, 0x6c, 0x74),
         )
     };
 
