@@ -34,6 +34,9 @@ pub struct Config {
     /// 文件树里要不要也列 `tmp` 与 `backups`。默认不列：
     /// 这两个目录天然是过程产物，工作区里光 tmp 就六千多个文件，进树只是噪音。
     pub list_process_dirs: bool,
+    /// 「减少动态」：开着时所有过渡时长直接置 0（不是缩短），主题切换一次到位。
+    /// WCAG 2.3.3 的要求，不是可选装饰。
+    pub reduce_motion: bool,
 }
 
 pub const DEFAULT_BASE: &str = "https://api.deepseek.com/chat/completions";
@@ -57,6 +60,7 @@ impl Config {
             tree_collapsed_dirs: Vec::new(),
             tree_sel: String::new(),
             list_process_dirs: false,
+            reduce_motion: false,
         }
     }
 
@@ -165,6 +169,10 @@ pub fn load_from(path: &std::path::Path) -> Config {
         .get("list_process_dirs")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    cfg.reduce_motion = v
+        .get("reduce_motion")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     cfg.recent = v
         .get("recent")
         .and_then(|x| x.as_array())
@@ -196,6 +204,7 @@ pub fn save_to(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
         "tree_collapsed_dirs": cfg.tree_collapsed_dirs,
         "tree_sel": cfg.tree_sel,
         "list_process_dirs": cfg.list_process_dirs,
+        "reduce_motion": cfg.reduce_motion,
     });
     let body = serde_json::to_string_pretty(&v).unwrap_or_default();
     // 先写临时文件再换名：中途被杀也不会留下半个 JSON；

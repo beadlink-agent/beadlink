@@ -121,6 +121,196 @@ mod look {
     pub const ICON: f32 = 13.0;
 }
 
+/// 主题色板：同一组名字，深浅各一套值。
+///
+/// 以前这些颜色散在十几处 `if self.dark_mode { A } else { B }` 里，切换时只能整体跳变，
+/// 想插值就得一处一处补。现在收成一张表，切换时按**同一个进度 `t`**（0＝浅、1＝深）
+/// 把每个色值插一遍，再用这套色画整帧——所以不会出现「这一帧里文件树还是深、代码区已经浅」。
+/// 面板/浮层的底色、文字色这些由 egui 的 `Visuals` 管，在 `mix_visuals` 里同样按 `t` 插。
+#[derive(Clone, Copy)]
+struct Palette {
+    /// 窗口底、清屏色、顶栏、状态栏
+    bg: egui::Color32,
+    /// 对话框与浮层底
+    dialog: egui::Color32,
+    /// 文件树层级引导线
+    guide: egui::Color32,
+    /// 文件夹图标
+    folder: egui::Color32,
+    code_bg: egui::Color32,
+    code_border: egui::Color32,
+    /// 行号
+    num: egui::Color32,
+    /// 语法：正文 / 关键字 / 字符串 / 数字 / 注释
+    syn_def: egui::Color32,
+    syn_kw: egui::Color32,
+    syn_str: egui::Color32,
+    syn_num: egui::Color32,
+    syn_com: egui::Color32,
+}
+
+/// sRGB 分量（0–1）→ 线性光分量。插值要在线性光里做：
+/// 在 sRGB 数值上直接插，深到浅的中段会发灰发浑，那正是「脏灰段」的来源。
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// 两个颜色按 `t` 混（0＝a，1＝b）。在线性光里混，再转回 sRGB。
+/// 透明度也一并插——浮层的半透明底同样要跟着走。
+fn mix_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| {
+        let (p, q) = (
+            srgb_to_linear(x as f32 / 255.0),
+            srgb_to_linear(y as f32 / 255.0),
+        );
+        (linear_to_srgb(p + (q - p) * t) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    let alpha = (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(
+        ch(a.r(), b.r()),
+        ch(a.g(), b.g()),
+        ch(a.b(), b.b()),
+        alpha,
+    )
+}
+
+impl Palette {
+    fn dark() -> Self {
+        let from_rgb = egui::Color32::from_rgb;
+        Self {
+            bg: from_rgb(0x1a, 0x1d, 0x23),
+            dialog: from_rgb(0x22, 0x27, 0x2f),
+            guide: from_rgb(0x5a, 0x63, 0x73),
+            folder: from_rgb(0x8f, 0xb3, 0xe6),
+            code_bg: from_rgb(0x1a, 0x1d, 0x23),
+            code_border: from_rgb(0x33, 0x38, 0x42),
+            num: from_rgb(0x6b, 0x73, 0x82),
+            syn_def: from_rgb(220, 223, 228),
+            syn_kw: from_rgb(199, 146, 234),
+            syn_str: from_rgb(152, 195, 121),
+            syn_num: from_rgb(209, 154, 102),
+            syn_com: from_rgb(127, 138, 153),
+        }
+    }
+
+    fn light() -> Self {
+        let from_rgb = egui::Color32::from_rgb;
+        Self {
+            bg: from_rgb(0xf7, 0xf4, 0xef),
+            dialog: from_rgb(0xfd, 0xfb, 0xf7),
+            guide: from_rgb(0xc8, 0xbe, 0xae),
+            folder: from_rgb(0x3f, 0x6f, 0xb5),
+            // 米白而不是纯白：纯白在纸感配色里显得刺，跟面板底也断层
+            code_bg: from_rgb(0xfc, 0xfa, 0xf6),
+            code_border: from_rgb(0xe4, 0xdc, 0xcd),
+            num: from_rgb(0x9a, 0x94, 0x8a),
+            syn_def: from_rgb(0x1e, 0x1f, 0x22),
+            syn_kw: from_rgb(0x8b, 0x2a, 0xc9),
+            syn_str: from_rgb(0x22, 0x7a, 0x33),
+            syn_num: from_rgb(0xb3, 0x50, 0x00),
+            // 注释色原来 0x747a84：在米白底上只有 3.94:1，13 号等宽字不够看
+            syn_com: from_rgb(0x66, 0x6c, 0x74),
+        }
+    }
+
+    /// 按进度取一套中间色：`t`=0 全浅、`t`=1 全深。
+    fn mix(t: f32) -> Self {
+        let (l, d) = (Self::light(), Self::dark());
+        let m = |a: egui::Color32, b: egui::Color32| mix_color(a, b, t);
+        Self {
+            bg: m(l.bg, d.bg),
+            dialog: m(l.dialog, d.dialog),
+            guide: m(l.guide, d.guide),
+            folder: m(l.folder, d.folder),
+            code_bg: m(l.code_bg, d.code_bg),
+            code_border: m(l.code_border, d.code_border),
+            num: m(l.num, d.num),
+            syn_def: m(l.syn_def, d.syn_def),
+            syn_kw: m(l.syn_kw, d.syn_kw),
+            syn_str: m(l.syn_str, d.syn_str),
+            syn_num: m(l.syn_num, d.syn_num),
+            syn_com: m(l.syn_com, d.syn_com),
+        }
+    }
+
+    /// 给排版缓存用的键：色板一变就要重排，不然文字会停在上一个中间色上。
+    fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for c in [
+            self.bg, self.dialog, self.guide, self.folder, self.code_bg, self.code_border,
+            self.num, self.syn_def, self.syn_kw, self.syn_str, self.syn_num, self.syn_com,
+        ] {
+            c.to_array().hash(&mut h);
+        }
+        h.finish()
+    }
+}
+
+/// 把两套 `Visuals` 按同一个 `t` 混成一套：面板底、浮层底、文字色、边框、选中色、
+/// 控件五态、滚动条、阴影都跟着走。只混「颜色」，字体、圆角、间距这些不随主题变。
+fn mix_visuals(light: &egui::Visuals, dark: &egui::Visuals, t: f32) -> egui::Visuals {
+    let m = |a: egui::Color32, b: egui::Color32| mix_color(a, b, t);
+    let stroke = |a: egui::Stroke, b: egui::Stroke| egui::Stroke::new(
+        a.width + (b.width - a.width) * t.clamp(0.0, 1.0),
+        m(a.color, b.color),
+    );
+    let mut v = light.clone();
+    v.panel_fill = m(light.panel_fill, dark.panel_fill);
+    v.window_fill = m(light.window_fill, dark.window_fill);
+    v.faint_bg_color = m(light.faint_bg_color, dark.faint_bg_color);
+    v.extreme_bg_color = m(light.extreme_bg_color, dark.extreme_bg_color);
+    v.hyperlink_color = m(light.hyperlink_color, dark.hyperlink_color);
+    v.window_stroke = stroke(light.window_stroke, dark.window_stroke);
+    v.override_text_color = match (light.override_text_color, dark.override_text_color) {
+        (Some(a), Some(b)) => Some(m(a, b)),
+        (None, Some(b)) => Some(b),
+        (Some(a), None) => Some(a),
+        (None, None) => None,
+    };
+    v.selection.bg_fill = m(light.selection.bg_fill, dark.selection.bg_fill);
+    v.selection.stroke = stroke(light.selection.stroke, dark.selection.stroke);
+    // 控件五态：非交互（面板与文字）/ 常态 / 悬停 / 按下 / 展开
+    let pairs = [
+        (&light.widgets.noninteractive, &dark.widgets.noninteractive),
+        (&light.widgets.inactive, &dark.widgets.inactive),
+        (&light.widgets.hovered, &dark.widgets.hovered),
+        (&light.widgets.active, &dark.widgets.active),
+        (&light.widgets.open, &dark.widgets.open),
+    ];
+    let outs = [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ];
+    for ((a, b), out) in pairs.into_iter().zip(outs) {
+        out.bg_fill = m(a.bg_fill, b.bg_fill);
+        out.weak_bg_fill = m(a.weak_bg_fill, b.weak_bg_fill);
+        out.bg_stroke = stroke(a.bg_stroke, b.bg_stroke);
+        out.fg_stroke = stroke(a.fg_stroke, b.fg_stroke);
+    }
+    v.popup_shadow.color = m(light.popup_shadow.color, dark.popup_shadow.color);
+    v.window_shadow.color = m(light.window_shadow.color, dark.window_shadow.color);
+    v
+}
+
 /// 分词器内部两处分配的计数（只在测试构建里统计，正式产物一行都不留）：
 /// 每行那份 `Vec<char>`、以及每个片段那份 `String`。
 #[cfg(test)]
@@ -831,7 +1021,7 @@ fn main() -> eframe::Result<()> {
                     } else {
                         let mut l = layouter_for(
                             Some(PathBuf::from(&file)),
-                            true,
+                            Palette::dark(),
                             false,
                             13.0,
                             cache.clone(),
@@ -1432,7 +1622,12 @@ struct App {
     git_diff_text: String,
     /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
     /// 深浅切换时的过渡：旧底色、起始时刻、以及从哪个点向外扩散
-    theme_fade: Option<(std::time::Instant, egui::Color32, egui::Pos2)>,
+    /// 当前这一帧要用的整套色板（深浅之间插出来的）与进度（0＝浅、1＝深）
+    pal: Palette,
+    theme_t: f32,
+    /// 正在走的过渡：(起点进度, 终点进度, 开始时刻)。过渡期间来的请求收进 dark_mode，
+    /// 等这一段走完再朝最终目标走下一段——不叠第二层。
+    theme_anim: Option<(f32, f32, std::time::Instant)>,
     /// 左侧文件栏宽度：固定值，不跟内容走
     tree_w: f32,
     /// 文件树的筛选词：打字即过滤
@@ -2131,7 +2326,7 @@ fn perf_editor_frame(
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::both().show(ui, |ui| {
                 let mut layouter =
-                    layouter_for(Some(big.to_path_buf()), true, false, 11.0, cache.clone());
+                    layouter_for(Some(big.to_path_buf()), Palette::dark(), false, 11.0, cache.clone());
                 let o = egui::TextEdit::multiline(text)
                     .font(egui::TextStyle::Monospace)
                     .code_editor()
@@ -3105,7 +3300,9 @@ impl App {
             git_panel: false,
             git_diff_path: String::new(),
             git_diff_text: String::new(),
-                theme_fade: None,
+                pal: Palette::dark(),
+            theme_t: 1.0,
+            theme_anim: None,
             tree_w: saved_cfg.tree_w,
             tree_filter: String::new(),
             tree_collapsed: saved_cfg.tree_collapsed,
@@ -3580,6 +3777,54 @@ impl App {
         Ok(target)
     }
 
+    /// 主题：帧头统一应用，并按同一个进度插值。
+    ///
+    /// 三条要点，对应「切主题闪眼睛」的根：
+    /// 1. 只在帧的最开头应用一次——绝不在画面画到一半时改 Visuals（那是同一帧新旧混用）；
+    /// 2. 面板底、浮层底、文字、边框、选中色、控件五态、代码底、语法色、清屏色
+    ///    全部按同一个 `t` 走，所以任何一帧都是自洽的一套中间色；
+    /// 3. 插值在线性光里做（见 `mix_color`），深到浅的中段不发灰。
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        const DUR: f32 = 0.40;
+        if let Some((from, to, started)) = self.theme_anim {
+            // 「减少动态」开着就直接到终点：置 1，不是缩短时长（WCAG 2.3.3 要的是「关掉」）
+            let p = if self.cfg.reduce_motion {
+                1.0
+            } else {
+                (started.elapsed().as_secs_f32() / DUR).clamp(0.0, 1.0)
+            };
+            // 先缓后缓：起手和收尾都慢。切换是「看得懂的变化」，不是「要抓住眼球的变化」
+            let eased = p * p * (3.0 - 2.0 * p);
+            self.theme_t = from + (to - from) * eased;
+            if p >= 1.0 {
+                self.theme_t = to;
+                self.theme_anim = None;
+                // 过渡期间点的那几下：目标早就是最新的，这里补一段走向它，不叠第二层
+                let want = if self.dark_mode { 1.0 } else { 0.0 };
+                if (want - self.theme_t).abs() > 0.001 {
+                    self.theme_anim = Some((self.theme_t, want, std::time::Instant::now()));
+                }
+            } else {
+                // 只有过渡期间才连续重绘；静止时不刷帧
+                ctx.request_repaint();
+            }
+        }
+        // 自检用：每个动画帧记一行 t，用来回答「连切二十次有没有跳变、有没有叠层」
+        if self.theme_anim.is_some() {
+            if let Ok(path) = std::env::var("BIHE_THEME_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let seg = self.theme_anim.map(|a| a.1).unwrap_or(-1.0);
+                    let _ = writeln!(f, "THEME t={:.4} seg_to={:.1} want={}", self.theme_t, seg, if self.dark_mode { 1 } else { 0 });
+                }
+            }
+        }
+        self.pal = Palette::mix(self.theme_t);
+        if let (Some(l), Some(d)) = (self.light_visuals.as_ref(), self.dark_visuals.as_ref()) {
+            let v = mix_visuals(l, d, self.theme_t);
+            ctx.set_visuals(v);
+        }
+    }
     /// 读一次「谁在改这个文件」的状态文件，一秒最多一次。
     ///
     /// 四条约束都在这里：**不许每帧读盘**（按秒节流）、**不许缓存旧状态**（文件删了、
@@ -5046,11 +5291,12 @@ static LAYOUT_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 #[cfg(test)]
 static LAYOUT_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn galley_key(text: &str, dark: bool, font_size: f32, wrap: bool, wrap_width: f32) -> u64 {
+fn galley_key(text: &str, pal: &Palette, font_size: f32, wrap: bool, wrap_width: f32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    dark.hash(&mut h);
+    // 色板一变就得重排：否则文字会停在上一个中间色上，跟背景脱节
+    pal.key().hash(&mut h);
     font_size.to_bits().hash(&mut h);
     wrap.hash(&mut h);
     wrap_width.to_bits().hash(&mut h);
@@ -5063,7 +5309,7 @@ fn galley_key(text: &str, dark: bool, font_size: f32, wrap: bool, wrap_width: f3
 fn code_job(
     text: &str,
     path: Option<&Path>,
-    dark: bool,
+    pal: &Palette,
     font_size: f32,
     wrap: bool,
     wrap_width: f32,
@@ -5074,11 +5320,7 @@ fn code_job(
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
             egui::FontId::monospace(font_size),
-            if dark {
-                egui::Color32::from_rgb(220, 223, 228)
-            } else {
-                egui::Color32::from_rgb(0x1e, 0x1f, 0x22)
-            },
+            pal.syn_def,
             if wrap { wrap_width } else { f32::INFINITY },
         );
         job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
@@ -5093,25 +5335,10 @@ fn code_job(
         .unwrap_or(false);
 
     let font = egui::FontId::monospace(font_size);
-    let (color_def, color_kw, color_str, color_num, color_com) = if dark {
-        (
-            egui::Color32::from_rgb(220, 223, 228),
-            egui::Color32::from_rgb(199, 146, 234),
-            egui::Color32::from_rgb(152, 195, 121),
-            egui::Color32::from_rgb(209, 154, 102),
-            egui::Color32::from_rgb(127, 138, 153),
-        )
-    } else {
-        (
-            egui::Color32::from_rgb(0x1e, 0x1f, 0x22),
-            egui::Color32::from_rgb(0x8b, 0x2a, 0xc9),
-            egui::Color32::from_rgb(0x22, 0x7a, 0x33),
-            egui::Color32::from_rgb(0xb3, 0x50, 0x00),
-            // 注释色原来 0x747a84：在米白底 #f7f4ef 上只有 3.94:1，13 号等宽字不够看。
-            // 换成 0x666c74（4.83:1）——仍比正文浅一档，但到线了。
-            egui::Color32::from_rgb(0x66, 0x6c, 0x74),
-        )
-    };
+    // 语法色也来自同一张色板：主题过渡时每个色值都跟着同一个进度走，
+    // 不会出现「背景在淡、代码还是上一套色」。
+    let (color_def, color_kw, color_str, color_num, color_com) =
+        (pal.syn_def, pal.syn_kw, pal.syn_str, pal.syn_num, pal.syn_com);
 
     let mut job = egui::text::LayoutJob::default();
     let fmt = |c: egui::Color32| egui::TextFormat {
@@ -5203,14 +5430,14 @@ fn code_job(
 
 fn layouter_for(
     path: Option<PathBuf>,
-    dark: bool,
+    pal: Palette,
     wrap: bool,
     font_size: f32,
     cache: GalleyCache,
 ) -> impl FnMut(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
     // 文本没变就直接还上一帧算好的那份：静态阅读时不该每帧重新分词、重新排版。
     move |ui: &egui::Ui, text: &str, wrap_width: f32| {
-        let key = galley_key(text, dark, font_size, wrap, wrap_width);
+        let key = galley_key(text, &pal, font_size, wrap, wrap_width);
         if let Ok(guard) = cache.lock() {
             if let Some((k, g)) = guard.as_ref() {
                 if *k == key {
@@ -5222,7 +5449,7 @@ fn layouter_for(
         }
         #[cfg(test)]
         LAYOUT_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let g = ui.fonts(|f| f.layout_job(code_job(text, path.as_deref(), dark, font_size, wrap, wrap_width)));
+        let g = ui.fonts(|f| f.layout_job(code_job(text, path.as_deref(), &pal, font_size, wrap, wrap_width)));
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((key, g.clone()));
         }
@@ -5231,6 +5458,12 @@ fn layouter_for(
 }
 
 impl eframe::App for App {
+    /// 清屏色也走同一个 `t`。窗口最底下那层不归 egui 的 Visuals 管，
+    /// 漏了它就会出现「面板都换完了、缝隙里还是旧色」——那正是以前一闪的来源之一。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(self.pal.bg).to_array()
+    }
+
     /// 关窗时把树的展开状态与选中行写下去。
     /// 光靠「改一下存一下」不够：最后一次改动可能正好落在 1 秒节流窗口里。
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5253,6 +5486,32 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 自检：BIHE_THEME_DEMO=<次数>，每 1.5 秒切一次主题。
+        // 用来抓「切换那一瞬」的连续帧——手点按钮抓不准时机，窗口一改大小坐标也会偏。
+        if let Ok(n) = std::env::var("BIHE_THEME_DEMO") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DONE: AtomicU64 = AtomicU64::new(0);
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            // 写法：`次数` 或 `次数@间隔秒`，例如 20@0.15 就是每 0.15 秒切一次、切 20 次
+            let (count_s, gap_s) = match n.split_once('@') {
+                Some((a, b)) => (a.trim().to_string(), b.trim().parse::<f32>().unwrap_or(1.5)),
+                None => (n.trim().to_string(), 1.5),
+            };
+            let n: u64 = count_s.parse().unwrap_or(2);
+            let t0 = *T0.get_or_init(std::time::Instant::now);
+            let due = (t0.elapsed().as_secs_f32() / gap_s.max(0.02)) as u64;
+            let done = DONE.load(Ordering::Relaxed);
+            if due > done && done < n {
+                DONE.store(done + 1, Ordering::Relaxed);
+                self.dark_mode = !self.dark_mode;
+                if self.theme_anim.is_none() {
+                    let to = if self.dark_mode { 1.0 } else { 0.0 };
+                    self.theme_anim = Some((self.theme_t, to, std::time::Instant::now()));
+                }
+            }
+            // 自检期间保持重绘：不重绘就抓不到切换过程
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         // 「谁在改这个文件」：状态文件一秒读一次，跟绘制解耦（不按帧读盘）
         self.poll_agent_activity(ctx);
         // 自检：右键菜单三条动作走的是同一段代码，这里直接跑一遍并写日志。
@@ -5381,80 +5640,11 @@ impl eframe::App for App {
                 LAST_REGION.with(|c| c.set(Some(key)));
             }
         }
-        let want = if self.dark_mode {
-            self.dark_visuals.clone()
-        } else {
-            self.light_visuals.clone()
-        };
-        if let Some(v) = want {
-            ctx.set_visuals(v);
-        }
-
-        // 开场画面已经去掉（2026-12-07 小满拍）：工具每次启动让人干等 0.85 秒，
-        // 就是从他身上抢走一点注意力，跟「把注意力还给他」的宗旨相反。
-        // 现在进程起到界面可用只剩窗口与字体那 ~250ms。
-
-        // 深浅切换：旧底色盖满屏，从点击处开一个圆洞，半径匀速扩大直到吃满屏。
-        // 只用圆环三角形铺面，不做位移动画，也不需要额外依赖。
-        if let Some((started, old_bg, center)) = self.theme_fade {
-            const DUR: f32 = 0.62;
-            let e = started.elapsed().as_secs_f32();
-            let screen = ctx.screen_rect();
-            let far = {
-                let dx = (screen.width()).max(center.x - screen.left());
-                let dy = (screen.height()).max(center.y - screen.top());
-                (dx * dx + dy * dy).sqrt() + 8.0
-            };
-            if e >= DUR {
-                self.theme_fade = None;
-            } else {
-                let p = (e / DUR).clamp(0.0, 1.0);
-                // 先缓后缓（smoothstep）：起手和收尾都慢，中段才动。
-                // 之前用 ease-out，起步一冲就出去，看着生硬也闪眼睛。
-                let eased = p * p * (3.0 - 2.0 * p);
-                let r = far * eased;
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::new("theme_ripple"),
-                ));
-                const SEG: usize = 128;
-                // 边界柔化：圆口边缘留一段 56px 的渐变带，旧底色由透明过渡到实色，
-                // 硬边推开会像贴纸撕开，柔化之后是化开的。
-                let band = 56.0_f32.min(r);
-                let outer = far * 1.8;
-
-                let mut band_mesh = egui::Mesh::default();
-                let clear = old_bg.gamma_multiply(0.0);
-                for i in 0..=SEG {
-                    let a = i as f32 / SEG as f32 * std::f32::consts::TAU;
-                    let (s, c) = a.sin_cos();
-                    let ri = r - band;
-                    band_mesh.colored_vertex(center + egui::vec2(c * ri, s * ri), clear);
-                    band_mesh.colored_vertex(center + egui::vec2(c * r, s * r), old_bg);
-                }
-                for i in 0..SEG {
-                    let b = (i * 2) as u32;
-                    band_mesh.add_triangle(b, b + 1, b + 2);
-                    band_mesh.add_triangle(b + 1, b + 3, b + 2);
-                }
-                painter.add(egui::Shape::mesh(band_mesh));
-
-                let mut solid = egui::Mesh::default();
-                for i in 0..=SEG {
-                    let a = i as f32 / SEG as f32 * std::f32::consts::TAU;
-                    let (s, c) = a.sin_cos();
-                    solid.colored_vertex(center + egui::vec2(c * r, s * r), old_bg);
-                    solid.colored_vertex(center + egui::vec2(c * outer, s * outer), old_bg);
-                }
-                for i in 0..SEG {
-                    let b = (i * 2) as u32;
-                    solid.add_triangle(b, b + 1, b + 2);
-                    solid.add_triangle(b + 1, b + 3, b + 2);
-                }
-                painter.add(egui::Shape::mesh(solid));
-                ctx.request_repaint();
-            }
-        }
+        // 主题：先把这一帧要用的整套颜色算完，再开始画。
+        // 以前是在画面画到一半时 ctx.set_visuals(want)，于是同一帧里前半用新色、后半用旧色，
+        // 外面再盖一层 0.62 秒的圆形揭示遮着——那是遮不是治。现在改成：帧头统一应用，
+        // 并且深浅之间用同一个进度 t 插值，任何一帧都只有一套自洽的色。
+        self.apply_theme(ctx);
 
         let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());        if let Some(r) = got {
             self.ai_test_out = match r {
@@ -5990,11 +6180,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::none()
-                    .fill(if self.dark_mode {
-                        egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
-                    } else {
-                        egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
-                    })
+                    .fill(self.pal.bg)
                     .inner_margin(egui::Margin::symmetric(13.0, 4.0)),
             )
             .show(ctx, |ui| {
@@ -6157,16 +6343,16 @@ impl eframe::App for App {
                         if self.dark_mode { "切换到浅色" } else { "切换到深色" },
                     );
                     if theme_btn.clicked() {
-                        // 记下切换前的底色与点击位置：新主题从这个点向外圆形铺开，
-                        // 不做位移、不闪白，0.35 秒铺满。
-                        let old_bg = if self.dark_mode {
-                            egui::Color32::from_rgb(0x1a, 0x1d, 0x23)
-                        } else {
-                            egui::Color32::from_rgb(0xf7, 0xf4, 0xef)
-                        };
-                        self.theme_fade =
-                            Some((std::time::Instant::now(), old_bg, theme_btn.rect.center()));
+                        // 只改「目标」，不动这一帧的颜色：真正的应用在下一帧最开头统一做。
+                        // 过渡已经在走时，这次点击只把目标记下，等这一段走完再走向它——
+                        // 不叠第二层插值，两层进度互相拽就会出现「越切越花」。
                         self.dark_mode = !self.dark_mode;
+                        if self.theme_anim.is_none() {
+                            let to = if self.dark_mode { 1.0 } else { 0.0 };
+                            self.theme_anim =
+                                Some((self.theme_t, to, std::time::Instant::now()));
+                        }
+                        ctx.request_repaint();
                     }
                     ui.separator();
                 }
@@ -7342,11 +7528,7 @@ impl eframe::App for App {
                 // 行高取阶梯上的 34：比 44 紧一档，文件多的时候不至于翻页。
                 // 代价是行本身的命中区 34 高，低于 44 的硬规矩——这是按「更紧凑」的取舍。
                 let row_h = 34.0;
-                let guide = if self.dark_mode {
-                    egui::Color32::from_rgb(0x5a, 0x63, 0x73)
-                } else {
-                    egui::Color32::from_rgb(0xc8, 0xbe, 0xae)
-                };
+                let guide = self.pal.guide;
                 let mut pick: Option<PathBuf> = None;
                 let mut toggle: Option<PathBuf> = None;
                 // 最后画出来的那一行的底边：它下面的区域才算「空白」
@@ -7675,11 +7857,7 @@ impl eframe::App for App {
                                 let strong = ui.visuals().text_color();
                                 // 文件夹用一点冷蓝，比正文亮一档：既有别于文件，
                                 // 又不占用「橙色＝AI 改过」这个语义色。
-                                let folder_color = if self.dark_mode {
-                                    egui::Color32::from_rgb(0x8f, 0xb3, 0xe6)
-                                } else {
-                                    egui::Color32::from_rgb(0x3f, 0x6f, 0xb5)
-                                };
+                                let folder_color = self.pal.folder;
                                 let painter = ui.painter();
                                 let mut x = rect.left() + 2.0;
                                 // 箭头不再用 ▸/▾ 字形：这两个符号在部分字体里缺字，
@@ -8227,7 +8405,7 @@ impl eframe::App for App {
             }
             ui.separator();
 
-            let dark = self.dark_mode;
+            let pal = self.pal;
             let active = self.active;
             let font_size = self.cfg.font_or_default();
             let marked: std::collections::HashSet<usize> =
@@ -8314,7 +8492,7 @@ impl eframe::App for App {
                 }
                 let mut layouter = layouter_for(
                     Some(d.path.clone()),
-                    dark,
+                    pal,
                     self.wrap_code,
                     font_size,
                     self.galley_cache.clone(),
@@ -8323,18 +8501,8 @@ impl eframe::App for App {
                     // 行号按「显示行」画（Zed 的做法）：先留出左侧一条固定宽度的槽，
                     // 编辑器排版出来后，照着 galley 的每个视觉行画号；折行产生的续行不编号。
                     // 整块（行号槽 + 代码）包在同一个框里，行号才落在代码框内。
-                    let (code_bg, code_border) = if dark {
-                        (
-                            egui::Color32::from_rgb(0x1a, 0x1d, 0x23),
-                            egui::Color32::from_rgb(0x33, 0x38, 0x42),
-                        )
-                    } else {
-                        (
-                            // 米白而不是纯白：纯白在纸感配色里显得刺，跟面板底色也断层
-                            egui::Color32::from_rgb(0xfc, 0xfa, 0xf6),
-                            egui::Color32::from_rgb(0xe4, 0xdc, 0xcd),
-                        )
-                    };
+                    // 代码区底色与边框也来自同一张色板，跟着主题进度一起淡
+                    let (code_bg, code_border) = (pal.code_bg, pal.code_border);
                     egui::Frame::none()
                         .fill(code_bg)
                         .stroke(egui::Stroke::new(1.0, code_border))
@@ -8399,11 +8567,7 @@ impl eframe::App for App {
                         }
 
                         let painter = ui.painter();
-                        let num_color = if dark {
-                            egui::Color32::from_rgb(0x6b, 0x73, 0x82)
-                        } else {
-                            egui::Color32::from_rgb(0x9a, 0x94, 0x8a)
-                        };
+                        let num_color = pal.num;
                         let orange = egui::Color32::from_rgb(0xd9, 0x8a, 0x3d);
                         let num_font = egui::FontId::monospace(font_size);
                         // 先挑出看得见的行、算出它们属于第几行，再只画这几行。
@@ -8677,6 +8841,22 @@ impl eframe::App for App {
                         self.cfg.list_process_dirs = list_process;
                         let _ = secret::save(&self.cfg);
                         rescan = true;
+                    }
+                    // 「减少动态」：开着时所有过渡直接置 0（不是缩短）——WCAG 2.3.3 的要求。
+                    // 主题切换因此一次到位，不插值；这是无障碍硬要求，不是可选项。
+                    let mut reduce = self.cfg.reduce_motion;
+                    if ui
+                        .checkbox(&mut reduce, "减少动态（主题切换一次到位，不做过渡）")
+                        .on_hover_text("给晕动敏感的人用：过渡时长直接置 0，不是变短")
+                        .changed()
+                    {
+                        self.cfg.reduce_motion = reduce;
+                        let _ = secret::save(&self.cfg);
+                        // 关掉动画后立刻落到终点，别留一半的中间色
+                        if reduce {
+                            self.theme_anim = None;
+                            self.theme_t = if self.dark_mode { 1.0 } else { 0.0 };
+                        }
                     }
                     ui.add_space(8.0);
                     egui::CollapsingHeader::new("快捷键")
@@ -9035,11 +9215,7 @@ impl eframe::App for App {
                 // 必须显式给窗框：默认没有底，字会直接飘在代码上
                 .frame(
                     egui::Frame::window(&ctx.style())
-                        .fill(if self.dark_mode {
-                            egui::Color32::from_rgb(0x22, 0x27, 0x2f)
-                        } else {
-                            egui::Color32::from_rgb(0xfd, 0xfb, 0xf7)
-                        })
+                        .fill(self.pal.dialog)
                         .inner_margin(egui::Margin::same(21.0)),
                 )
                 .collapsible(false)
@@ -9374,7 +9550,7 @@ mod tests {
         for wrap in [false, true] {
             let _ = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |_ui| {
-                    let job = code_job(text, Some(Path::new("x.rs")), true, 11.0, wrap, 80.0);
+                    let job = code_job(text, Some(Path::new("x.rs")), &Palette::dark(), 11.0, wrap, 80.0);
                     let g = ctx.fonts(|f| f.layout_job(job));
                     let everything = egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
@@ -9478,7 +9654,7 @@ mod tests {
         }
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |_ui| {
-                let colored = code_job(&text, Some(Path::new("x.rs")), true, 11.0, false, f32::INFINITY);
+                let colored = code_job(&text, Some(Path::new("x.rs")), &Palette::dark(), 11.0, false, f32::INFINITY);
                 // 这一份 12000 行，已经超过阈值，走的是降级分支：只有一段
                 assert_eq!(
                     colored.sections.len(),
@@ -9500,7 +9676,7 @@ mod tests {
                 assert_eq!(colored.text, plain.text, "两条路的文字必须一致");
                 // 没超阈值的那份仍然分段着色
                 let small: String = text.lines().take(500).collect::<Vec<&str>>().join("\n");
-                let small_job = code_job(&small, Some(Path::new("x.rs")), true, 11.0, false, f32::INFINITY);
+                let small_job = code_job(&small, Some(Path::new("x.rs")), &Palette::dark(), 11.0, false, f32::INFINITY);
                 assert!(small_job.sections.len() > 1, "小文件必须仍然分段着色");
                 assert_eq!(small_job.text, small, "着色路径的文字也必须一字不差");
             });
@@ -9880,7 +10056,7 @@ mod tests {
         let mut text_y = 0.0f32;
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |_ui| {
-                let job = code_job(&doc.text, Some(file.as_path()), true, 11.0, false, f32::INFINITY);
+                let job = code_job(&doc.text, Some(file.as_path()), &Palette::dark(), 11.0, false, f32::INFINITY);
                 let g = ctx.fonts(|f| f.layout_job(job));
                 rows = g.rows.len();
                 galley_h = g.size().y;
@@ -9978,7 +10154,7 @@ mod tests {
                     for _ in 0..3 {
                         let t = std::time::Instant::now();
                         let job =
-                            code_job(&text, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                            code_job(&text, Some(big.as_path()), &Palette::dark(), 11.0, false, f32::INFINITY);
                         token.push(t.elapsed().as_secs_f64() * 1000.0);
                         let t = std::time::Instant::now();
                         let g = ctx.fonts(|f| f.layout_job(job));
@@ -10086,7 +10262,7 @@ mod tests {
                     let mut galley = None;
                     for _ in 0..3 {
                         let t = std::time::Instant::now();
-                        let job = code_job(&text, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                        let job = code_job(&text, Some(big.as_path()), &Palette::dark(), 11.0, false, f32::INFINITY);
                         let g = ctx.fonts(|f| f.layout_job(job));
                         layout_ms.push(t.elapsed().as_secs_f64() * 1000.0);
                         galley = Some(g);
@@ -10135,7 +10311,7 @@ mod tests {
                     for _ in 0..100 {
                         typed.push('x');
                         let t = std::time::Instant::now();
-                        let job = code_job(&typed, Some(big.as_path()), true, 11.0, false, f32::INFINITY);
+                        let job = code_job(&typed, Some(big.as_path()), &Palette::dark(), 11.0, false, f32::INFINITY);
                         let g = ctx.fonts(|f| f.layout_job(job));
                         std::hint::black_box(g);
                         type_ms.push(t.elapsed().as_secs_f64() * 1000.0);
