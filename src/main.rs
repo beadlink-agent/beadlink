@@ -7085,24 +7085,9 @@ impl eframe::App for App {
                 // 只在名字上匹配：路径匹配会把整目录都带出来，反而更难找
                 // 空白处右键：先把整块面板登记成可右键，再画行——
                 // 后画的在上层，所以点在行上时行自己先吃到事件，空白处才落到这里。
-                let blank_new_at = self.selected_dir_or_root();
+                // 面板不再占整块区域抢右键（就是它把行的右键吃掉了）。
+                // 空白处的菜单挪到「最后一行之下」那条矩形上，见 ScrollArea 之后。
                 let mut blank_act = TreeMenuAct::default();
-                let blank_resp = ui.interact(
-                    ui.max_rect(),
-                    ui.id().with("tree-blank-menu"),
-                    egui::Sense::click(),
-                );
-                blank_resp.context_menu(|ui| {
-                    tree_menu(
-                        ui,
-                        None,
-                        false,
-                        String::new(),
-                        true,
-                        blank_new_at.clone(),
-                        &mut blank_act,
-                    );
-                });
                 let probe = tree_probe_on();
                 if probe {
                     // 持续重绘才量得到帧间隔；平时程序是「有事才画」，空闲没有 dt 可比
@@ -7173,6 +7158,12 @@ impl eframe::App for App {
                 };
                 let mut pick: Option<PathBuf> = None;
                 let mut toggle: Option<PathBuf> = None;
+                // 最后画出来的那一行的底边：它下面的区域才算「空白」
+                let mut last_row_bottom = f32::MIN;
+                // 行级命中区要按「面板整行」算。别用滚动内容 ui 的 max_rect：
+                // 那个只到最宽那一行的右边，行右边就点不着——真机上就是这么漏的。
+                let panel_left = ui.max_rect().left();
+                let panel_w = ui.available_width();
                 // ---- 文件树的键盘导航（口径见 docs\界面\璧合改版-20261202.md §4.3）----
                 // ↑↓ 按可见行走（跟主流 IDE 一致，比「只在本层」好用），
                 // → 收起时展开、展开时进第一个子项，← 展开时折叠、其余情况回父项，
@@ -7368,7 +7359,7 @@ impl eframe::App for App {
                     }
                     self.tree_scroll_to_sel = false;
                 }
-                area.show_rows(ui, row_h, rows.len(), |ui, range| {
+                let sa = area.show_rows(ui, row_h, rows.len(), |ui, range| {
                     for (offset, row) in rows[range.clone()].iter().enumerate() {
                         let abs = range.start + offset;
                         // 下一行的层级：比本行浅（或没有下一行）说明本行是这个父级最后一个孩子，
@@ -7410,6 +7401,10 @@ impl eframe::App for App {
                             ui.scroll_to_rect(r, Some(egui::Align::Center));
                             scrolled = true;
                         }
+                        // 这一行的顶边：整行矩形要用它。放在 horizontal 之前取，
+                        // 里面已经加了缩进与间距，取里面的坐标会偏。
+                        let row_top = ui.cursor().top();
+                        last_row_bottom = (row_top + row_h).max(last_row_bottom);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             // 层级引导线：每往里一层一条竖线，最后一级收成拐角，
@@ -7529,38 +7524,10 @@ impl eframe::App for App {
                                         ),
                                     );
                                 }
-                                // 三角那一块单独给一个宽命中区：视觉还是 12 像素的小三角，
-                                // 手可以点得大点。横向补到 44；纵向就是行高 34——
-                                // 再往上下补 5 像素就会跟邻行的三角抢点击，反而更难点。
-                                let arrow_hit = egui::Rect::from_min_size(
-                                    egui::pos2(rect.left(), rect.top()),
-                                    egui::vec2(HIT, row_h),
-                                );
-                                let arrow = ui.interact(
-                                    arrow_hit,
-                                    resp.id.with("arrow"),
-                                    egui::Sense::click(),
-                                );
-                                // 目录右键：与文件同一份菜单，只是「打开」变成展开并选中
-                                let can_del_dir =
-                                    may_delete(&self.root_for_menu(), &path).is_ok();
-                                let dir_now = path.clone();
-                                resp.context_menu(|ui| {
-                                    tree_menu(
-                                        ui,
-                                        Some(dir_now.clone()),
-                                        true,
-                                        rel.display().to_string(),
-                                        can_del_dir,
-                                        dir_now.clone(),
-                                        &mut row_act,
-                                    );
-                                });
-                                let row_resp = resp.on_hover_text("点一下收起或展开");
-                                if arrow.clicked() || row_resp.clicked() {
-                                    clicked_row = Some(abs);
-                                    toggle = Some(path.clone());
-                                }
+                                // 三角、点选、右键都交给行级的那个 interact（见 horizontal 之后），
+                                // 这里只负责画。以前整行只有文字那一块能吃点击，
+                                // 行内空白就漏到了面板的「空白菜单」上。
+                                let _ = &resp;
                             } else {
                                 // 文件行的字比目录行小一档（13）：层级越低越轻，
                                 // 目录名字撑住结构，文件名退到第二层。
@@ -7657,41 +7624,100 @@ impl eframe::App for App {
                                 };
                                 // 删除针对的是这一行本身（文件或文件夹）
                                 let target_path = path.clone();
-                                let can_del = may_delete(&self.root_for_menu(), &target_path).is_ok();
-                                tresp.context_menu(|ui| {
-                                    tree_menu(
-                                        ui,
-                                        Some(target_path.clone()),
-                                        false,
-                                        rel.display().to_string(),
-                                        can_del,
-                                        target_dir.clone(),
-                                        &mut row_act,
-                                    );
-                                });
-                                // 单击只选中（换高亮、状态栏显示路径），双击才开标签。
-                                // 以前单击就开，想选一个文件看路径，标签反而被换掉了。
-                                let resp = tresp.on_hover_text(rel.display().to_string());
-                                if resp.clicked() || resp.double_clicked() {
-                                    key_log(&format!(
-                                        "TREE_PTR click={} double={} row={abs} path={}",
-                                        resp.clicked(),
-                                        resp.double_clicked(),
-                                        rel.display()
-                                    ));
-                                }
-                                if resp.clicked() {
-                                    // 这里只记「点了哪一行」：tree_sel 的赋值与落盘统一放到
-                                    // 循环之后做（以前在这里就落盘，存下去的还是上一次的选中行）
-                                    clicked_row = Some(abs);
-                                }
-                                if resp.double_clicked() {
-                                    pick = Some(path.clone());
-                                }
+                                // 点选与右键同样交给行级 interact；这里只留一句悬停提示。
+                                // target_dir / target_path 下面行级那段会重新算，这里不重复。
+                                let _ = (&target_path, &target_dir, tresp);
                             }
                         });
+                        // ---- 行级命中：整行矩形（内容左边缘 → 右边缘）----
+                        // 画完之后再注册，所以它压在行内那些文字块上面：
+                        // 点文字、点行内空白、点缩进区，落到的都是这一行。
+                        let row_rect = egui::Rect::from_min_max(
+                            egui::pos2(panel_left, row_top),
+                            egui::pos2(panel_left + panel_w, row_top + row_h),
+                        );
+                        let resp = ui.interact(
+                            row_rect,
+                            egui::Id::new(("tree-row", abs)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() || resp.double_clicked() {
+                            key_log(&format!(
+                                "TREE_PTR click={} double={} row={abs} dir={is_dir} path={}",
+                                resp.clicked(),
+                                resp.double_clicked(),
+                                rel.display()
+                            ));
+                        }
+                        // 右键菜单的目标：目录就是它自己，文件是它所在的目录
+                        let menu_dir = if is_dir {
+                            path.clone()
+                        } else {
+                            path.parent()
+                                .map(|p| p.to_path_buf())
+                                .unwrap_or_else(|| root.clone())
+                        };
+                        let can_del = may_delete(&self.root_for_menu(), &path).is_ok();
+                        let menu_target = path.clone();
+                        resp.context_menu(|ui| {
+                            tree_menu(
+                                ui,
+                                Some(menu_target.clone()),
+                                is_dir,
+                                rel.display().to_string(),
+                                can_del,
+                                menu_dir.clone(),
+                                &mut row_act,
+                            );
+                        });
+                        let resp = resp.on_hover_text(if is_dir {
+                            "点一下收起或展开".to_string()
+                        } else {
+                            rel.display().to_string()
+                        });
+                        if resp.clicked() {
+                            clicked_row = Some(abs);
+                            if is_dir {
+                                toggle = Some(path.clone());
+                            }
+                        }
+                        if resp.double_clicked() && !is_dir {
+                            pick = Some(path.clone());
+                        }
                     }
                 });
+                // 空白处右键：只认「最后一行之下」那条矩形，行上的位置一律交给行自己。
+                // 这样两者在几何上互不重叠，不依赖绘制顺序谁在上层。
+                if sa.inner_rect.height() > 1.0 {
+                    let top = if last_row_bottom.is_finite() {
+                        last_row_bottom
+                    } else {
+                        sa.inner_rect.top()
+                    };
+                    let blank = egui::Rect::from_min_max(
+                        egui::pos2(sa.inner_rect.left(), top.max(sa.inner_rect.top())),
+                        sa.inner_rect.max,
+                    );
+                    if blank.height() > 1.0 {
+                        let blank_resp = ui.interact(
+                            blank,
+                            ui.id().with("tree-blank"),
+                            egui::Sense::click(),
+                        );
+                        let new_at = self.selected_dir_or_root();
+                        blank_resp.context_menu(|ui| {
+                            tree_menu(
+                                ui,
+                                None,
+                                false,
+                                String::new(),
+                                true,
+                                new_at.clone(),
+                                &mut blank_act,
+                            );
+                        });
+                    }
+                }
                 if scrolled {
                     self.tree_scroll_to_sel = false;
                 }
