@@ -7787,9 +7787,22 @@ impl eframe::App for App {
                     let dy = prev.map(|p| off_now.y - p.y).unwrap_or(0.0);
                     let hbar = content.x > view.x + 0.5;
                     let vbar = content.y > view.y + 0.5;
-                    let wheel = scroll_in.0.y.abs() + scroll_in.1.y.abs();
-                    let who = if wheel > 0.0 {
+                    let raw = scroll_in.0.y.abs() + scroll_in.0.x.abs();
+                    let smooth = scroll_in.1.y.abs() + scroll_in.1.x.abs();
+                    // 指针在哪儿、在不在文件树的滚动区里——这两条是「滚轮到了却没滚动」
+                    // 唯一缺的证词：egui 只给「指针落在滚动区上」的那个滚动区吃滚轮，
+                    // 指针若落在编辑区或窗口外，滚轮事件照收，偏移一点不动。
+                    let ptr = ctx.input(|i| i.pointer.hover_pos());
+                    let hover = ptr.map(|p| sa.inner_rect.contains(p)).unwrap_or(false);
+                    let win = ptr
+                        .map(|p| ctx.screen_rect().contains(p))
+                        .unwrap_or(false);
+                    let who = if raw > 0.0 {
                         "input"
+                    } else if smooth > 0.0 {
+                        // 平滑量的尾巴：滚轮事件已经过去了，这一帧只是在衰减。
+                        // 以前把这种帧也记成 input，看着像「滚轮一直在来」，会把人带偏。
+                        "sm-tail"
                     } else if scroll_to_sel {
                         "sel-jump"
                     } else if moved {
@@ -7797,9 +7810,9 @@ impl eframe::App for App {
                     } else {
                         "idle"
                     };
-                    if moved || wheel > 0.0 || scroll_to_sel || f % 15 == 0 {
+                    if moved || raw > 0.0 || scroll_to_sel || f % 15 == 0 {
                         scroll_log(&format!(
-                            "SCROLL f={f} pass={pass} off=({:.1},{:.1}) dy={dy:.1} in=({:.1},{:.1}) smooth_y={:.1} content=({:.1},{:.1}) view=({:.1},{:.1}) hbar={} vbar={} rows={} row_h={row_h:.0} row_w=({:.1},{:.1}) panel_w={panel_w:.1} sel={:?} focus={} to_sel={} scrolled={} who={who}",
+                            "SCROLL f={f} pass={pass} off=({:.1},{:.1}) dy={dy:.1} in=({:.1},{:.1}) smooth_y={:.1} content=({:.1},{:.1}) view=({:.1},{:.1}) hbar={} vbar={} rows={} row_h={row_h:.0} row_w=({:.1},{:.1}) panel_w={panel_w:.1} ptr=({:.0},{:.0}) hover={} win={} sel={:?} focus={} to_sel={} scrolled={} who={who}",
                             off_now.x,
                             off_now.y,
                             scroll_in.0.x,
@@ -7814,6 +7827,10 @@ impl eframe::App for App {
                             rows.len(),
                             row_w_min,
                             row_w_max,
+                            ptr.map(|p| p.x).unwrap_or(-1.0),
+                            ptr.map(|p| p.y).unwrap_or(-1.0),
+                            if hover { 1 } else { 0 },
+                            if win { 1 } else { 0 },
                             self.tree_sel,
                             self.tree_focus,
                             scroll_to_sel,
