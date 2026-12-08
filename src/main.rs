@@ -455,6 +455,52 @@ fn bottom_tab_row(ui: &mut egui::Ui, cur: BottomView) -> Option<Option<BottomVie
     view_tab_row(ui, cur, &BottomView::ALL, BottomView::label)
 }
 
+/// 「某个 Bot 正在这个文件里工作」的一条细提示：28 高、静态。
+/// 不闪、不呼吸、不抢焦点、不自动滚动，点了也没动作——它只是一块告示牌。
+fn draw_agent_activity(ui: &mut egui::Ui, who: &str, what: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 28.0),
+        // 只是告示，不吃点击：不该从代码区手里抢走任何一次点击
+        egui::Sense::hover(),
+    );
+    let v = ui.visuals().clone();
+    ui.painter().rect_filled(rect, look::RADIUS, v.faint_bg_color);
+    // 左边一道 3 宽的强调条：静态色块，不用动效也能看出「这里有人在动」
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.top() + 4.0),
+            egui::vec2(3.0, rect.height() - 8.0),
+        ),
+        look::RADIUS,
+        v.selection.bg_fill,
+    );
+    let font = egui::FontId::proportional(13.0);
+    let name_galley = ui.fonts(|f| f.layout_no_wrap(who.to_owned(), font.clone(), v.text_color()));
+    let name_w = name_galley.size().x;
+    let text_h = name_galley.size().y;
+    let mut x = rect.left() + 13.0;
+    ui.painter().galley(
+        egui::pos2(x, rect.center().y - text_h / 2.0),
+        name_galley,
+        v.text_color(),
+    );
+    x += name_w + 6.0;
+    let rest = if what.is_empty() {
+        "正在改这个文件".to_owned()
+    } else {
+        format!("正在改这个文件 · {what}")
+    };
+    // 太长就截断：这一条只有 28 高，多出来的字不许把编辑区顶下去
+    let rest = fit_text(ui, &rest, (rect.right() - 8.0 - x).max(24.0), font.clone());
+    ui.painter().text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        rest,
+        font,
+        v.weak_text_color(),
+    );
+}
+
 /// 把一段文字裁到给定宽度：超了就从尾巴截掉、补省略号。
 /// 文件树必须这么做——egui 的侧栏会跟着内容变宽，一个长文件名就能把面板顶大，
 /// 而且顶大以后不会自己缩回去，看起来就像「选中文件后面板被固定住」。
@@ -482,6 +528,66 @@ fn fit_text(ui: &egui::Ui, text: &str, max_w: f32, font: egui::FontId) -> String
         n -= 1;
     }
 }
+
+/// 「某个 Bot 正在这个文件里工作」的一条状态：来自状态文件，不是网络。
+struct AgentAct {
+    path: std::path::PathBuf,
+    who: String,
+    what: String,
+}
+
+/// 状态文件的位置。默认 `%LOCALAPPDATA%\bihe\agent-activity.json`；
+/// `BIHE_ACTIVITY_FILE` 可以指到别处——自检要指到 tmp 里，不然每测一次就得动真实配置目录。
+fn agent_activity_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("BIHE_ACTIVITY_FILE") {
+        if !p.trim().is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("bihe").join("agent-activity.json")
+}
+
+/// 两条路径是不是同一个文件。Windows 上大小写与分隔符都可能不同，
+/// 所以按「统一成小写、斜杠统一成反斜杠」之后比较，而不是直接比字符串。
+fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// 解析状态文件。缺字段、空字段、坏 JSON 一律当「没人在改」——
+/// 宁可什么都不显示，也不显示一条假的。
+fn parse_agent_activity(raw: &str) -> Option<AgentAct> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let path = v.get("path")?.as_str()?.trim().to_string();
+    let who = v
+        .get("who")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let what = v
+        .get("what")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if path.is_empty() || who.is_empty() {
+        return None;
+    }
+    Some(AgentAct {
+        path: std::path::PathBuf::from(path),
+        who,
+        what,
+    })
+}
+
 
 /// 画一个文件夹：一个左上角的标签 + 一个圆角本体，形状参照资源管理器。
 /// 不用字体里的 E8B7——那是「带书签的页面」，不是文件夹，渲染出来对不上。
@@ -1468,6 +1574,10 @@ struct App {
     /// 上一帧把滚轮从「面板上半截」转给了列表：下一帧日志据此把偏移的变化记成 panel-fwd，
     /// 不然那一下会被误记成 unknown（没人给却自己动了）。
     tree_scroll_fwd_pending: bool,
+    /// 「谁在改这个文件」的状态文件：最近读到的时间与原文，用来按秒节流、按内容去重
+    agent_act_at: Option<std::time::Instant>,
+    agent_act_raw: String,
+    agent_act: Option<AgentAct>,
     /// 自检用：第一帧有编辑器时跳到这一行
     pending_goto: Option<usize>,
     /// 缩进宽度：2 / 4 / 8 三档
@@ -2983,6 +3093,9 @@ impl App {
             tree_scroll_to_sel: false,
             tree_scroll_prev_off: None,
             tree_scroll_fwd_pending: false,
+            agent_act_at: None,
+            agent_act_raw: String::new(),
+            agent_act: None,
             indent_w: 4,
             auto_indent_pending: None,
             pending_goto: std::env::var("BIHE_GOTO_DEMO").ok().and_then(|s| s.trim().parse::<usize>().ok()),
@@ -3465,6 +3578,39 @@ impl App {
             target.strip_prefix(&self.root).unwrap_or(&target).display()
         );
         Ok(target)
+    }
+
+    /// 读一次「谁在改这个文件」的状态文件，一秒最多一次。
+    ///
+    /// 四条约束都在这里：**不许每帧读盘**（按秒节流）、**不许缓存旧状态**（文件删了、
+    /// 清空了、读坏了都立刻清空）、同一文件多人写**只认最后那条**（后写的覆盖前一条，
+    /// 不做队列——它是状态，不是消息）、路径不匹配就当作没人。
+    fn poll_agent_activity(&mut self, ctx: &egui::Context) {
+        // 界面空闲时不会重绘，也就不会再来读。要让提示「两秒内出现」，得自己约下一次：
+        // 一秒叫醒一次，代价是一秒一帧；比起「鼠标不动提示就不出来」，这一帧值得。
+        ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+        if let Some(t) = self.agent_act_at {
+            if t.elapsed().as_millis() < 1000 {
+                return;
+            }
+        }
+        self.agent_act_at = Some(std::time::Instant::now());
+        // 读不到（文件不在、没权限）就是空：当没人，不留旧值
+        let raw = std::fs::read_to_string(agent_activity_path()).unwrap_or_default();
+        if raw == self.agent_act_raw {
+            return;
+        }
+        self.agent_act_raw = raw;
+        self.agent_act = parse_agent_activity(&self.agent_act_raw);
+    }
+
+    /// 当前这个文件有没有人在改：路径不匹配就当没有。
+    fn agent_note_for(&self, path: &std::path::Path) -> Option<(String, String)> {
+        let a = self.agent_act.as_ref()?;
+        if !same_file_path(&a.path, path) {
+            return None;
+        }
+        Some((a.who.clone(), a.what.clone()))
     }
 
     /// 把树的展开状态与选中行落盘。按秒节流：连按方向键不该每次都写盘。
@@ -5107,6 +5253,8 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 「谁在改这个文件」：状态文件一秒读一次，跟绘制解耦（不按帧读盘）
+        self.poll_agent_activity(ctx);
         // 自检：右键菜单三条动作走的是同一段代码，这里直接跑一遍并写日志。
         if let Ok(what) = std::env::var("BIHE_TREE_MENU_DEMO") {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -8089,6 +8237,11 @@ impl eframe::App for App {
             let mut menu_at: Option<(egui::Pos2, usize, (usize, usize))> = None;
             let mut gutter_pick: Option<(usize, usize)> = None;
             let prev_sel = self.last_sel;
+            // 「谁在改这个文件」：按当前标签的路径取。取不到、或路径不是这个文件，都不显示
+            let agent_note = self
+                .tabs
+                .get(active)
+                .and_then(|t| self.agent_note_for(&t.path));
             if let Some(d) = self.tabs.get_mut(active) {
                 // 面包屑：绝对路径太长，一眼抓不到「哪个文件的哪一层」。
                 // 只留末三级，目录用弱色、文件名用正文色，层级之间用 › 分隔。
@@ -8116,6 +8269,12 @@ impl eframe::App for App {
                         }
                     }
                 });
+                // 「某个 Bot 正在改这个文件」：一行 28 高的细条，就在面包屑下面。
+                // 只有路径正好是当前文件时才出现，别的文件在改跟这一段代码无关。
+                if let Some((who, what)) = agent_note.as_ref() {
+                    ui.add_space(4.0);
+                    draw_agent_activity(ui, who, what);
+                }
                 // 磁盘上那份被别的程序改过：顶部给一条提示，带上两个动作
                 if d.external {
                     egui::Frame::none()
