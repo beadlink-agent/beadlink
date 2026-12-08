@@ -7777,6 +7777,11 @@ impl eframe::App for App {
                 // 界面上也没有任何提示说「请往下移一点」。
                 // 所以面板内、列表外的滚轮，这里手动转给列表，并把这个增量消费掉，
                 // 免得同一个增量又被别的滚动区吃一次（那会滚两倍）。
+                //
+                // 消费掉之后有一条是**刻意**的：列表已经到顶或到底时，增量被吃、列表不动，
+                // 用户会觉得「滚了没反应」。这里的取舍是**不把增量还回去**——指针停在文件
+                // 面板上，滚轮就只作用于文件面板，到头就停；不还，是因为一还就会出现
+                // 「我在树下滚，编辑区却动了」这种更糟的错位。要改这条先想清楚这一点。
                 if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
                     let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
                     if wheel_y != 0.0 && tree_panel_rect.contains(p) && !sa.inner_rect.contains(p)
