@@ -1461,6 +1461,10 @@ struct App {
     dialog_focus: bool,
     /// 刚建完文件夹：把树滚到选中那一行，别让它停在看不见的地方
     tree_scroll_to_sel: bool,
+    /// 滚动抽搐诊断：上一帧（上一趟绘制）滚动区自己的偏移量，连带那一趟的趟号。
+    /// 带上趟号是因为同一帧里界面可能被画两趟，同一趟里比出来的差值永远是 0，
+    /// 会得出「没人动过」的假结论。
+    tree_scroll_prev_off: Option<(u64, egui::Vec2)>,
     /// 自检用：第一帧有编辑器时跳到这一行
     pending_goto: Option<usize>,
     /// 缩进宽度：2 / 4 / 8 三档
@@ -2196,6 +2200,35 @@ fn key_log(msg: &str) {
     let Ok(log) = std::env::var("BIHE_KEY_LOG") else { return };
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 文件树滚动诊断日志。设了 `BIHE_SCROLL_LOG=<文件>` 就写那儿，
+/// 否则默认写 `%LOCALAPPDATA%\bihe\scroll.log`——以前把开关挂在环境变量上，
+/// 真机正常启动时变量没设，结果一条日志都拿不到，只好靠猜（见 reveal_log 那段注释）。
+///
+/// 文件超过 2 MB 就清空重写：诊断只看最近这一小段，不让它无限长。
+fn scroll_log(msg: &str) {
+    use std::io::Write;
+    let path = match std::env::var("BIHE_SCROLL_LOG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => {
+            let base = std::env::var("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            base.join("bihe").join("scroll.log")
+        }
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(m) = std::fs::metadata(&path) {
+        if m.len() > 2_000_000 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{msg}");
     }
 }
@@ -2945,6 +2978,7 @@ impl App {
             dialog_parent: None,
             dialog_focus: false,
             tree_scroll_to_sel: false,
+            tree_scroll_prev_off: None,
             indent_w: 4,
             auto_indent_pending: None,
             pending_goto: std::env::var("BIHE_GOTO_DEMO").ok().and_then(|s| s.trim().parse::<usize>().ok()),
@@ -7007,6 +7041,9 @@ impl eframe::App for App {
 
         // 左侧文件树（可整体收起：收起时只留一条窄边，点一下展开）
         if self.tree_collapsed {
+            // 收起时把滚动诊断的基准清掉：否则下次展开会和很久以前的偏移比，
+            // 白记一行「没人滚却动了」，把诊断搅浑。
+            self.tree_scroll_prev_off = None;
             // 窄边与面板同色、不描边：否则和编辑区之间会露出一条深色缝，看着像一道黑线
             let fill = ctx.style().visuals.panel_fill;
             egui::SidePanel::left("tree_stub")
@@ -7349,6 +7386,14 @@ impl eframe::App for App {
                 // 用户点了「新建文件夹」却看不到结果。
                 let scroll_to_sel = self.tree_scroll_to_sel;
                 let mut scrolled = false;
+                // ---- 滚动抽搐诊断：只记，不改行为 ----
+                // 要回答的问题是「谁在改滚动偏移」。这一帧先记下用户实际给的滚轮增量，
+                // 画完再拿滚动区自己的偏移和上一帧比：没收到滚轮却变了，就是程序自己在动。
+                let scroll_in = ui.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta));
+                // 行宽的最小/最大值：选中描边如果让行宽变了，横向滚动条就会忽隐忽现，
+                // 纵向滚动条跟着来回顶——这是「抽搐」最典型的成因，所以把两个极值都记下来。
+                let mut row_w_min = f32::INFINITY;
+                let mut row_w_max = 0.0f32;
                 // 刚建完目录：直接把滚动位置放到那一行附近。用 scroll_to_rect 在虚拟化列表里
                 // 不一定能落到位，这里按「行号 × 行高」算偏移，确定性更好。
                 let mut area = egui::ScrollArea::vertical();
@@ -7390,6 +7435,8 @@ impl eframe::App for App {
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
+                        row_w_min = row_w_min.min(row_w);
+                        row_w_max = row_w_max.max(row_w);
                         let indent = 8.0 + depth as f32 * 28.0;
                         let text_w = (row_w - indent - 8.0).max(24.0);
                         // 刚建完目录：滚到这一行，否则它可能停在视野外
@@ -7717,6 +7764,63 @@ impl eframe::App for App {
                             );
                         });
                     }
+                }
+                // ---- 滚动抽搐诊断：每帧记一行（有变化就记，平静时每 15 帧记一行心跳）----
+                // off=滚动区当前偏移，dy=比上一帧差多少，in=这一帧收到的滚轮增量，
+                // content/view=内容与视口尺寸，hbar/vbar=横向是否溢出、纵向是否在滚，
+                // row_w=这一帧行宽的极值，who=这次偏移变化是谁引起的：
+                //   input=滚轮给的，sel-jump=「滚到选中行」那一下，unknown=没人给却自己动了。
+                {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static SF: AtomicU64 = AtomicU64::new(0);
+                    let f = SF.fetch_add(1, Ordering::Relaxed) + 1;
+                    let pass = ctx.cumulative_pass_nr();
+                    let off_now = sa.state.offset;
+                    let content = sa.content_size;
+                    let view = sa.inner_rect.size();
+                    // 同一趟绘制里比不出东西（读到的「上一帧」就是这一趟自己），直接跳过。
+                    let prev = match self.tree_scroll_prev_off {
+                        Some((p, o)) if p != pass => Some(o),
+                        _ => None,
+                    };
+                    let moved = prev.map(|p| (p - off_now).length() > 0.01).unwrap_or(false);
+                    let dy = prev.map(|p| off_now.y - p.y).unwrap_or(0.0);
+                    let hbar = content.x > view.x + 0.5;
+                    let vbar = content.y > view.y + 0.5;
+                    let wheel = scroll_in.0.y.abs() + scroll_in.1.y.abs();
+                    let who = if wheel > 0.0 {
+                        "input"
+                    } else if scroll_to_sel {
+                        "sel-jump"
+                    } else if moved {
+                        "unknown"
+                    } else {
+                        "idle"
+                    };
+                    if moved || wheel > 0.0 || scroll_to_sel || f % 15 == 0 {
+                        scroll_log(&format!(
+                            "SCROLL f={f} pass={pass} off=({:.1},{:.1}) dy={dy:.1} in=({:.1},{:.1}) smooth_y={:.1} content=({:.1},{:.1}) view=({:.1},{:.1}) hbar={} vbar={} rows={} row_h={row_h:.0} row_w=({:.1},{:.1}) panel_w={panel_w:.1} sel={:?} focus={} to_sel={} scrolled={} who={who}",
+                            off_now.x,
+                            off_now.y,
+                            scroll_in.0.x,
+                            scroll_in.0.y,
+                            scroll_in.1.y,
+                            content.x,
+                            content.y,
+                            view.x,
+                            view.y,
+                            if hbar { 1 } else { 0 },
+                            if vbar { 1 } else { 0 },
+                            rows.len(),
+                            row_w_min,
+                            row_w_max,
+                            self.tree_sel,
+                            self.tree_focus,
+                            scroll_to_sel,
+                            if scrolled { 1 } else { 0 },
+                        ));
+                    }
+                    self.tree_scroll_prev_off = Some((pass, off_now));
                 }
                 if scrolled {
                     self.tree_scroll_to_sel = false;
