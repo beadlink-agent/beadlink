@@ -1465,6 +1465,9 @@ struct App {
     /// 带上趟号是因为同一帧里界面可能被画两趟，同一趟里比出来的差值永远是 0，
     /// 会得出「没人动过」的假结论。
     tree_scroll_prev_off: Option<(u64, egui::Vec2)>,
+    /// 上一帧把滚轮从「面板上半截」转给了列表：下一帧日志据此把偏移的变化记成 panel-fwd，
+    /// 不然那一下会被误记成 unknown（没人给却自己动了）。
+    tree_scroll_fwd_pending: bool,
     /// 自检用：第一帧有编辑器时跳到这一行
     pending_goto: Option<usize>,
     /// 缩进宽度：2 / 4 / 8 三档
@@ -2979,6 +2982,7 @@ impl App {
             dialog_focus: false,
             tree_scroll_to_sel: false,
             tree_scroll_prev_off: None,
+            tree_scroll_fwd_pending: false,
             indent_w: 4,
             auto_indent_pending: None,
             pending_goto: std::env::var("BIHE_GOTO_DEMO").ok().and_then(|s| s.trim().parse::<usize>().ok()),
@@ -7089,6 +7093,8 @@ impl eframe::App for App {
             .resizable(false)
             .exact_width(tree_w_now)
             .show(ctx, |ui| {
+                // 整块面板的矩形：滚轮落在标题行或筛选框上时也要能滚列表，见下面「那条缝」。
+                let tree_panel_rect = ui.max_rect();
                 // 顶上一行：计数在左，收起按钮在右，夹着筛选框。找文件靠打字，不靠翻。
                 ui.horizontal(|ui| {
                     ui.label("文件");
@@ -7765,6 +7771,32 @@ impl eframe::App for App {
                         });
                     }
                 }
+                // ---- 那条缝：指针在标题行、筛选框上时，把滚轮转给列表 ----
+                // egui 只让「指针落在其上」的那个滚动区吃滚轮。可用户不会先对准列表再滚：
+                // 指针放在「文件 N 个」那行或筛选框上一滚没反应，第一反应就是卡了，
+                // 界面上也没有任何提示说「请往下移一点」。
+                // 所以面板内、列表外的滚轮，这里手动转给列表，并把这个增量消费掉，
+                // 免得同一个增量又被别的滚动区吃一次（那会滚两倍）。
+                if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                    let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if wheel_y != 0.0 && tree_panel_rect.contains(p) && !sa.inner_rect.contains(p)
+                    {
+                        // 上限按内容尺寸算：转发也要能在两端停住，不能越滚越出界
+                        let max_off = (sa.content_size.y - sa.inner_rect.height()).max(0.0);
+                        let id = sa.id;
+                        ui.data_mut(|d| {
+                            let st = d.get_persisted_mut_or_default::<egui::containers::scroll_area::State>(id);
+                            st.offset.y = (st.offset.y - wheel_y).clamp(0.0, max_off);
+                        });
+                        ui.input_mut(|i| {
+                            i.smooth_scroll_delta.y = 0.0;
+                            i.raw_scroll_delta.y = 0.0;
+                        });
+                        // 下一帧日志用：这次偏移的变化是面板转发造成的，不是没人给
+                        self.tree_scroll_fwd_pending = true;
+                        ctx.request_repaint();
+                    }
+                }
                 // ---- 滚动抽搐诊断：每帧记一行（有变化就记，平静时每 15 帧记一行心跳）----
                 // off=滚动区当前偏移，dy=比上一帧差多少，in=这一帧收到的滚轮增量，
                 // content/view=内容与视口尺寸，hbar/vbar=横向是否溢出、纵向是否在滚，
@@ -7799,6 +7831,9 @@ impl eframe::App for App {
                         .unwrap_or(false);
                     let who = if raw > 0.0 {
                         "input"
+                    } else if self.tree_scroll_fwd_pending {
+                        // 上一帧把滚轮从面板上半截转给了列表，偏移的变化记在这一趟
+                        "panel-fwd"
                     } else if smooth > 0.0 {
                         // 平滑量的尾巴：滚轮事件已经过去了，这一帧只是在衰减。
                         // 以前把这种帧也记成 input，看着像「滚轮一直在来」，会把人带偏。
@@ -7838,6 +7873,7 @@ impl eframe::App for App {
                         ));
                     }
                     self.tree_scroll_prev_off = Some((pass, off_now));
+                    self.tree_scroll_fwd_pending = false;
                 }
                 if scrolled {
                     self.tree_scroll_to_sel = false;
