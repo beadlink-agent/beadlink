@@ -218,7 +218,9 @@ impl Palette {
             // 米白而不是纯白：纯白在纸感配色里显得刺，跟面板底也断层
             code_bg: from_rgb(0xfc, 0xfa, 0xf6),
             code_border: from_rgb(0xe4, 0xdc, 0xcd),
-            num: from_rgb(0x9a, 0x94, 0x8a),
+            // 行号原来 0x9a948a：在 0xfc 的代码底上只有 2.89:1，13 号等宽字看不清。
+            // 行号也是"正在显示的文字"，按 4.5:1 卡，取 0x6f7175（算得 4.69:1，截图上量 5.12:1）。
+            num: from_rgb(0x6f, 0x71, 0x75),
             syn_def: from_rgb(0x1e, 0x1f, 0x22),
             syn_kw: from_rgb(0x8b, 0x2a, 0xc9),
             syn_str: from_rgb(0x22, 0x7a, 0x33),
@@ -3157,6 +3159,19 @@ impl App {
         light.window_fill = egui::Color32::from_rgb(0xff, 0xfd, 0xf9);
         light.extreme_bg_color = egui::Color32::from_rgb(0xff, 0xff, 0xff);
         light.selection.bg_fill = egui::Color32::from_rgb(0xec, 0xe3, 0xd7);
+        // 浅色主题必须自己给一份覆盖文字色，否则界面上的字会变成深色主题那份近白。
+        // 根因在 mix_visuals：它把两套主题的 override_text_color 配对混合，浅色这边是
+        // None、深色那边是 Some(#e6e9ee)，`(None, Some(b)) => Some(b)` 这条就把深色的
+        // 近白原样搬了过来——而 theme_t=0 时依然走这个混合函数，于是浅色底上写着近白字，
+        // 文件树、标签、面包屑、状态栏、顶栏图标全糊成一片（2026-12-08 用户截图）。
+        // 两套都给值之后走 `(Some(a), Some(b)) => Some(m(a, b))`，两端各自准确、中间过渡也连续。
+        light.override_text_color = Some(egui::Color32::from_rgb(0x1e, 0x1f, 0x22));
+        // 弱化字（面包屑上非当前那几段、状态栏左半）是 egui 用 gray_out 现算的：
+        // 把正文色往 fade_out_to_color() 上兑，而 fade_out_to_color() 就是
+        // widgets.noninteractive.weak_bg_fill。浅色主题默认兑向纯白，兑完只剩 4.26:1、
+        // 状态栏那截低到 3.41:1，都不到 4.5。把"浇淡的方向"从纯白换成一档中性灰，
+        // 弱化字落到 6:1 上下，禁用态也还留得住形状（≥3:1）。
+        light.widgets.noninteractive.weak_bg_fill = egui::Color32::from_rgb(0x6f, 0x71, 0x75);
 
         let saved_cfg = secret::load();
         let saved_key = if saved_cfg.key_blob.is_empty() {

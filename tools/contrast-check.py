@@ -14,6 +14,18 @@ import sys
 
 AA = 4.5
 
+# 界面文字（2026-12-08 加）：浅色主题出过一次整屏发白——mix_visuals 把深色主题那份
+# 近白 override_text_color 搬进了浅色主题，文件树、标签、面包屑、状态栏、顶栏图标全糊掉。
+# 所以这里不只查代码高亮，界面上的前景/背景配对也一起查。
+# 弱化字不是写死的颜色：egui 用 gray_out 把正文色和目标色按 50/50 兑一遍算出来，
+# 所以下面这一项检查它的两个输入色都在源码里，再用算出的一半值算对比度。
+LIGHT_UI = [
+    ("界面正文", "1e1f22", "f7f4ef", None),
+    ("界面正文·代码底", "1e1f22", "fcfaf6", None),
+    ("行号", "6f7175", "fcfaf6", None),
+    ("弱化字（现算）", "46484b", "f7f4ef", ("1e1f22", "6f7175")),
+]
+
 # 代码里写的是 from_rgb(0x1e, 0x1f, 0x22) 这种形式；这里按同样格式去源码里找。
 LIGHT_BG = "f7f4ef"
 DARK_BG = "1a1d23"
@@ -87,6 +99,23 @@ def main():
                 bad.append("%s %s 对比度 %.2f 低于 %.1f" % (name, role, r, AA))
             if not exists:
                 bad.append("%s %s 的色值 #%s 不在源码里" % (name, role, c))
+
+    print("\n== 浅色 界面（不是代码高亮）==")
+    for role, fg, bg, inputs in LIGHT_UI:
+        r = ratio(fg, bg)
+        ok = r >= AA
+        if inputs:
+            found = all(any(p in src for p in as_from_rgb(c).split("|")) for c in inputs)
+            found_note = "（由 #%s 兑 #%s 现算）" % inputs
+        else:
+            found = any(p in src for p in as_from_rgb(fg).split("|"))
+            found_note = "（源码里有）" if found else "（源码里找不到）"
+        print("  %-10s #%s 在 #%s 上  对比度 %5.2f:1  %s  %s"
+              % (role, fg, bg, r, "合格" if ok else "不合格", found_note))
+        if not ok:
+            bad.append("浅色界面 %s 对比度 %.2f 低于 %.1f" % (role, r, AA))
+        if not found:
+            bad.append("浅色界面 %s 的色值来源不在源码里" % role)
 
     if bad:
         print("\n不通过：")
