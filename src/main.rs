@@ -7782,7 +7782,17 @@ impl eframe::App for App {
                 // 选中行用 tree_sel 画（重启恢复出来的选中行也该亮），
                 // 焦点只决定要不要多画一圈描边。以前两件事混在一起，
                 // 于是「配置里存了 tree_sel，重开却不亮」——存了、也读了，只是没画。
-                let selected = self.tree_sel == Some(abs);
+                // 选中一律按「路径」认，不按行号。
+                // 行号只是键盘光标，目录一刷新（打开文件、git 标记变动、新建）就可能整体错位，
+                // 错位之后高亮会落到别的行上、或者干脆没有——用户看到的就是「点了不高亮」。
+                // 存盘那份 cfg.tree_sel 本来就是路径（persist_tree_state 写的就是它），
+                // 所以这里拿它当唯一依据：一份路径，一处判断，不会再出现两个来源。
+                let sel_path: Option<std::path::PathBuf> = if self.cfg.tree_sel.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(self.cfg.tree_sel.clone()))
+                };
+                let selected = sel_path.as_deref() == Some(path.as_path());
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
@@ -7861,7 +7871,13 @@ impl eframe::App for App {
                                 // 展开与收起用两张不同的文件夹图标（E838 / E8B7）。
                                 let (rect, resp) = ui
                                     .allocate_exact_size(egui::vec2(text_w, row_h), egui::Sense::click());
-                                if resp.hovered() {
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        4.0,
+                                        ui.visuals().selection.bg_fill,
+                                    );
+                                } else if resp.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
                                         4.0,
