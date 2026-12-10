@@ -639,6 +639,187 @@ fn text_button_width(ui: &egui::Ui, label: &str) -> f32 {
     (galley.size().x + 20.0).max(44.0)
 }
 
+// ---------------------------------------------------------------------------
+// 顶栏：三组、按剩余宽度收起
+// ---------------------------------------------------------------------------
+
+/// 顶栏上的一格。
+///
+/// **画在哪**由 GROUP1 / GROUP2 决定，**先收谁**由 KEEP_ORDER 决定，两件事分开写：
+/// 混在一起的话，窗口一拉窄图标就会跳位置，人会找不到自己刚用的那个。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopSlot {
+    Save,
+    Open,
+    SaveAs,
+    SaveAll,
+    NewFile,
+    NewDir,
+    Rename,
+    Delete,
+    Map,
+    Refresh,
+    Reload,
+    Search,
+    Outline,
+    Theme,
+    Run,
+    Ai,
+}
+
+impl TopSlot {
+    /// 组1 文件类：从左往右的排法。删除后面有一条分隔，和「看/导航」分开。
+    const GROUP1: [TopSlot; 11] = [
+        TopSlot::Save,
+        TopSlot::Open,
+        TopSlot::SaveAs,
+        TopSlot::SaveAll,
+        TopSlot::NewFile,
+        TopSlot::NewDir,
+        TopSlot::Rename,
+        TopSlot::Delete,
+        TopSlot::Map,
+        TopSlot::Refresh,
+        TopSlot::Reload,
+    ];
+    /// 组2 视图工具：从左往右的排法。
+    const GROUP2: [TopSlot; 5] = [
+        TopSlot::Search,
+        TopSlot::Outline,
+        TopSlot::Theme,
+        TopSlot::Run,
+        TopSlot::Ai,
+    ];
+    /// 收起的先后：这张表从「最该留下」排到「最先收」。
+    ///
+    /// 依据是 2026-12-10 他定的顺序：先收「运行」「AI」这类面板还能从菜单打开的，
+    /// 再收「大纲」「搜索」，主题排在它们后面，最后才动文件类。
+    /// **保存与打开不在这张表里**——它们在任何宽度下都留在明面上，
+    /// 跟设置、窗口控制一样不参与预算判断（设置是改回一切的入口）。
+    const KEEP_ORDER: [TopSlot; 14] = [
+        TopSlot::NewFile,
+        TopSlot::Refresh,
+        TopSlot::Reload,
+        TopSlot::Map,
+        TopSlot::Delete,
+        TopSlot::SaveAs,
+        TopSlot::SaveAll,
+        TopSlot::NewDir,
+        TopSlot::Rename,
+        TopSlot::Theme,
+        TopSlot::Search,
+        TopSlot::Outline,
+        TopSlot::Run,
+        TopSlot::Ai,
+    ];
+
+    /// 这一格要多宽。图标格是 44 的命中区；「运行」「AI」是文字按钮，比图标宽一点。
+    fn width(self, run_w: f32, ai_w: f32) -> f32 {
+        match self {
+            TopSlot::Run => run_w,
+            TopSlot::Ai => ai_w,
+            _ => HIT,
+        }
+    }
+
+    /// 永远留在明面上的格子：保存与打开是最高频的两个，再窄也不收。
+    /// 它们不在 KEEP_ORDER 里，所以预算判断都跳过它们——用这一条统一认。
+    fn always_on_screen(self) -> bool {
+        matches!(self, TopSlot::Save | TopSlot::Open)
+    }
+
+    /// 组1 里「地图」前面有一条分隔，它是这条分隔的代价。归到某一格上算，免得重复扣。
+    fn extra(self) -> f32 {
+        if self == TopSlot::Map {
+            TOP_SEP
+        } else {
+            0.0
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TopSlot::Save => "保存",
+            TopSlot::Open => "打开…",
+            TopSlot::SaveAs => "另存为…",
+            TopSlot::SaveAll => "全部保存",
+            TopSlot::NewFile => "新建文件…",
+            TopSlot::NewDir => "新建文件夹…",
+            TopSlot::Rename => "重命名当前文件…",
+            TopSlot::Delete => "删除",
+            TopSlot::Map => "项目地图",
+            TopSlot::Refresh => "刷新文件树",
+            TopSlot::Reload => "从磁盘重读当前文件",
+            TopSlot::Search => "全项目搜索",
+            TopSlot::Outline => "当前文件大纲",
+            TopSlot::Theme => "切换深色 / 浅色",
+            TopSlot::Run => "运行",
+            TopSlot::Ai => "AI 面板",
+        }
+    }
+}
+
+/// 顶栏格子之间的间距：取设计阶梯上的 8（基准档）。
+/// 试过 13：视觉更松，但 1920 宽下连「运行」也会被挤进菜单——工具栏的密度优先。
+const TOP_GAP: f32 = 8.0;
+/// 一条分隔的真实代价：它自己占一个间距宽，两侧各再吃一个间距。
+const TOP_SEP: f32 = 24.0;
+
+/// 按预算决定哪些格子留在明面上。
+///
+/// 判据不是「窗口多宽」，是「扣掉品牌、窗口控制、设置和最小空隙之后还剩多少」——
+/// 宽窗窄窗的差别都在这一笔减法里，剩下的才拿来放可收起的格子。
+/// 从 KEEP_ORDER 头往尾放，放不下就跳过（并收进「更多」），所以永远是「先收最不重要的」。
+fn fit_top_slots(budget: f32, run_w: f32, ai_w: f32) -> Vec<TopSlot> {
+    let mut left = budget;
+    let mut keep = Vec::new();
+    for slot in TopSlot::KEEP_ORDER {
+        let need = slot.width(run_w, ai_w) + TOP_GAP + slot.extra();
+        if need <= left {
+            left -= need;
+            keep.push(slot);
+        }
+    }
+    keep
+}
+
+/// 画顶栏的一格。图标、提示、选中态都只在这里定义一次：
+/// 窗口宽时它画成图标，窄时同一个格子被收进「更多」菜单，行为不会再写第二份。
+fn top_slot_button(
+    ui: &mut egui::Ui,
+    slot: TopSlot,
+    run_on: bool,
+    ai_on: bool,
+    dark_mode: bool,
+) -> egui::Response {
+    match slot {
+        TopSlot::Save => icon_button(ui, "\u{E74E}", "保存（Ctrl+S）"),
+        TopSlot::Open => icon_button(ui, "\u{E838}", "打开（Ctrl+P）"),
+        TopSlot::SaveAs => icon_button(ui, "\u{E74E}", "另存为"),
+        TopSlot::SaveAll => icon_button(ui, "\u{E8C8}", "全部保存（所有改了没存的标签）"),
+        TopSlot::NewFile => icon_button(ui, "\u{E710}", "新建文件"),
+        TopSlot::NewDir => icon_button(ui, "\u{E8F4}", "新建文件夹"),
+        TopSlot::Rename => icon_button(ui, "\u{E8AC}", "重命名当前文件"),
+        TopSlot::Delete => icon_button(ui, "\u{E74D}", "删除（当前选中的文件或文件夹）"),
+        TopSlot::Map => icon_button(ui, "\u{E81E}", "项目地图"),
+        TopSlot::Refresh => icon_button(ui, "\u{E72C}", "刷新文件树"),
+        TopSlot::Reload => icon_button(ui, "\u{E777}", "从磁盘重读当前文件"),
+        TopSlot::Search => icon_button(ui, "\u{E721}", "全项目搜索（Ctrl+Shift+F）"),
+        TopSlot::Outline => icon_button(ui, "\u{E8FD}", "当前文件大纲（再点一下收起）"),
+        TopSlot::Theme => icon_button(
+            ui,
+            "\u{E706}",
+            if dark_mode {
+                "切换到浅色"
+            } else {
+                "切换到深色"
+            },
+        ),
+        TopSlot::Run => text_button(ui, "运行", "运行命令与项目命令", run_on),
+        TopSlot::Ai => text_button(ui, "AI", "AI 面板：解释、注释、修改", ai_on),
+    }
+}
+
 fn right_tab_row(ui: &mut egui::Ui, cur: RightView) -> Option<Option<RightView>> {
     view_tab_row(ui, cur, &RightView::ALL, RightView::label)
 }
@@ -1677,6 +1858,9 @@ struct App {
     tree_follow_ready: bool,
     /// 上一帧的当前标签文件：变了才做「树跟随」
     last_active_path: Option<PathBuf>,
+    /// 顶栏布点诊断用：上一次记下来的（可用宽度, 留下的格子）。
+    /// 只在它们变了时写一条日志——每帧都写会把日志刷成一片，反而看不出哪次是真的变了。
+    top_probe: Option<(i32, Vec<TopSlot>)>,
     /// F2 重命名针对的是树里选中的那一行（不一定是当前标签）
     rename_target: Option<PathBuf>,
     /// 展开状态与选中行上次落盘的时刻，按秒节流
@@ -3333,6 +3517,7 @@ impl App {
         tree_reveal: None,
         tree_follow_ready: false,
         last_active_path: None,
+        top_probe: None,
         rename_target: None,
         tree_state_at: None,
         tree_rows: Vec::new(),
@@ -6286,6 +6471,8 @@ impl eframe::App for App {
         // 顶栏
         let mut jump_bracket = false;
         let mut top_act: Option<TopAct> = None;
+        // 顶栏点中的那一格：宽窗是图标、窄窗是「更多」菜单里的行，落到同一处执行
+        let mut top_press: Option<TopSlot> = None;
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::none()
@@ -6322,155 +6509,61 @@ impl eframe::App for App {
                 }
                 ui.add_space(13.0);
 
-                // 窗口拉窄就把低频按钮收进「更多」：挤了先减按钮，不缩命中区。
-                // 判据不是窗口多宽，而是“留给左边图标的余量”：右边那组（三个窗口按钮、
-                // 设置、AI、运行，外加两条分隔）实测要吃掉三百三十多点，这里按 400 扣，
-                // 宁可早一点收起来，也不要两边挤在一起。
-                const RIGHT_RESERVE: f32 = 420.0;
-                let room = (ui.available_width() - RIGHT_RESERVE).max(0.0);
-                // 左边平铺时是 11 个 44 的格子（保存/打开/新建/重命名/删除/地图/刷新/重读/
-                // 搜索/大纲/主题），不到这些宽度就一律收进「更多」，别让右边压到左边头上。
-                let compact = room < 44.0 * 11.0;
-                // 再窄就连接口主题的图标也放不下，先让位（设置里还能改回来）
-                let tight = room < 44.0 * 6.0;
-
-                // 文件：保存与打开是最高频的两个，任何宽度都留在明面上
-                if icon_button(ui, "\u{E74E}", "保存（Ctrl+S）").clicked() {
-                    self.save();
+                // ---- 顶栏三组：组1 文件 / 组2 视图工具 / 组3 窗口控制 ----
+                // 布点顺序固定（TopSlot::GROUP1 / GROUP2），谁收起由 KEEP_ORDER 决定。
+                // 硬约束：保存、打开、设置、三个窗口按钮在任何宽度下都在明面上；
+                // 组内按 13 排开、组间留弹性空隙；命中区一律 44，收起来的从「更多」里点得到。
+                let run_on = self.bottom == Some(BottomView::Run);
+                let ai_on = self.right == Some(RightView::Ai);
+                let dark_mode = self.dark_mode;
+                let run_w = text_button_width(ui, "运行");
+                let ai_w = text_button_width(ui, "AI");
+                // 先扣掉右边不会收的那几样：三个窗口按钮 + 设置 + 「更多」+ 两条分隔 + 最小空隙。
+                // 注意：`ui.available_width()` 是**品牌已经画完之后**的剩余宽度，
+                // 品牌宽度不能再扣一次——第一版就是这么多扣了 43，960 下白白多收起好几格。
+                let right_fixed = (HIT + TOP_GAP) * 4.0 + TOP_SEP * 2.0 + 21.0;
+                // 保存与打开永远在明面上，它们也先扣掉，剩下的才拿去分给可收起的格子
+                let always_w = (HIT + TOP_GAP) * 2.0;
+                let budget = ui.available_width() - right_fixed - always_w;
+                let keep = fit_top_slots(budget, run_w, ai_w);
+                let mut pressed: Option<TopSlot> = None;
+                // 收起来的格子：一个都不许消失，全进「更多」
+                let hidden: Vec<TopSlot> = TopSlot::GROUP1
+                    .iter()
+                    .chain(TopSlot::GROUP2.iter())
+                    .copied()
+                    .filter(|s| !s.always_on_screen() && !keep.contains(s))
+                    .collect();
+                // 布点诊断：宽度或留下的格子一变就记一条。
+                // 为什么要它：截图数不出准数（缩放、DPR 都会骗眼睛），
+                // 「960 宽到底留了哪几格、预算多少」得由程序自己报。
+                let bucket = ui.available_width() as i32;
+                if self.top_probe.as_ref() != Some(&(bucket, keep.clone())) {
+                    self.top_probe = Some((bucket, keep.clone()));
+                    tree_log(&format!(
+                        "TOPBAR avail={bucket} right_fixed={right_fixed:.0} always={always_w:.0} budget={budget:.0} keep={} hidden={}",
+                        keep.len(),
+                        hidden.len()
+                    ));
                 }
-                // 打开：用「打开的文件夹」（E838 FolderOpen）而不是 OpenFile（E8E5）。
-                // E8E5 在 14px 下画出来和保存（E74E 软盘）几乎一样，都是个文档轮廓，
-                // 一排里出现两个同样的图形就是上面那次「图标显示错误」的直接原因。
-                if icon_button(ui, "\u{E838}", "打开（Ctrl+P）").clicked() {
-                    self.raise(Overlay::QuickOpen);
-                    self.quick_open = true;
-                    self.quick_query.clear();
-                }
 
-                if compact {
-                    ui.menu_button("\u{E712}", |ui| {
-                        if ui.button("新建文件").clicked() {
-                            top_act = Some(TopAct::NewFile);
-                            ui.close_menu();
-                        }
-                        if ui.button("新建文件夹").clicked() {
-                            top_act = Some(TopAct::NewDir);
-                            ui.close_menu();
-                        }
-                        if ui.button("重命名当前文件").clicked() {
-                            top_act = Some(TopAct::Rename);
-                            ui.close_menu();
-                        }
-                        if ui.button("删除").clicked() {
-                            top_act = Some(TopAct::Delete);
-                            ui.close_menu();
-                        }
+                // 组1
+                for slot in TopSlot::GROUP1 {
+                    if !keep.contains(&slot) && !slot.always_on_screen() {
+                        continue;
+                    }
+                    // 删除与「地图/刷新/重读」之间一条分隔：文件操作与看/导航分开
+                    if slot == TopSlot::Map {
                         ui.separator();
-                        if ui.button("项目地图").clicked() {
-                            top_act = Some(TopAct::Map);
-                            ui.close_menu();
-                        }
-                        if ui.button("刷新文件树").clicked() {
-                            top_act = Some(TopAct::Refresh);
-                            ui.close_menu();
-                        }
-                        if ui.button("从磁盘重读当前文件").clicked() {
-                            top_act = Some(TopAct::Reload);
-                            ui.close_menu();
-                        }
-                    });
-                } else {
-                    if icon_button(ui, "\u{E74E}", "另存为").clicked() {
-                        self.dialog = FileDialog {
-                            open: true,
-                            kind: DlgKind::SaveAs,
-                            value: String::new(),
-                            hint: "另存为的相对路径，如 notes/a.rs；原文件不动".into(),
-                            err: None,
-                        };
-                        self.dialog_focus = true;
                     }
-                    if icon_button(ui, "\u{E8C8}", "全部保存（所有改了没存的标签）").clicked() {
-                        let (n, bad) = self.save_all();
-                        self.status = if bad.is_empty() {
-                            format!("全部保存：存了 {n} 个")
-                        } else {
-                            format!("存了 {n} 个，{} 个失败：{}", bad.len(), bad.join("；"))
-                        };
-                    }
-                    if icon_button(ui, "\u{E710}", "新建文件").clicked() {
-                        top_act = Some(TopAct::NewFile);
-                    }
-                    if icon_button(ui, "\u{E8F4}", "新建文件夹").clicked() {
-                        top_act = Some(TopAct::NewDir);
-                    }
-                    if icon_button(ui, "\u{E8AC}", "重命名当前文件").clicked() {
-                        top_act = Some(TopAct::Rename);
-                    }
-                    if icon_button(ui, "\u{E74D}", "删除（当前选中的文件或文件夹）").clicked() {
-                        top_act = Some(TopAct::Delete);
-                    }
-                    ui.separator();
-                    if icon_button(ui, "\u{E81E}", "项目地图").clicked() {
-                        top_act = Some(TopAct::Map);
-                    }
-                    if icon_button(ui, "\u{E72C}", "刷新文件树").clicked() {
-                        top_act = Some(TopAct::Refresh);
-                    }
-                    if icon_button(ui, "\u{E777}", "从磁盘重读当前文件").clicked() {
-                        top_act = Some(TopAct::Reload);
+                    if top_slot_button(ui, slot, run_on, ai_on, dark_mode).clicked() {
+                        pressed = Some(slot);
                     }
                 }
-                ui.separator();
 
-                // 查找与结构：常用，宽窄都留
-                if icon_button(ui, "\u{E721}", "全项目搜索（Ctrl+Shift+F）").clicked() {
-                    // 换一次搜索就把上一次的结果清掉：留着旧关键词与旧结果，
-                    // 会让人以为眼前这几行是这一轮搜出来的。
-                    self.search = SearchState::default();
-                    self.bottom = if self.bottom == Some(BottomView::Search) {
-                        None
-                    } else {
-                        Some(BottomView::Search)
-                    };
-                }
-                if icon_button(ui, "\u{E8FD}", "当前文件大纲（再点一下收起）").clicked() {
-                    // 右轨三选一：开着大纲就收起，开着别的就换过来。
-                    self.right = if self.right == Some(RightView::Outline) {
-                        None
-                    } else {
-                        Some(RightView::Outline)
-                    };
-                }
-                ui.separator();
-
-                // 显示：主题（极窄时让位，设置里仍可切）
-                if !tight {
-                    let theme_btn = icon_button(
-                        ui,
-                        "\u{E706}",
-                        if self.dark_mode { "切换到浅色" } else { "切换到深色" },
-                    );
-                    if theme_btn.clicked() {
-                        // 只改「目标」，不动这一帧的颜色：真正的应用在下一帧最开头统一做。
-                        // 过渡已经在走时，这次点击只把目标记下，等这一段走完再走向它——
-                        // 不叠第二层插值，两层进度互相拽就会出现「越切越花」。
-                        self.dark_mode = !self.dark_mode;
-                        if self.theme_anim.is_none() {
-                            let to = if self.dark_mode { 1.0 } else { 0.0 };
-                            self.theme_anim =
-                                Some((self.theme_t, to, std::time::Instant::now()));
-                        }
-                        ctx.request_repaint();
-                    }
-                    ui.separator();
-                }
-
-                // 运行不再跟着左边的图标流走：窗口一窄，左边排到右端就会压到 AI 上。
-                // 它和 AI 都从右边往左排，两者永远不会撞在一起。
-
-                // 右端：窗口按钮、设置、AI 与运行
+                // 组2 + 组3 从右边往左排：组2 贴着设置，左组与它们之间那段空白就是弹性空隙
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 组3 窗口控制：永远不收起（收了窗口就没法关）
                     if window_button(ui, "\u{E8BB}", "关闭").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -6488,22 +6581,129 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
                     ui.separator();
+                    // 设置：同样不收起——它是一切被收起来的东西的回头路
                     if icon_button(ui, "\u{E713}", "设置").clicked() {
                         self.raise(Overlay::Settings);
-                    self.show_settings = true;
+                        self.show_settings = true;
                     }
-                    ui.add_space(4.0);
-                    let ai_on = self.right == Some(RightView::Ai);
-                    if text_button(ui, "AI", "AI 面板：解释、注释、修改", ai_on).clicked() {
-                        self.right = if ai_on { None } else { Some(RightView::Ai) };
+                    ui.separator();
+                    // 组2：从右往左画，所以倒着发，视觉上才是 搜索 → 大纲 → 主题 → 运行 → AI
+                    for slot in TopSlot::GROUP2.iter().rev() {
+                        if !keep.contains(slot) {
+                            continue;
+                        }
+                        if top_slot_button(ui, *slot, run_on, ai_on, dark_mode).clicked() {
+                            pressed = Some(*slot);
+                        }
                     }
-                    let run_on = self.bottom == Some(BottomView::Run);
-                    if text_button(ui, "运行", "运行命令与项目命令", run_on).clicked() {
-                        self.bottom = if run_on { None } else { Some(BottomView::Run) };
+                    // 「更多」：收起来的格子全在这里，按组分开列。点得到才算收起，不许消失。
+                    if !hidden.is_empty() {
+                        ui.menu_button("\u{E712}", |ui| {
+                            for (title, group) in [
+                                ("文件", &TopSlot::GROUP1[..]),
+                                ("视图与工具", &TopSlot::GROUP2[..]),
+                            ] {
+                                if !group.iter().any(|s| hidden.contains(s)) {
+                                    continue;
+                                }
+                                ui.label(egui::RichText::new(title).weak().small());
+                                for slot in group {
+                                    if hidden.contains(slot) && ui.button(slot.label()).clicked() {
+                                        pressed = Some(*slot);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                            }
+                        })
+                        .response
+                        .on_hover_text(format!(
+                            "更多：这个宽度下放不下的 {} 个按钮都在这里",
+                            hidden.len()
+                        ));
                     }
+                    // 组1 与组2 之间的那条分隔放在这里：视觉上是右簇的最左端
+                    ui.separator();
                 });
+                // 点中的那一格立刻交给唯一的执行处，宽窗点图标与窄窗点菜单走的是同一段
+                if let Some(slot) = pressed {
+                    top_press = Some(slot);
+                }
             });
         });
+
+        // 顶栏每一格的行为只此一处：宽窗点图标、窄窗点「更多」里的行，都落到这里。
+        // 以前这些副作用散在顶栏那段闭包里，收进菜单就得再抄一份，抄一次错一次。
+        match top_press {
+            Some(TopSlot::Save) => self.save(),
+            Some(TopSlot::Open) => {
+                self.raise(Overlay::QuickOpen);
+                self.quick_open = true;
+                self.quick_query.clear();
+            }
+            Some(TopSlot::SaveAs) => {
+                self.dialog = FileDialog {
+                    open: true,
+                    kind: DlgKind::SaveAs,
+                    value: String::new(),
+                    hint: "另存为的相对路径，如 notes/a.rs；原文件不动".into(),
+                    err: None,
+                };
+                self.dialog_focus = true;
+            }
+            Some(TopSlot::SaveAll) => {
+                let (n, bad) = self.save_all();
+                self.status = if bad.is_empty() {
+                    format!("全部保存：存了 {n} 个")
+                } else {
+                    format!("存了 {n} 个，{} 个失败：{}", bad.len(), bad.join("；"))
+                };
+            }
+            Some(TopSlot::NewFile) => top_act = Some(TopAct::NewFile),
+            Some(TopSlot::NewDir) => top_act = Some(TopAct::NewDir),
+            Some(TopSlot::Rename) => top_act = Some(TopAct::Rename),
+            Some(TopSlot::Delete) => top_act = Some(TopAct::Delete),
+            Some(TopSlot::Map) => top_act = Some(TopAct::Map),
+            Some(TopSlot::Refresh) => top_act = Some(TopAct::Refresh),
+            Some(TopSlot::Reload) => top_act = Some(TopAct::Reload),
+            Some(TopSlot::Search) => {
+                // 换一次搜索就把上一次的结果清掉：留着旧关键词与旧结果，
+                // 会让人以为眼前这几行是这一轮搜出来的。
+                self.search = SearchState::default();
+                self.bottom = if self.bottom == Some(BottomView::Search) {
+                    None
+                } else {
+                    Some(BottomView::Search)
+                };
+            }
+            Some(TopSlot::Outline) => {
+                // 右轨三选一：开着大纲就收起，开着别的就换过来。
+                self.right = if self.right == Some(RightView::Outline) {
+                    None
+                } else {
+                    Some(RightView::Outline)
+                };
+            }
+            Some(TopSlot::Theme) => {
+                // 只改「目标」，不动这一帧的颜色：真正的应用在下一帧最开头统一做。
+                // 过渡已经在走时，这次点击只把目标记下，等这一段走完再走向它。
+                self.dark_mode = !self.dark_mode;
+                if self.theme_anim.is_none() {
+                    let to = if self.dark_mode { 1.0 } else { 0.0 };
+                    self.theme_anim = Some((self.theme_t, to, std::time::Instant::now()));
+                }
+                ctx.request_repaint();
+            }
+            Some(TopSlot::Run) => {
+                let on = self.bottom == Some(BottomView::Run);
+                self.bottom = if on { None } else { Some(BottomView::Run) };
+            }
+            Some(TopSlot::Ai) => {
+                let on = self.right == Some(RightView::Ai);
+                self.right = if on { None } else { Some(RightView::Ai) };
+            }
+            None => {}
+        }
 
         // 顶栏动作统一在这里执行：宽窗走图标、窄窗走菜单，行为只有一份
         match top_act {
@@ -9601,6 +9801,46 @@ mod tests {
         assert_eq!(row_click_action(true), RowClick::ToggleDir);
         // 目录那一条顺带钉死：不许因为「顺手」把目录也当文件打开
         assert_ne!(row_click_action(true), RowClick::OpenFile);
+    }
+
+    /// 顶栏收起必须按固定优先级：先 运行/AI，再 大纲/搜索，再主题，最后才动文件类；
+    /// 保存与打开永远不在这张收起表里。
+    /// 钉的是「按剩余宽度一格一格收」，不许退回原来那种「一刀切只剩三个图标」。
+    #[test]
+    fn top_bar_collapses_by_priority() {
+        let run = 48.0;
+        let ai = 44.0;
+        // 宽窗：可收起的全留下
+        let wide = fit_top_slots(2000.0, run, ai);
+        for s in TopSlot::KEEP_ORDER {
+            assert!(wide.contains(&s), "{s:?} 在宽窗下不该被收起");
+        }
+        // 预算为零：一张都留不下（保存/打开不在这张表里，另算）
+        assert!(fit_top_slots(0.0, run, ai).is_empty());
+        // 保存与打开被打上「永远在明面上」的标记，别的地方靠它判断
+        assert!(TopSlot::Save.always_on_screen() && TopSlot::Open.always_on_screen());
+        assert!(!TopSlot::Ai.always_on_screen());
+        // 只够一格：留下的是表头那一格（新建文件），不是最先被收的 AI
+        let one = fit_top_slots(TopSlot::NewFile.width(run, ai) + TOP_GAP + 1.0, run, ai);
+        assert_eq!(one, vec![TopSlot::NewFile]);
+        // 逐级加宽：只要 AI 回来了，比它更该留下的（运行/大纲/搜索/主题）必须都在
+        for n in 0..=14 {
+            let budget = (HIT + TOP_GAP) * n as f32 + 1.0;
+            let keep = fit_top_slots(budget, run, ai);
+            if keep.contains(&TopSlot::Ai) {
+                for more_important in [
+                    TopSlot::Run,
+                    TopSlot::Outline,
+                    TopSlot::Search,
+                    TopSlot::Theme,
+                ] {
+                    assert!(
+                        keep.contains(&more_important),
+                        "AI 都留着了，{more_important:?} 不该缺席：{keep:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// 树里只许有一行「像选中」：填充色与描边都从这个行号算出来。
