@@ -8868,9 +8868,11 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        // 间距从 4 提到 8（设计阶梯上的基准档）：加了边框之后 4 会让
-                        // 两个框贴在一起，反而看不出「一格一格」的界限。
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        // 间距改成 0，改由每个标签自己排：8（框内左）→ 文字 → 8 → 叉 →
+                        // 8（框内右）→ 4（两个框之间）。不这么做的话，egui 里
+                        // `Button::frame(false)` 会把 button_padding 置零，按钮矩形就等于文字矩形，
+                        // 框线贴着字——上一轮就是这么贴上的。
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         for i in 0..self.tabs.len() {
                             let selected = i == self.active;
                             // 标签文字：重名才补目录，太长中段省略（见 tab_label / middle_ellipsis）。
@@ -8889,11 +8891,15 @@ impl eframe::App for App {
                             } else {
                                 egui::RichText::new(label).size(13.0).weak()
                             };
+                            // 左内边距：排进布局里，不是把框往外扩（外扩上一轮刚修掉）
+                            let frame_left = ui.cursor().left();
+                            ui.add_space(8.0);
                             let tab_resp = ui.add(
                                 egui::Button::new(text)
                                     .frame(false)
                                     .min_size(egui::vec2(0.0, 34.0)),
                             );
+                            ui.add_space(8.0);
                             // 悬停给一层很淡的底：标签没有边框，不给反馈就像死的
                             if tab_resp.hovered() && !selected {
                                 ui.painter().rect_filled(
@@ -8923,7 +8929,6 @@ impl eframe::App for App {
                                 .rounding(look::RADIUS)
                                 .min_size(egui::vec2(22.0, 22.0)),
                             );
-                            let x_rect = xbtn.rect;
                             let x_hovered = xbtn.hovered();
                             if widen_hit(ui, xbtn, "tab-close")
                                 .on_hover_text("关掉这个标签")
@@ -8931,25 +8936,29 @@ impl eframe::App for App {
                             {
                                 close_idx = Some(i);
                             }
+                            // 右内边距 8（框内）+ 两个框之间 4（阶梯上的 4 那一档），
+                            // 都排进布局；框本身不外扩。
+                            ui.add_space(8.0);
+                            let frame_right = ui.cursor().left();
+                            ui.add_space(4.0);
                             // ---- 边框：一格一格的界限靠它，仍然不铺整块底色 ----
                             // 当初不铺底色的理由还在：浅色主题下未选中铺了底比选中还抢眼。
                             // 现在三档只靠边框的亮度分开，全部取自现有色板：
                             //   未选中 = 边框色淡下去（退到背景里）
                             //   悬停   = 边框色满亮度（提一档）
                             //   选中   = 强调色 1.5 描边 + 底下一道强调线
-                            // 框的矩形就取「标签按钮 + 关闭叉」的真实范围，**不向外扩**：
-                            // 以前向左扩 3、向右扩 7，把 8 的间距吃掉还倒欠 2 点，
-                            // 相邻两个框直接叠着——他看到的「框重叠」就是这个。
-                            // 高度取 24 = 13 号字行高 16 + 上下各 4（设计阶梯上的 4 那一档），
-                            // 别再让框比字高一截、看着发空。
+                            // 框的矩形 = 上一行记下的 frame_left..frame_right，
+                            // 这两点已经含了「文字左边 8」与「叉号右边 8」，所以框线不会贴字，
+                            // 也不需要把框往外扩。高度 24 = 行高 16 + 上下各 4，
+                            // 竖直方向按按钮矩形居中，保证字不偏上不偏下。
                             const TAB_FRAME_H: f32 = 24.0;
                             let frame = egui::Rect::from_min_max(
                                 egui::pos2(
-                                    tab_resp.rect.left(),
+                                    frame_left,
                                     tab_resp.rect.center().y - TAB_FRAME_H * 0.5,
                                 ),
                                 egui::pos2(
-                                    x_rect.right(),
+                                    frame_right,
                                     tab_resp.rect.center().y + TAB_FRAME_H * 0.5,
                                 ),
                             );
