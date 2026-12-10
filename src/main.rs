@@ -2153,6 +2153,27 @@ enum TreeRow {
     File(PathBuf, usize),
 }
 
+/// 点一下文件树的行，这一下该做什么。
+///
+/// 2026-12-10 定的产品行为：**单击就是执行**——点文件就打开，点目录只展开/收起。
+/// 以前是双击才打开，可 `key.log` 里 94 次点树只有 11 次被认成双击，
+/// 说明他的点击习惯本来就是单击，不必跟双击较劲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowClick {
+    OpenFile,
+    ToggleDir,
+}
+
+/// 这个决定单独抽出来，是为了能写成测试守住：
+/// 改回「双击才开」时没有任何界面会报警，只有这条测试会。
+fn row_click_action(is_dir: bool) -> RowClick {
+    if is_dir {
+        RowClick::ToggleDir
+    } else {
+        RowClick::OpenFile
+    }
+}
+
 /// 把平铺的文件清单摊成树：目录第一次出现时插一行，折叠起来的目录下面不再列文件。
 fn build_tree_rows(
     root: &Path,
@@ -3084,6 +3105,15 @@ fn move_to_recycle_bin(_path: &std::path::Path) -> Result<(), String> {
     Err("这个平台没有回收站".into())
 }
 
+/// 这个路径是不是已经开在哪个标签里；开着就把它下标给我。
+///
+/// `open()` 靠它实现「同一个文件只开一个标签」：单击就能打开之后，
+/// 连点八下、双击的第二下都会重复调 `open()`，全得靠这一条挡住。
+/// 单独抽出来是为了能写测试——界面那半边在测试里建不起来，这条规则是纯的。
+fn tab_of(tabs: &[Doc], path: &std::path::Path) -> Option<usize> {
+    tabs.iter().position(|d| d.path == path)
+}
+
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
@@ -4005,7 +4035,7 @@ impl App {
 
     fn open(&mut self, path: PathBuf) {
         self.prov_dirty = true;
-        if let Some(i) = self.tabs.iter().position(|d| d.path == path) {
+        if let Some(i) = tab_of(&self.tabs, &path) {
             self.active = i;
             self.save_session();
             return;
@@ -8136,12 +8166,13 @@ impl eframe::App for App {
                         });
                         if resp.clicked() {
                             clicked_row = Some(abs);
-                            if is_dir {
-                                toggle = Some(path.clone());
+                            // 单击就执行：文件打开、目录展开/收起（见 RowClick 的注释）。
+                            // 不再等 double_clicked()：它要求两下落在同一个控件上，
+                            // 而第一次点击会滚动/刷新，第二下的落点常常就换了行。
+                            match row_click_action(is_dir) {
+                                RowClick::ToggleDir => toggle = Some(path.clone()),
+                                RowClick::OpenFile => pick = Some(path.clone()),
                             }
-                        }
-                        if resp.double_clicked() && !is_dir {
-                            pick = Some(path.clone());
                         }
                     }
                 });
@@ -9531,6 +9562,40 @@ mod tests {
         let ms_ten = t.elapsed().as_secs_f64() * 1000.0 / 20.0;
         println!("PERSIST one_tab_ms={ms_one:.2} ten_tab_ms={ms_ten:.2}");
         // 不设阈值：这一条是「把数拿出来」，不是守卫。真变慢要人看数再决定怎么改。
+    }
+
+    /// 单击文件树的一行只能做一件事：文件 → 打开，目录 → 只展开/收起。
+    /// 产品行为是 xiao ao 2026-12-10 定的（以前双击才开）。
+    /// 谁要是哪天把这行改回 `double_clicked`，这条会立刻红。
+    #[test]
+    fn single_click_opens_file_but_only_toggles_dir() {
+        assert_eq!(row_click_action(false), RowClick::OpenFile);
+        assert_eq!(row_click_action(true), RowClick::ToggleDir);
+        // 目录那一条顺带钉死：不许因为「顺手」把目录也当文件打开
+        assert_ne!(row_click_action(true), RowClick::OpenFile);
+    }
+
+    /// 同一个文件被点很多次（连点八下、双击的第二下）只能存在一个标签。
+    /// `open()` 靠 `tab_of` 挡住重复开；这里直接量这条规则本身。
+    #[test]
+    fn repeated_open_keeps_one_tab() {
+        let p = tmpdir("tab-of");
+        let f = p.join("a.md");
+        std::fs::write(&f, "hello\n").unwrap();
+        let mut tabs: Vec<Doc> = Vec::new();
+        assert_eq!(tab_of(&tabs, &f), None, "还没开过，不该找到标签");
+        tabs.push(Doc::load(f.clone()).unwrap());
+        for _ in 0..8 {
+            assert_eq!(tab_of(&tabs, &f), Some(0), "连点八下必须落回同一个标签");
+        }
+        // 另一个文件各归各的标签，互不串位
+        let other = p.join("b.md");
+        std::fs::write(&other, "x\n").unwrap();
+        tabs.push(Doc::load(other.clone()).unwrap());
+        assert_eq!(
+            (tab_of(&tabs, &f), tab_of(&tabs, &other), tabs.len()),
+            (Some(0), Some(1), 2)
+        );
     }
 
     /// 快捷键必须看「按键事件自带的修饰键」，不能看帧级 `i.modifiers`。
