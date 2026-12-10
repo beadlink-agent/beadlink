@@ -7699,8 +7699,14 @@ impl eframe::App for App {
                 self.tree_follow_ready = true;
                 self.last_active_path = now_path;
             } else if now_path != self.last_active_path {
-                match now_path {
-                    Some(p) => self.tree_reveal = Some(p),
+                match now_path.clone() {
+                    // 这里必须把 last_active_path 一起更新掉：它表示「上一个停在哪个文件」。
+                    // 只排一次跟随、却不更新它，下一帧还会被判成「切了标签」，
+                    // 于是一帧一次「滚到选中行」——日志里几百行 who=sel-jump 就是这么来的。
+                    Some(p) => {
+                        self.tree_reveal = Some(p.clone());
+                        self.last_active_path = Some(p);
+                    }
                     None => self.last_active_path = None,
                 }
             }
@@ -7712,8 +7718,12 @@ impl eframe::App for App {
                 TreeRow::File(p, _) => p == &want,
             });
             if let Some(i) = found {
+                // 选中没变就不滚：跟随只该在「真的换了目标」时动一次。
+                // 每帧都排一次滚动，滚轮一滚就被拉回去，看上去就是抽搐。
+                if self.tree_sel != Some(i) {
+                    self.tree_scroll_to_sel = true;
+                }
                 self.tree_sel = Some(i);
-                self.tree_scroll_to_sel = true;
                 self.status = want
                     .strip_prefix(&self.root)
                     .unwrap_or(&want)
