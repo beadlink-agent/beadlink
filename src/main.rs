@@ -8937,9 +8937,21 @@ impl eframe::App for App {
                             //   未选中 = 边框色淡下去（退到背景里）
                             //   悬停   = 边框色满亮度（提一档）
                             //   选中   = 强调色 1.5 描边 + 底下一道强调线
+                            // 框的矩形就取「标签按钮 + 关闭叉」的真实范围，**不向外扩**：
+                            // 以前向左扩 3、向右扩 7，把 8 的间距吃掉还倒欠 2 点，
+                            // 相邻两个框直接叠着——他看到的「框重叠」就是这个。
+                            // 高度取 24 = 13 号字行高 16 + 上下各 4（设计阶梯上的 4 那一档），
+                            // 别再让框比字高一截、看着发空。
+                            const TAB_FRAME_H: f32 = 24.0;
                             let frame = egui::Rect::from_min_max(
-                                egui::pos2(tab_resp.rect.left() - 3.0, tab_resp.rect.top() + 1.0),
-                                egui::pos2(x_rect.right() + 7.0, tab_resp.rect.bottom() - 1.0),
+                                egui::pos2(
+                                    tab_resp.rect.left(),
+                                    tab_resp.rect.center().y - TAB_FRAME_H * 0.5,
+                                ),
+                                egui::pos2(
+                                    x_rect.right(),
+                                    tab_resp.rect.center().y + TAB_FRAME_H * 0.5,
+                                ),
                             );
                             let border_color = if selected {
                                 ui.visuals().selection.stroke.color
@@ -8948,10 +8960,13 @@ impl eframe::App for App {
                             } else {
                                 alpha(self.pal.code_border, 110)
                             };
+                            let stroke_w = if selected { 1.5 } else { 1.0 };
+                            // 内描边：矩形先收缩半个线宽，笔画整个落在框里，一点不吃外部空间。
+                            // 这样相邻两框之间的空隙就等于间距本身（8），稳定 ≥ 4。
                             ui.painter().rect_stroke(
-                                frame,
+                                frame.shrink(stroke_w * 0.5),
                                 look::RADIUS,
-                                egui::Stroke::new(if selected { 1.5 } else { 1.0 }, border_color),
+                                egui::Stroke::new(stroke_w, border_color),
                             );
                             if selected {
                                 let accent = ui.visuals().selection.stroke.color;
