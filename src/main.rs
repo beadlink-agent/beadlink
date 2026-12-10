@@ -692,25 +692,27 @@ impl TopSlot {
     ];
     /// 收起的先后：这张表从「最该留下」排到「最先收」。
     ///
-    /// 依据是 2026-12-10 他定的顺序：先收「运行」「AI」这类面板还能从菜单打开的，
-    /// 再收「大纲」「搜索」，主题排在它们后面，最后才动文件类。
+    /// 按「用得多不多」重排过（2026-12-10 第二版）：上一版按「哪一组」排，
+    /// 结果 1300 宽时搜索已经进了菜单、而另存为还占着位置——那是错的。
+    /// 现在的顺序：搜索 → 大纲 → 主题 → 运行 → AI → 新建文件 → 八个低频文件操作
+    /// （重命名、新建文件夹、全部保存、另存为、删除、项目地图、刷新、重读，越靠后越先收）。
     /// **保存与打开不在这张表里**——它们在任何宽度下都留在明面上，
     /// 跟设置、窗口控制一样不参与预算判断（设置是改回一切的入口）。
     const KEEP_ORDER: [TopSlot; 14] = [
-        TopSlot::NewFile,
-        TopSlot::Refresh,
-        TopSlot::Reload,
-        TopSlot::Map,
-        TopSlot::Delete,
-        TopSlot::SaveAs,
-        TopSlot::SaveAll,
-        TopSlot::NewDir,
-        TopSlot::Rename,
-        TopSlot::Theme,
         TopSlot::Search,
         TopSlot::Outline,
+        TopSlot::Theme,
         TopSlot::Run,
         TopSlot::Ai,
+        TopSlot::NewFile,
+        TopSlot::Rename,
+        TopSlot::NewDir,
+        TopSlot::SaveAll,
+        TopSlot::SaveAs,
+        TopSlot::Delete,
+        TopSlot::Map,
+        TopSlot::Refresh,
+        TopSlot::Reload,
     ];
 
     /// 这一格要多宽。图标格是 44 的命中区；「运行」「AI」是文字按钮，比图标宽一点。
@@ -769,16 +771,18 @@ const TOP_SEP: f32 = 24.0;
 ///
 /// 判据不是「窗口多宽」，是「扣掉品牌、窗口控制、设置和最小空隙之后还剩多少」——
 /// 宽窗窄窗的差别都在这一笔减法里，剩下的才拿来放可收起的格子。
-/// 从 KEEP_ORDER 头往尾放，放不下就跳过（并收进「更多」），所以永远是「先收最不重要的」。
+/// 从 KEEP_ORDER 头往尾放，**装不下就停**：这张表是「从最先收到最后收」的全序，
+/// 所以留下的永远是一段前缀，不会出现「窄的挤进去、宽的（运行）反倒被跳过」这种跳位。
 fn fit_top_slots(budget: f32, run_w: f32, ai_w: f32) -> Vec<TopSlot> {
     let mut left = budget;
     let mut keep = Vec::new();
     for slot in TopSlot::KEEP_ORDER {
         let need = slot.width(run_w, ai_w) + TOP_GAP + slot.extra();
-        if need <= left {
-            left -= need;
-            keep.push(slot);
+        if need > left {
+            break;
         }
+        left -= need;
+        keep.push(slot);
     }
     keep
 }
@@ -6596,31 +6600,47 @@ impl eframe::App for App {
                             pressed = Some(*slot);
                         }
                     }
-                    // 「更多」：收起来的格子全在这里，按组分开列。点得到才算收起，不许消失。
+                    // 「更多」：跟其它图标走同一套绘制（icon_button），不单独给它写样式。
+                    // 菜单用 egui 的 popup 挂在它下面；点菜单里的项会顺手把 popup 关掉。
                     if !hidden.is_empty() {
-                        ui.menu_button("\u{E712}", |ui| {
-                            for (title, group) in [
-                                ("文件", &TopSlot::GROUP1[..]),
-                                ("视图与工具", &TopSlot::GROUP2[..]),
-                            ] {
-                                if !group.iter().any(|s| hidden.contains(s)) {
-                                    continue;
-                                }
-                                ui.label(egui::RichText::new(title).weak().small());
-                                for slot in group {
-                                    if hidden.contains(slot) && ui.button(slot.label()).clicked() {
-                                        pressed = Some(*slot);
-                                        ui.close_menu();
+                        let more_tip =
+                            format!("更多：这个宽度下放不下的 {} 个按钮都在这里", hidden.len());
+                        let more = icon_button(ui, "\u{E712}", &more_tip);
+                        let popup_id = egui::Id::new("top-more-popup");
+                        if more.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                        }
+                        egui::popup::popup_below_widget(
+                            ui,
+                            popup_id,
+                            &more,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                // 弹层默认跟着按钮的 44 宽走，菜单项会被挤成一字一行。
+                                // 给它一个下限，按最长的那个标签放得下就够。
+                                ui.set_min_width(190.0);
+                                for (title, group) in [
+                                    ("文件", &TopSlot::GROUP1[..]),
+                                    ("视图与工具", &TopSlot::GROUP2[..]),
+                                ] {
+                                    if !group.iter().any(|s| hidden.contains(s)) {
+                                        continue;
                                     }
+                                    ui.label(egui::RichText::new(title).weak().small());
+                                    for slot in group {
+                                        // 菜单行用树右键菜单同一套 menu_item：
+                                        // 悬停才上底色，没有常驻边框——跟全程序其它菜单一致。
+                                        if hidden.contains(slot)
+                                            && menu_item(ui, slot.label(), "", 190.0, true)
+                                                .clicked()
+                                        {
+                                            pressed = Some(*slot);
+                                        }
+                                    }
+                                    ui.separator();
                                 }
-                                ui.separator();
-                            }
-                        })
-                        .response
-                        .on_hover_text(format!(
-                            "更多：这个宽度下放不下的 {} 个按钮都在这里",
-                            hidden.len()
-                        ));
+                            },
+                        );
                     }
                     // 组1 与组2 之间的那条分隔放在这里：视觉上是右簇的最左端
                     ui.separator();
@@ -9820,24 +9840,48 @@ mod tests {
         // 保存与打开被打上「永远在明面上」的标记，别的地方靠它判断
         assert!(TopSlot::Save.always_on_screen() && TopSlot::Open.always_on_screen());
         assert!(!TopSlot::Ai.always_on_screen());
-        // 只够一格：留下的是表头那一格（新建文件），不是最先被收的 AI
-        let one = fit_top_slots(TopSlot::NewFile.width(run, ai) + TOP_GAP + 1.0, run, ai);
-        assert_eq!(one, vec![TopSlot::NewFile]);
-        // 逐级加宽：只要 AI 回来了，比它更该留下的（运行/大纲/搜索/主题）必须都在
+        // 只够一格：留下的是表头那一格（搜索），不是最先被收的低频文件操作
+        let one = fit_top_slots(TopSlot::Search.width(run, ai) + TOP_GAP + 1.0, run, ai);
+        assert_eq!(one, vec![TopSlot::Search]);
+        // 逐级加宽：只要 AI 回来了，比它更该留下的（运行/主题/大纲/搜索）必须都在
         for n in 0..=14 {
             let budget = (HIT + TOP_GAP) * n as f32 + 1.0;
             let keep = fit_top_slots(budget, run, ai);
             if keep.contains(&TopSlot::Ai) {
                 for more_important in [
                     TopSlot::Run,
+                    TopSlot::Theme,
                     TopSlot::Outline,
                     TopSlot::Search,
-                    TopSlot::Theme,
                 ] {
                     assert!(
                         keep.contains(&more_important),
                         "AI 都留着了，{more_important:?} 不该缺席：{keep:?}"
                     );
+                }
+            }
+            // 反过来一条：低频文件操作（重读/刷新/项目地图/删除）只有在
+            // 搜索、大纲、主题、运行、AI、新建文件全都在时才有资格出现
+            for low in [
+                TopSlot::Reload,
+                TopSlot::Refresh,
+                TopSlot::Map,
+                TopSlot::Delete,
+            ] {
+                if keep.contains(&low) {
+                    for must in [
+                        TopSlot::Search,
+                        TopSlot::Outline,
+                        TopSlot::Theme,
+                        TopSlot::Run,
+                        TopSlot::Ai,
+                        TopSlot::NewFile,
+                    ] {
+                        assert!(
+                            keep.contains(&must),
+                            "{low:?} 这种低频操作留着了，{must:?} 却在菜单里：{keep:?}"
+                        );
+                    }
                 }
             }
         }
