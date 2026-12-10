@@ -2421,14 +2421,33 @@ struct TreeKey {
     collapsed: std::collections::HashSet<PathBuf>,
 }
 
-/// 文件树计时探针：只有设了 BIHE_TREE_LOG=<文件> 才写。
+/// 文件树计时探针：设了 `BIHE_TREE_LOG=<文件>` 就写那儿，
+/// **没设就写 `%LOCALAPPDATA%\bihe\tree.log`**。
+///
+/// 为什么必须有兜底：以前只认环境变量，而真机是从桌面快捷方式启动的，变量没设，
+/// 于是一条都拿不到，只能靠猜。同一个坑踩过两次（诊断日志那次、这次 TREE_PRESS 又踩一遍），
+/// 所以这里跟 `scroll_log` 用同一套形状：有变量走变量，没变量落默认路径，超过 2 MB 清空重写。
 ///
 /// 回答的是「卡在哪一层」：每帧克隆 1.7 万条路径花多久、把清单摊成树花多久、
 /// 相邻两帧隔多久。滚动时文件树每帧都要重画，所以 dt 就是滚起来顺不顺的读数。
 fn tree_log(msg: &str) {
-    let Ok(path) = std::env::var("BIHE_TREE_LOG") else { return };
+    let path = match std::env::var("BIHE_TREE_LOG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => match std::env::var("LOCALAPPDATA") {
+            Ok(base) => std::path::PathBuf::from(base).join("bihe").join("tree.log"),
+            Err(_) => std::env::temp_dir().join("bihe").join("tree.log"),
+        },
+    };
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(m) = std::fs::metadata(&path) {
+        if m.len() > 2_000_000 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{msg}");
     }
 }
@@ -2504,12 +2523,27 @@ fn ext_log(msg: &str) {
     }
 }
 
-/// 按键自检日志：只有设了 BIHE_KEY_LOG=<文件> 才写。
+/// 按键自检日志：设了 `BIHE_KEY_LOG=<文件>` 就写那儿，没设就写 `%LOCALAPPDATA%\bihe\key.log`。
 /// 用来分开回答两件事——egui 到底收到了哪个键、快速打开面板有没有被画出来。
+/// 跟 `tree_log` 共用一套兜底形状：真机不设环境变量，只认变量等于这个开关不存在。
 fn key_log(msg: &str) {
-    let Ok(log) = std::env::var("BIHE_KEY_LOG") else { return };
+    let path = match std::env::var("BIHE_KEY_LOG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => match std::env::var("LOCALAPPDATA") {
+            Ok(base) => std::path::PathBuf::from(base).join("bihe").join("key.log"),
+            Err(_) => std::env::temp_dir().join("bihe").join("key.log"),
+        },
+    };
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(m) = std::fs::metadata(&path) {
+        if m.len() > 2_000_000 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{msg}");
     }
 }
