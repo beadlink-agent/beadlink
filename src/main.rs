@@ -3327,6 +3327,136 @@ fn tab_of(tabs: &[Doc], path: &std::path::Path) -> Option<usize> {
     tabs.iter().position(|d| d.path == path)
 }
 
+/// 标签最多显示多少个「半角单位」。
+///
+/// 算法：13 号字下一个汉字约 13 点、一个半角字符约 6.5 点，所以 1 单位 ≈ 6.5 点。
+/// 30 单位 ≈ 195 点文字宽，加上关闭叉与两侧留白，一个标签约 235 点：
+/// 1280 逻辑宽下能并排 5 个、最窄的 960 下 4 个，再多就靠横向滚动。
+/// 为什么定 30：34 的时候项目里最长的名字（33 单位的
+/// `基本功第一批-完成情况-20261207.md`）也不会被省略，等于上限没起作用；
+/// 再往下收到 26 会把「完成情况」这类真正区分文件的词吃掉。
+const TAB_MAX_UNITS: usize = 30;
+
+/// 尾巴固定留多少单位：`-20261206.md` 是 14 单位，正好够。
+const TAB_TAIL_UNITS: usize = 14;
+
+/// 这个字符占两格还是半个格子（中日韩全角字符占两格）。
+fn is_wide_char(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD)
+}
+
+/// 这段文字占多少个半角单位。
+fn text_units(s: &str) -> usize {
+    s.chars().map(|c| if is_wide_char(c) { 2 } else { 1 }).sum()
+}
+
+fn take_units_front(s: &str, budget: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = if is_wide_char(c) { 2 } else { 1 };
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
+}
+
+fn take_units_back(s: &str, budget: usize) -> String {
+    let mut used = 0;
+    let mut keep: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        let w = if is_wide_char(c) { 2 } else { 1 };
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        keep.push(c);
+    }
+    keep.iter().rev().collect()
+}
+
+/// 超过上限就**从中段省略**，保住开头与结尾。
+///
+/// 只砍尾巴是最省事的做法，但一堆 `性能-*.md` 前面完全相同、后面才是区分点，
+/// 砍完就长得一模一样，等于把标签变成一排「性能…」。省略号本身算 2 单位（一个全角格）。
+fn middle_ellipsis(s: &str, max_units: usize) -> String {
+    if text_units(s) <= max_units {
+        return s.to_string();
+    }
+    let tail_cap = TAB_TAIL_UNITS.min(max_units.saturating_sub(3));
+    let mut tail = take_units_back(s, tail_cap);
+    // 尾巴尽量从一个分隔符开始：从中间切会切出 `…况-20261207.md` 这种孤零零的字，
+    // 看着像掉了半个词。最多往回让 4 个单位，让出来的宽度给开头。
+    for _ in 0..4 {
+        match tail.chars().next() {
+            Some(c) if !matches!(c, '-' | '_' | '.' | ' ' | '/') => {
+                let mut it = tail.chars();
+                it.next();
+                tail = it.as_str().to_string();
+            }
+            _ => break,
+        }
+    }
+    let head_budget = max_units.saturating_sub(text_units(&tail) + 2);
+    format!(
+        "{}…{}",
+        take_units_front(s, head_budget),
+        tail
+    )
+}
+
+/// 从末尾往上取 `depth` 级目录、再接文件名：`depth=1` 得到 `docs/清单.md`。
+fn path_tail(path: &std::path::Path, depth: usize) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_owned()))
+        .collect();
+    let start = parts.len().saturating_sub(depth + 1);
+    parts[start..].join("/")
+}
+
+/// 标签上该显示什么：**只有真的重名**才补上级目录。
+///
+/// 所有标签都挂一串前缀会把本来就能区分的文件名埋掉（`docs/README.md`
+/// 跟 `README.md` 明明不冲突）。所以先比文件名，撞名了才一级一级往上补，
+/// 补到能分开为止；到顶还分不开就不再补了。
+fn tab_label(path: &std::path::Path, all: &[std::path::PathBuf]) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_string();
+    let same_name = |p: &std::path::PathBuf| {
+        p.as_path() != path && p.file_name().and_then(|s| s.to_str()) == Some(name.as_str())
+    };
+    if !all.iter().any(same_name) {
+        return name;
+    }
+    let mut depth = 1;
+    loop {
+        let candidate = path_tail(path, depth);
+        let unique = all
+            .iter()
+            .filter(|p| same_name(p))
+            .all(|p| path_tail(p, depth) != candidate);
+        if unique || depth >= 8 {
+            return candidate;
+        }
+        depth += 1;
+    }
+}
+
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
@@ -8713,74 +8843,96 @@ impl eframe::App for App {
             let mut close_idx: Option<usize> = None;
             // 上下各留 5：标签本体仍是 34，整条变成 44。这 10px 不是装饰，
             // 是标签的命中区——点标签上下边缘也算点在它身上（见 widen_hit_vertical）。
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for i in 0..self.tabs.len() {
-                    let selected = i == self.active;
-                    let label = format!(
-                        "{}{}",
-                        self.tabs[i]
-                            .path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("?"),
-                        if self.tabs[i].dirty { " ●" } else { "" }
-                    );
-                    // 标签不用整块底色：浅色下未选中的整块底色比选中还抢眼。
-                    // 选中的靠底下一道强调线 + 正文色，未选中的只留弱色文字，安静得多。
-                    let text = if selected {
-                        egui::RichText::new(label).size(13.0)
-                    } else {
-                        egui::RichText::new(label).size(13.0).weak()
-                    };
-                    let tab_resp = ui.add(
-                        egui::Button::new(text)
-                            .frame(false)
-                            .min_size(egui::vec2(0.0, 34.0)),
-                    );
-                    // 悬停给一层很淡的底：标签没有边框，不给反馈就像死的
-                    if tab_resp.hovered() && !selected {
-                        ui.painter().rect_filled(
-                            tab_resp.rect,
-                            look::RADIUS,
-                            ui.visuals().widgets.hovered.bg_fill,
-                        );
-                    }
-                    if selected {
-                        let r = tab_resp.rect;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(r.left() + 4.0, r.bottom() - 1.0),
-                                egui::pos2(r.right() - 4.0, r.bottom() - 1.0),
-                            ],
-                            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
-                        );
-                    }
-                    if widen_hit_vertical(ui, &tab_resp, 5.0, "tab").clicked() {
-                        switch_to = Some(i);
-                    }
-                    // 关闭叉：不在当前标签上也看得见，只比正文淡一档
-                    let xcolor = if selected {
-                        ui.visuals().weak_text_color()
-                    } else {
-                        ui.visuals().gray_out(ui.visuals().weak_text_color())
-                    };
-                    // 关闭叉：视觉仍是一个小叉，命中区按 44 撑开
-                    let xbtn = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new("×").size(12.0).color(xcolor),
-                        )
-                        .frame(false)
-                        .rounding(look::RADIUS)
-                        .min_size(egui::vec2(18.0, 20.0)),
-                    );
-                    if widen_hit(ui, xbtn, "tab-close").on_hover_text("关掉这个标签").clicked() {
-                        close_idx = Some(i);
-                    }
-                }
-            });
-            ui.add_space(5.0);
+            // 上下各留 5：标签本体仍是 34，整条变成 44。这 10px 不是装饰，
+            // 是标签的命中区——点标签上下边缘也算点在它身上（见 widen_hit_vertical）。
+            //
+            // 整条放进横向滚动区：标签挤满时能滚到最后一个，不再硬裁掉看不见的。
+            // egui 的单向滚动区会把竖直滚轮换算成横向滚动，所以鼠标停在标签条上直接滚就行，
+            // 不用按 Shift（见 scroll_area.rs 里 always_scroll_enabled_direction 那段）。
+            let tab_paths: Vec<std::path::PathBuf> =
+                self.tabs.iter().map(|d| d.path.clone()).collect();
+            egui::ScrollArea::horizontal()
+                .id_salt("editor-tabs")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                // 宽度不跟着内容收缩：默认 auto_shrink 会让滚动区自己涨到内容那么宽，
+                // 于是它被外面裁掉、却没有可滚的余量——标签多出来就直接看不见了。
+                // 高度仍跟着内容（44），这一条是标签条能不能滚的关键。
+                .auto_shrink([false, true])
+                .max_height(44.0)
+                .show(ui, |ui| {
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for i in 0..self.tabs.len() {
+                            let selected = i == self.active;
+                            // 标签文字：重名才补目录，太长中段省略（见 tab_label / middle_ellipsis）。
+                            // 扩展名留在尾巴里——`.rs` 与 `.md` 有信息量，不能被省略号吃掉。
+                            let mut label = middle_ellipsis(
+                                &tab_label(&self.tabs[i].path, &tab_paths),
+                                TAB_MAX_UNITS,
+                            );
+                            if self.tabs[i].dirty {
+                                label.push_str(" ●");
+                            }
+                            // 标签不用整块底色：浅色下未选中的整块底色比选中还抢眼。
+                            // 选中的靠底下一道强调线 + 正文色，未选中的只留弱色文字，安静得多。
+                            let text = if selected {
+                                egui::RichText::new(label).size(13.0)
+                            } else {
+                                egui::RichText::new(label).size(13.0).weak()
+                            };
+                            let tab_resp = ui.add(
+                                egui::Button::new(text)
+                                    .frame(false)
+                                    .min_size(egui::vec2(0.0, 34.0)),
+                            );
+                            // 悬停给一层很淡的底：标签没有边框，不给反馈就像死的
+                            if tab_resp.hovered() && !selected {
+                                ui.painter().rect_filled(
+                                    tab_resp.rect,
+                                    look::RADIUS,
+                                    ui.visuals().widgets.hovered.bg_fill,
+                                );
+                            }
+                            if selected {
+                                let r = tab_resp.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(r.left() + 4.0, r.bottom() - 1.0),
+                                        egui::pos2(r.right() - 4.0, r.bottom() - 1.0),
+                                    ],
+                                    egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                                );
+                            }
+                            if widen_hit_vertical(ui, &tab_resp, 5.0, "tab").clicked() {
+                                switch_to = Some(i);
+                            }
+                            // 关闭叉：不在当前标签上也看得见，只比正文淡一档
+                            let xcolor = if selected {
+                                ui.visuals().weak_text_color()
+                            } else {
+                                ui.visuals().gray_out(ui.visuals().weak_text_color())
+                            };
+                            // 关闭叉：视觉仍是一个小叉，命中区按 44 撑开，一直挂着不隐藏
+                            let xbtn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("×").size(12.0).color(xcolor),
+                                )
+                                .frame(false)
+                                .rounding(look::RADIUS)
+                                .min_size(egui::vec2(18.0, 20.0)),
+                            );
+                            if widen_hit(ui, xbtn, "tab-close")
+                                .on_hover_text("关掉这个标签")
+                                .clicked()
+                            {
+                                close_idx = Some(i);
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
+                });
+
             if let Some(i) = switch_to {
                 self.active = i;
             }
@@ -9821,6 +9973,54 @@ mod tests {
         assert_eq!(row_click_action(true), RowClick::ToggleDir);
         // 目录那一条顺带钉死：不许因为「顺手」把目录也当文件打开
         assert_ne!(row_click_action(true), RowClick::OpenFile);
+    }
+
+    /// 标签太长的处理：中间省略，头和尾都留着。
+    /// 只砍尾巴会把一堆 `性能-*.md` 砍成同一个样子——它们前半相同、后半才是区分点。
+    #[test]
+    fn tab_label_keeps_both_ends_when_too_long() {
+        // 够短的什么都不动
+        assert_eq!(middle_ellipsis("main.rs", TAB_MAX_UNITS), "main.rs");
+        assert_eq!(
+            middle_ellipsis("性能-字节对照-20261206.md", TAB_MAX_UNITS),
+            "性能-字节对照-20261206.md"
+        );
+        // 长的：省略号在中间，开头与「日期 + 扩展名」都得留住
+        // （33 单位的「基本功第一批-完成情况-20261207.md」正好不超，所以这里用更长的那个）
+        let long = "基本功第一批-完成情况汇总表-20261207.md";
+        let cut = middle_ellipsis(long, TAB_MAX_UNITS);
+        assert!(cut.contains('…'), "这么长应该省略：{cut}");
+        assert!(cut.starts_with("基本功"), "开头要留住：{cut}");
+        assert!(cut.ends_with("-20261207.md"), "尾巴要留住：{cut}");
+        assert!(
+            text_units(&cut) <= TAB_MAX_UNITS + 2,
+            "省略后不该还超宽：{} 单位",
+            text_units(&cut)
+        );
+        // 两个名字在「开头」不同：省略后仍然认得出不是同一个
+        let a = middle_ellipsis("璧合-语义工具-非常长的一段说明-20261206.md", TAB_MAX_UNITS);
+        let b = middle_ellipsis("璧合-界面规范-非常长的一段说明-20261206.md", TAB_MAX_UNITS);
+        assert_ne!(a, b, "差异在开头，省略后仍要能区分：{a} / {b}");
+        assert!(a.ends_with("-20261206.md") && b.ends_with("-20261206.md"));
+    }
+
+    /// 标签文字：平时只写文件名，只有真的重名才补上级目录。
+    /// 全都挂前缀会把本来就能区分的文件名埋掉，所以「不重名」那一条也要钉住。
+    #[test]
+    fn tab_label_adds_parent_only_when_names_collide() {
+        let a = PathBuf::from("C:/proj/docs/清单.md");
+        let b = PathBuf::from("C:/proj/src/清单.md");
+        let c = PathBuf::from("C:/proj/docs/别的.md");
+        let all = vec![a.clone(), b.clone(), c.clone()];
+        assert_eq!(tab_label(&c, &all), "别的.md", "不重名就只写文件名");
+        assert_eq!(tab_label(&a, &all), "docs/清单.md");
+        assert_eq!(tab_label(&b, &all), "src/清单.md");
+        // 连上级目录名都一样，就再往上补一级，直到能分开
+        let d1 = PathBuf::from("C:/p1/x/同名.md");
+        let d2 = PathBuf::from("C:/p2/x/同名.md");
+        let all2 = vec![d1.clone(), d2.clone()];
+        assert_eq!(tab_label(&d1, &all2), "p1/x/同名.md");
+        assert_eq!(tab_label(&d2, &all2), "p2/x/同名.md");
     }
 
     /// 顶栏收起必须按固定优先级：先 运行/AI，再 大纲/搜索，再主题，最后才动文件类；
