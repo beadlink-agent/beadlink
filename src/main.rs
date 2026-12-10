@@ -8166,6 +8166,14 @@ impl eframe::App for App {
                         });
                         if resp.clicked() {
                             clicked_row = Some(abs);
+                            // 命中结果记在这里：只有松开那一刻 egui 才肯说点中了谁。
+                            // 和 TREE_PRESS 配对读——那一条给几何位置，这一条给真正的落点。
+                            if let Some(p) = resp.interact_pointer_pos() {
+                                tree_log(&format!(
+                                    "TREE_HIT pos=({:.0},{:.0}) row={abs} dir={is_dir}",
+                                    p.x, p.y
+                                ));
+                            }
                             // 单击就执行：文件打开、目录展开/收起（见 RowClick 的注释）。
                             // 不再等 double_clicked()：它要求两下落在同一个控件上，
                             // 而第一次点击会滚动/刷新，第二下的落点常常就换了行。
@@ -8331,11 +8339,12 @@ impl eframe::App for App {
                         let idx_f = (rel / pitch).floor();
                         let idx = if idx_f >= 0.0 { idx_f as usize } else { usize::MAX };
                         let in_range = idx_f >= 0.0 && idx < rows.len();
-                        let hit = clicked_row
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|| "none".to_string());
+                        // 这里**不写命中结果**：egui 的「点中了谁」要等松开那一刻才算出来，
+                        // 按下这一帧 `clicked_row` 还是空的。以前这里写 hit=上一帧的值，
+                        // 真手单击时上一帧什么都没点，于是每一次点击都记成 hit=none——
+                        // 最需要它说话的地方在撒谎。命中看配对的 TREE_HIT 那一条。
                         tree_log(&format!(
-                            "TREE_PRESS pos=({:.0},{:.0}) off={off_y:.1} row_h={row_h:.0} pitch={pitch:.1} idx={idx} in_range={} hit={hit}",
+                            "TREE_PRESS pos=({:.0},{:.0}) off={off_y:.1} row_h={row_h:.0} pitch={pitch:.1} idx={idx} in_range={}",
                             pos.x,
                             pos.y,
                             if in_range { 1 } else { 0 }
