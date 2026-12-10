@@ -2174,6 +2174,31 @@ fn row_click_action(is_dir: bool) -> RowClick {
     }
 }
 
+/// 树里「该画成选中」的那一行路径。
+///
+/// 唯一的依据是这一帧的 `tree_sel` 行号：填充色和描边都必须从它来。
+/// 以前填充色读的是落盘那份 `cfg.tree_sel`——它按秒节流才写一次，
+/// 切标签时又根本没写，于是填充色留在旧行、描边已经走到新行，
+/// 同一时刻两行都像选中（他截图里就是「蓝底压在 B、蓝边在 A」）。
+/// 只有行号还没有的时候（刚启动、清单还在扫）才退回落盘那份。
+fn selected_row_path(
+    tree_sel: Option<usize>,
+    rows: &[TreeRow],
+    cfg_sel: &str,
+) -> Option<std::path::PathBuf> {
+    if let Some(row) = tree_sel.and_then(|i| rows.get(i)) {
+        return Some(match row {
+            TreeRow::Dir(p, _, _) => p.clone(),
+            TreeRow::File(p, _) => p.clone(),
+        });
+    }
+    if cfg_sel.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(cfg_sel))
+    }
+}
+
 /// 把平铺的文件清单摊成树：目录第一次出现时插一行，折叠起来的目录下面不再列文件。
 fn build_tree_rows(
     root: &Path,
@@ -7857,21 +7882,12 @@ impl eframe::App for App {
                         };
                         let rel = path.strip_prefix(&root).unwrap_or(&path);
                         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
-                        // 「选中」与「键盘焦点」是两件事：
-                // 选中行用 tree_sel 画（重启恢复出来的选中行也该亮），
-                // 焦点只决定要不要多画一圈描边。以前两件事混在一起，
-                // 于是「配置里存了 tree_sel，重开却不亮」——存了、也读了，只是没画。
-                // 选中一律按「路径」认，不按行号。
-                // 行号只是键盘光标，目录一刷新（打开文件、git 标记变动、新建）就可能整体错位，
-                // 错位之后高亮会落到别的行上、或者干脆没有——用户看到的就是「点了不高亮」。
-                // 存盘那份 cfg.tree_sel 本来就是路径（persist_tree_state 写的就是它），
-                // 所以这里拿它当唯一依据：一份路径，一处判断，不会再出现两个来源。
-                let sel_path: Option<std::path::PathBuf> = if self.cfg.tree_sel.is_empty() {
-                    None
-                } else {
-                    Some(std::path::PathBuf::from(self.cfg.tree_sel.clone()))
-                };
-                let selected = sel_path.as_deref() == Some(path.as_path());
+                        // 「选中」只有一处来源：这一帧的 tree_sel 行号（见 selected_row_path）。
+                        // 填充色与描边都从它算，所以不可能再各指一行。
+                        // 落盘那份 cfg.tree_sel 只在行号还没有时兜第一帧，不再参与画。
+                        let sel_path =
+                            selected_row_path(self.tree_sel, &rows, &self.cfg.tree_sel);
+                        let selected = sel_path.as_deref() == Some(path.as_path());
                         // 整行按面板宽度画死，名字超宽就截断。行宽绝不超过面板，
                         // 面板宽度才不会被内容来回推。
                         let row_w = ui.available_width();
@@ -8002,8 +8018,10 @@ impl eframe::App for App {
                                     name_font,
                                     strong,
                                 );
-                                // 键盘选中的那一行描一圈：树里没有别的地方能表示「焦点在这」
-                                if sel_row == Some(abs) {
+                                // 键盘选中的那一行描一圈：树里没有别的地方能表示「焦点在这」。
+                                // 已经画了选中底色的行不再描边——两个状态同指一行时，
+                                // 底＋边叠在一起看着比别处重，正是「两行都像选中」那种观感的来源之一。
+                                if sel_row == Some(abs) && !selected {
                                     ui.painter().rect_stroke(
                                         rect,
                                         4.0,
@@ -8092,7 +8110,8 @@ impl eframe::App for App {
                                         color,
                                     );
                                 }
-                                if sel_row == Some(abs) {
+                                // 同上：有选中底色就不再描边，一行只留一种「像选中」的样子
+                                if sel_row == Some(abs) && !selected {
                                     ui.painter().rect_stroke(
                                         trect,
                                         4.0,
@@ -9582,6 +9601,42 @@ mod tests {
         assert_eq!(row_click_action(true), RowClick::ToggleDir);
         // 目录那一条顺带钉死：不许因为「顺手」把目录也当文件打开
         assert_ne!(row_click_action(true), RowClick::OpenFile);
+    }
+
+    /// 树里只许有一行「像选中」：填充色与描边都从这个行号算出来。
+    /// 这条钉的是「来源唯一」——以前填充色读落盘那份 `cfg.tree_sel`，
+    /// 切标签后行号走了、落盘那份没走，同一时刻两行各亮一半。
+    #[test]
+    fn selected_row_comes_from_the_live_row_only() {
+        let p = tmpdir("sel-row");
+        let a = p.join("a.md");
+        let b = p.join("b.md");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let files = vec![a.clone(), b.clone()];
+        let dirs = vec![p.clone()];
+        let rows = build_tree_rows(&p, &files, &dirs, &std::collections::HashSet::new());
+        let i_b = rows
+            .iter()
+            .position(|r| matches!(r, TreeRow::File(x, _) if x == &b))
+            .expect("b.md 应该有一行");
+        // 行号指哪行就是哪行——落盘那份写的是 a，也必须让位给行号
+        assert_eq!(
+            selected_row_path(Some(i_b), &rows, a.to_str().unwrap()),
+            Some(b.clone())
+        );
+        // 行号还没有时才退回落盘那份（启动第一帧）
+        assert_eq!(
+            selected_row_path(None, &rows, a.to_str().unwrap()),
+            Some(a.clone())
+        );
+        // 行号越界也只退落盘那份，不会顺手亮别人的行
+        assert_eq!(
+            selected_row_path(Some(999), &rows, b.to_str().unwrap()),
+            Some(b.clone())
+        );
+        // 两样都空：就是没有选中，不许随便给一行上底色
+        assert_eq!(selected_row_path(None, &rows, ""), None);
     }
 
     /// 同一个文件被点很多次（连点八下、双击的第二下）只能存在一个标签。
