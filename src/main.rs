@@ -463,6 +463,12 @@ fn widen_hit_vertical(ui: &mut egui::Ui, resp: &egui::Response, extra: f32, tag:
 #[derive(Clone, Copy)]
 enum TopAct { NewFile, NewDir, Rename, Delete, Map, Refresh, Reload }
 
+/// 同一个颜色只改透明度（不新造色相）。
+/// 「未选中的边框」就是这么来的：边框色淡下去，退到背景里，而不是另配一个灰度。
+fn alpha(c: egui::Color32, a: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
 /// 键盘聚焦时画一圈描边：egui 没有 CSS 那种 :focus-visible，
 /// 只能靠 has_focus()。键盘 Tab 走一圈时，至少能看见当前落在哪个控件上。
 fn focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) {
@@ -8862,7 +8868,9 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // 间距从 4 提到 8（设计阶梯上的基准档）：加了边框之后 4 会让
+                        // 两个框贴在一起，反而看不出「一格一格」的界限。
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         for i in 0..self.tabs.len() {
                             let selected = i == self.active;
                             // 标签文字：重名才补目录，太长中段省略（见 tab_label / middle_ellipsis）。
@@ -8894,16 +8902,8 @@ impl eframe::App for App {
                                     ui.visuals().widgets.hovered.bg_fill,
                                 );
                             }
-                            if selected {
-                                let r = tab_resp.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(r.left() + 4.0, r.bottom() - 1.0),
-                                        egui::pos2(r.right() - 4.0, r.bottom() - 1.0),
-                                    ],
-                                    egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
-                                );
-                            }
+                            // 选中那道强调线挪到画完边框之后再画（见下面），
+                            // 这样它落在框里侧，不会和边框重叠成一条粗线。
                             if widen_hit_vertical(ui, &tab_resp, 5.0, "tab").clicked() {
                                 switch_to = Some(i);
                             }
@@ -8913,20 +8913,55 @@ impl eframe::App for App {
                             } else {
                                 ui.visuals().gray_out(ui.visuals().weak_text_color())
                             };
-                            // 关闭叉：视觉仍是一个小叉，命中区按 44 撑开，一直挂着不隐藏
+                            // 关闭叉：字号 12 → 14、视觉 18×20 → 22×22，
+                            // 命中区仍靠 widen_hit 撑到 44（视觉变大不能让命中区跟着占地方）。
                             let xbtn = ui.add(
                                 egui::Button::new(
-                                    egui::RichText::new("×").size(12.0).color(xcolor),
+                                    egui::RichText::new("×").size(14.0).color(xcolor),
                                 )
                                 .frame(false)
                                 .rounding(look::RADIUS)
-                                .min_size(egui::vec2(18.0, 20.0)),
+                                .min_size(egui::vec2(22.0, 22.0)),
                             );
+                            let x_rect = xbtn.rect;
+                            let x_hovered = xbtn.hovered();
                             if widen_hit(ui, xbtn, "tab-close")
                                 .on_hover_text("关掉这个标签")
                                 .clicked()
                             {
                                 close_idx = Some(i);
+                            }
+                            // ---- 边框：一格一格的界限靠它，仍然不铺整块底色 ----
+                            // 当初不铺底色的理由还在：浅色主题下未选中铺了底比选中还抢眼。
+                            // 现在三档只靠边框的亮度分开，全部取自现有色板：
+                            //   未选中 = 边框色淡下去（退到背景里）
+                            //   悬停   = 边框色满亮度（提一档）
+                            //   选中   = 强调色 1.5 描边 + 底下一道强调线
+                            let frame = egui::Rect::from_min_max(
+                                egui::pos2(tab_resp.rect.left() - 3.0, tab_resp.rect.top() + 1.0),
+                                egui::pos2(x_rect.right() + 7.0, tab_resp.rect.bottom() - 1.0),
+                            );
+                            let border_color = if selected {
+                                ui.visuals().selection.stroke.color
+                            } else if tab_resp.hovered() || x_hovered {
+                                self.pal.code_border
+                            } else {
+                                alpha(self.pal.code_border, 110)
+                            };
+                            ui.painter().rect_stroke(
+                                frame,
+                                look::RADIUS,
+                                egui::Stroke::new(if selected { 1.5 } else { 1.0 }, border_color),
+                            );
+                            if selected {
+                                let accent = ui.visuals().selection.stroke.color;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(frame.left() + 5.0, frame.bottom() - 2.0),
+                                        egui::pos2(frame.right() - 5.0, frame.bottom() - 2.0),
+                                    ],
+                                    egui::Stroke::new(2.0, accent),
+                                );
                             }
                         }
                     });
