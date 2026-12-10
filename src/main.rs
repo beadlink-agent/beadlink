@@ -3890,11 +3890,16 @@ impl App {
             .selected_path_or_active()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        // 量一下这一次落盘要多久，答案是「跟标签数有没有关系」的证据。
+        // 一秒一次节流之外还会写整份配置（含 last_files），所以标签多了会不会变慢要实测。
+        let t_save = std::time::Instant::now();
         match secret::save(&self.cfg) {
             Ok(()) => tree_log(&format!(
-                "TREE_STATE saved collapsed={} sel={}",
+                "TREE_STATE saved collapsed={} sel={} tabs={} ms={:.2}",
                 self.cfg.tree_collapsed_dirs.len(),
-                self.cfg.tree_sel
+                self.cfg.tree_sel,
+                self.tabs.len(),
+                t_save.elapsed().as_secs_f64() * 1000.0
             )),
             Err(e) => tree_log(&format!(
                 "TREE_STATE save_failed {e} path={}",
@@ -8247,6 +8252,31 @@ impl eframe::App for App {
                     self.tree_scroll_prev_off = Some((pass, off_now));
                     self.tree_scroll_fwd_pending = false;
                 }
+                // ---- 点击诊断：滚动区里每一次左键按下都记一条，不管有没有命中 ----
+                // 为什么加这一条：原来的 TREE_PTR 只在「点中了行」时才写；而「点不动」
+                // 恰恰是没点中任何行，最需要证据的时候日志一片空白。
+                // 这里只记录、不改任何行为：按下、换算行号、报命中结果。
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if ui.input(|i| i.pointer.primary_pressed()) && sa.inner_rect.contains(pos) {
+                        // 行间距要和 show_rows 用的一致：它按「行高 + 项间距」铺行
+                        let pitch = row_h + ui.spacing().item_spacing.y;
+                        let off_y = sa.state.offset.y;
+                        // 第 0 行的顶边在「滚动区顶 - 偏移」，所以先减顶边再加偏移
+                        let rel = pos.y - sa.inner_rect.top() + off_y;
+                        let idx_f = (rel / pitch).floor();
+                        let idx = if idx_f >= 0.0 { idx_f as usize } else { usize::MAX };
+                        let in_range = idx_f >= 0.0 && idx < rows.len();
+                        let hit = clicked_row
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "none".to_string());
+                        tree_log(&format!(
+                            "TREE_PRESS pos=({:.0},{:.0}) off={off_y:.1} row_h={row_h:.0} pitch={pitch:.1} idx={idx} in_range={} hit={hit}",
+                            pos.x,
+                            pos.y,
+                            if in_range { 1 } else { 0 }
+                        ));
+                    }
+                }
                 if scrolled {
                     self.tree_scroll_to_sel = false;
                 }
@@ -9440,6 +9470,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// 落盘一次要多久，会不会随标签数变慢。
+    /// 怀疑是「标签开多了文件栏就点不动」，而每点一行都会走一次保存（含 last_files）。
+    /// 这里直接量保存本身：1 个文件 vs 10 个文件，各写 20 次取平均。
+    /// 跑法：cargo test --release persist_cost -- --nocapture
+    #[test]
+    fn persist_cost_with_more_tabs() {
+        let p = tmpdir("persist-cost");
+        let mut one = secret::Config::with_defaults();
+        one.last_files = vec!["C:/a/x.md".to_string()];
+        let mut ten = one.clone();
+        ten.last_files = (0..10).map(|i| format!("C:/a/file{i}.md")).collect();
+        // 预热一次：首次写盘会带文件系统的一次性开销，不预热会把它算进第一个数
+        let _ = secret::save_to(&p.join("warm.json"), &one);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = secret::save_to(&p.join("one.json"), &one);
+        }
+        let ms_one = t.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = secret::save_to(&p.join("ten.json"), &ten);
+        }
+        let ms_ten = t.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        println!("PERSIST one_tab_ms={ms_one:.2} ten_tab_ms={ms_ten:.2}");
+        // 不设阈值：这一条是「把数拿出来」，不是守卫。真变慢要人看数再决定怎么改。
     }
 
     /// 快捷键必须看「按键事件自带的修饰键」，不能看帧级 `i.modifiers`。
