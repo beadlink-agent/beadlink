@@ -58,7 +58,10 @@ def add_claim(path: str, payload: dict) -> int:
             raise ValueError(err)
         p = payload or {}
         row = {
-            "text": normalize_text(p["text"]),
+            # 存原样，只去首尾空白：大小写是信息（DeepSeek-R1-Zero 不是 deepseek-r1-zero）。
+            # 归一化只发生在比较时——指纹与共用实词各自内部调用 normalize_text()，
+            # 别再把它的输出当成要存的值，那是拿比较用的中间量覆盖原始数据。
+            "text": str(p["text"]).strip(),
             "kind": str(p.get("kind") or "claim"),
             "source": str(p.get("source") or "cli"),
             "importance": float(p.get("importance") or 0.5),

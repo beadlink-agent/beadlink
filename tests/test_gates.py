@@ -181,6 +181,32 @@ class StopwordsDoNotBindTextToQuote(unittest.TestCase):
         self.assertEqual(store.count_claims(path), 1)
 
 
+class TextStoredVerbatim(unittest.TestCase):
+    """存储保留原样，归一化只发生在比较时。
+
+    为什么要这条：归一化（压缩空白 + 转小写）本来是给「断言指纹」和「共用实词比较」用的，
+    拿它的输出直接当要存的值，等于用比较用的中间量覆盖原始数据——专有名词的写法本身就是信息。
+    """
+
+    def test_stored_text_keeps_case(self):
+        store, path = fresh_db()
+        text = "DeepSeek-R1-Zero 放弃神经奖励模型，因为 reward hacking"
+        cid = store.add_claim(path, good_claim(
+            text=text, quote="DeepSeek-R1-Zero abandons the neural reward model."))
+        row = store.get_claim(path, cid)
+        self.assertEqual(row["text"], text, "读回的 text 必须与提交的逐字相同（含大小写）")
+        self.assertEqual(row["claim_hash"], store.claim_hash(text),
+                         "指纹仍按归一化算，不随存储写法变化")
+
+    def test_normalize_is_still_used_for_comparison(self):
+        store, path = fresh_db()
+        self.assertEqual(store.normalize_text("RRF   大写"), "rrf 大写", "归一化本身没被削弱")
+        self.assertEqual(store.claim_hash("RRF 用名次"), store.claim_hash("rrf 用名次"),
+                         "大小写不同的同一断言仍是同一个指纹")
+        self.assertTrue(store.shared_tokens("RRF 用名次", "rrf sums ranks"),
+                        "共用实词的比较仍是大小写不敏感的")
+
+
 class HappyPath(unittest.TestCase):
     def test_write_then_read_back(self):
         store, path = fresh_db()
