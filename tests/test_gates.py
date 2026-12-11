@@ -155,6 +155,32 @@ class SubmitterAndChecker(unittest.TestCase):
         self.assertFalse(store.is_self_checked(store.get_claim(path, cid)))
 
 
+class StopwordsDoNotBindTextToQuote(unittest.TestCase):
+    """虚词交集不算交集。
+
+    没有停用词表时，两段完全不相干的英文只要都出现 the / is 就能互相当出处——
+    这道闸在英文上等于没有。所以英文虚词整词剔除、中文虚词在切二元组之前按字剔除。
+    """
+
+    def test_only_stopwords_in_common_is_rejected(self):
+        store, path = fresh_db()
+        with self.assertRaises(ValueError) as ctx:
+            store.add_claim(path, good_claim(
+                text="The method is worth trying for that reason",
+                quote="This is the story of it in the end"))
+        msg = str(ctx.exception)
+        self.assertIn("实词", msg)
+        self.assertEqual(store.count_claims(path), 0)
+
+    def test_one_content_word_in_common_is_accepted(self):
+        store, path = fresh_db()
+        cid = store.add_claim(path, good_claim(
+            text="Our ranking is computed this way",
+            quote="Ranking quality is what we care about here."))
+        self.assertGreater(cid, 0)
+        self.assertEqual(store.count_claims(path), 1)
+
+
 class HappyPath(unittest.TestCase):
     def test_write_then_read_back(self):
         store, path = fresh_db()

@@ -19,6 +19,13 @@ _TRACE_RE = re.compile(r"^(cross_checked|two_sources)@(\d{4}-\d{2}-\d{2})#([0-9a
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # 切「实词」用：拉丁文与数字自成一个词，汉字连成一段（段内再切二元组）
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+# 虚词不进「实词」集合。没有这两张表时，两段完全不相干的英文只要都出现 the / is 就能互相当出处，
+# 这道闸在英文上等于没有。英文按整词剔，中文在切二元组之前按单字剔。
+EN_STOPWORDS = frozenset((
+    "the", "of", "in", "and", "a", "an", "is", "are", "to", "for", "on", "with",
+    "that", "this", "by", "as", "at", "be", "or", "from", "it",
+))
+CJK_STOPCHARS = frozenset("的了是在和有与也就被")
 
 
 def normalize_text(text: str) -> str:
@@ -49,21 +56,22 @@ def check_state_trace(state: str, quote: str, date: str) -> str:
 def content_tokens(sentence: str) -> set[str]:
     """把一段文字切成「实词」集合，用来判两份文字讲的是不是同一件事。
 
-    切法只有两条：拉丁文与数字整词保留（长度 ≥2 才算），汉字切二元组（单字不算）。
+    切法三条：拉丁文与数字整词保留（长度 ≥2）；汉字切二元组（单字不算）；
+    虚词一律不进集合（英文整词剔，中文按单字剔完再切二元组）。
     为什么不给中文上分词：没有词典也能切，而且两个字已经足够分开「名次」和「名字」。
     已知代价：英文引文 + 纯中文断言（术语也译了）会判成「没有共用实词」而拒收——
     这是这条闸买来的代价，取舍写在 README「引文与断言必须共用实词」一节。
-    另一点：长度 ≥2 的虚词（of / in / the）也会算进去，所以这条闸比字面的「实词」松；
-    要更严就补停用词表，第一版先按小满给的口径（长度 ≥2）实现。
     """
     tokens: set[str] = set()
     for run in _TOKEN_RE.findall(normalize_text(sentence)):
-        if run[0].isascii():          # 拉丁 / 数字：整词保留，单字母、单数字不算
-            if len(run) >= 2:
+        if run[0].isascii():                      # 拉丁 / 数字：整词保留
+            if len(run) >= 2 and run not in EN_STOPWORDS:
                 tokens.add(run)
-        elif len(run) >= 2:           # 汉字：切二元组，单字不成词
-            for i in range(len(run) - 1):
-                tokens.add(run[i:i + 2])
+            continue
+        # 汉字：先把虚词单字剔掉，再切二元组——留着它们会让「的倒」「是在」这种假词混进交集
+        kept = "".join(ch for ch in run if ch not in CJK_STOPCHARS)
+        for i in range(len(kept) - 1):
+            tokens.add(kept[i:i + 2])
     return tokens
 
 

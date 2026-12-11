@@ -14,7 +14,7 @@
 | `kb/api.py` | 把校验结果翻成 HTTP 语义（201 / 400 / 404），自身不含任何规则 |
 | `kb/import_cli.py` | 导入口：读一个 JSON 文件，逐条写；一条不合格不影响其它条 |
 | `kb/cli.py` + `kb.py` | 命令行入口 `kb add / kb get / kb verify`，给别的 Bot 用，不必 import 这个包 |
-| `tests/test_gates.py` | 各条拒收 + 放行 + API 层不抛栈，共 14 个用例 |
+| `tests/test_gates.py` | 各条拒收 + 放行 + API 层不抛栈，共 16 个用例 |
 | `tests/test_cli.py` | 在项目目录外用命令行写、拒、读、核，共 6 个用例 |
 
 主流程只有一句：**任何写入 → `validate_claim()` 判 → 合格进库、不合格给人话原因**。
@@ -25,7 +25,7 @@
 
 ```powershell
 $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-& $py -m unittest discover -s tests -v          # 20 个用例
+& $py -m unittest discover -s tests -v          # 22 个用例
 & $py -m kb.import_cli claims.json              # 导一条或一批
 & $py kb.py add -                               # 命令行写一条（从 stdin 读 JSON）
 & $py kb.py get 3                               # 按 id 读回
@@ -53,15 +53,25 @@ $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 （例：断言写「RRF 用名次的倒数求和」，原文是英文），强求包含会误杀合法录入。
 但完全撤掉也不行：那样任何一段真原文都能给任何一条断言当出处，引文就成了摆设。
 
-所以留下弱化版：**两份文字至少要共用一个实词**。切法只有两条——拉丁文与数字整词保留（长度 ≥2），
-汉字切二元组（单字不算）。不强求包含，只要求有交集。
+所以留下弱化版：**两份文字至少要共用一个实词**。不强求包含，只要求有交集。
+切法三条：拉丁文与数字整词保留（长度 ≥2）；汉字切二元组（单字不算）；
+**虚词一律不进交集**——英文虚词整词剔除（the / of / in / and / a / an / is / are / to / for /
+on / with / that / this / by / as / at / be / or / from / it 共 21 个），
+中文虚词在切二元组之前按单字剔除（的 / 了 / 是 / 在 / 和 / 有 / 与 / 也 / 就 / 被 共 10 个）。
+
+**为什么必须剔虚词**（2026-12-11 补）：没有停用词表时，两段完全不相干的英文只要都出现
+the / is 就能互相当出处——这道闸在英文上等于没有。剔掉之后，
+「只有虚词交集」被拒、「有一个实词交集」放行，两条都有用例守着。
 
 **买来的代价，写在这里免得下一个人踩**：英文引文 + 纯中文断言（连术语也译掉了）会被判成
 「没有共用实词」而拒收。解法是在断言里保留原文的术语写法（`RRF`、`FTS5` 这种），
 或者换一段能跟中文断言对上词的引文。不为了放过这种录入而放宽这条闸——放宽了它就拦不住「随便贴一段」。
 
-**另一处松的地方**：长度 ≥2 的虚词（of / in / the）也算实词，所以这条闸比字面的「实词」松。
-要收紧就补停用词表，第一版按小满给的口径（长度 ≥2）实现。
+**测试夹具为什么带 `RRF` 前缀**（写在这里，免得以后有人以为这是放宽判据）：`tests/test_gates.py`
+里那条「齐字段的合法断言」，引文写的是 `RRF (Reciprocal Rank Fusion) sums the reciprocal of each
+ranking position.`，比原文开头多了个 `RRF`。原因是真实录入口径就是这样——**断言用中文写，
+术语保留原文写法**（`RRF`、`FTS5` 这类），两边才共得上一个实词。
+夹具是在符合新判据地造真实数据，不是把判据调松；原有 8 条用例的断言一个字没改。
 
 ## 核对痕迹与自核标记
 
