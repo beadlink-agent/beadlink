@@ -1,8 +1,27 @@
-﻿# 据实（knowledge-base）
+# 据实（knowledge-base）
 
 **这是什么**：一个只收「世界怎么说」的知识库，和「我们怎么回事」的存真分开存。每条断言必须能追回原文的哪一页哪一段。
 **现在到哪一步**：第一版只做「能写、能查、能拒收」。检索、弃答、向量、界面都还没做。
 **设计**：`C:\Users\xiaoa\DeepSeek Bot\docs\knowledge-base-design-20261211.md`
+
+## 库文件在哪（真数据与测试数据分开放）
+
+**正式库（真数据只许写这里）**：`C:\Users\xiaoa\DeepSeek Bot\projects\products\knowledge-base\kb.db`
+
+- 不带 `--db` 时用的就是上面这个路径；代码里定义一次（`store.DEFAULT_DB`），导入脚本与命令行共用，
+  与当前工作目录无关——在任何目录调用都写进同一个库。
+- 这个文件不进 git（`*.db` 已忽略）：库是数据，不是源码。
+- 怎么自己确认：`import kb.store; print(kb.store.DEFAULT_DB)`，或者跑 `python kb.py get 1`（不带 `--db`）
+  看它是读到那条、还是说「没有 id=1 这条断言」。
+
+**测试库（夹具，随时会清）**：一律放 `%TEMP%` 或 `tmp\` 下，例如 `tmp\kb-test.db`。
+测试用例自己用 `tempfile.mkdtemp()` 造库、每个用例一份，跑测试**不会碰正式库**。
+
+规矩两条，出事都在这两条上：
+
+1. **测试只用临时库，真数据一律写默认库。** 往 `tmp\` 里写一条真知识，`tmp\` 一清就等于没存。
+2. **看到「没有这条」先查 `--db`。** 写进去和读出来不是同一个库文件时，现象就是「写成功了但查不到」——
+   2026-12-11 就出过一次：真知识写进了 `tmp\kb-test.db`，正式库还是空的。
 
 ## 模块分工（不看代码也懂它怎么转）
 
@@ -25,7 +44,7 @@
 
 ```powershell
 $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-& $py -m unittest discover -s tests -v          # 28 个用例
+& $py -m unittest discover -s tests -v          # 30 个用例（只碰临时库）
 & $py -m kb.import_cli claims.json              # 导一条或一批
 & $py kb.py add -                               # 命令行写一条（从 stdin 读 JSON）
 & $py kb.py get 3                               # 按 id 读回
