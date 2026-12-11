@@ -32,3 +32,17 @@ CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status);
 CREATE INDEX IF NOT EXISTS idx_claims_hash   ON claims(claim_hash);
 CREATE INDEX IF NOT EXISTS idx_claims_ref    ON claims(ref_id);
 CREATE INDEX IF NOT EXISTS idx_claims_quote  ON claims(quote);
+
+-- skill 与知识的引用关系。为什么单独一张表而不是去扫 skills\ 目录：
+-- ① 扫目录只能回答「这个 skill 引了什么」，回答不了「这条知识被谁引用了」——而知识作废时
+--    要重审的正是后者；② skill 目录在别人手里随时会变，扫出来的结果是当时那一刻的，
+--    存进表里才是可核对的登记；③ 唯一键 (skill_name, claim_id) 让同一文件重复登记幂等。
+CREATE TABLE IF NOT EXISTS skill_refs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  skill_name    TEXT NOT NULL,            -- 技能名：skills\<名字>\SKILL.md 取目录名
+  claim_id      INTEGER NOT NULL,         -- 指向 claims.id；登记时校验存在，不存在就拒收
+  registered_at TEXT NOT NULL,            -- 登记时间，不是引用时间
+  UNIQUE (skill_name, claim_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_refs_claim ON skill_refs(claim_id);

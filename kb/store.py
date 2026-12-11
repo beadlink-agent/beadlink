@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import sqlite3
 
 from .validate import (  # noqa: F401 —— 供外部按 store.xxx 调用，测试也这么用
@@ -18,10 +19,14 @@ from .validate import (  # noqa: F401 —— 供外部按 store.xxx 调用，测
     normalize_text,
     quote_hash,
     shared_tokens,
+    trace_quote_hash,
     validate_claim,
 )
 
 logger = logging.getLogger(__name__)
+
+# skill 里引知识只写标记，原文留在库里：`[据实:#12]`。这里只认这个形状，不解析别的。
+SKILL_REF_RE = re.compile(r"\[据实:#(\d+)\]")
 
 SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "schema.sql")
 # 默认库文件放在项目根：与当前工作目录无关，别的 Bot 从任何目录调用都写进同一个库
@@ -142,3 +147,108 @@ def table_info(path: str) -> list[dict]:
         return [dict(r) for r in conn.execute("PRAGMA table_info(claims)").fetchall()]
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- skill 引用关系
+
+def skill_name_from_path(path: str) -> str:
+    """`skills\\<名字>\\SKILL.md` → `<名字>`；其它文件用去掉扩展名的文件名。
+
+    为什么不解析 YAML 头：技能的目录名就是约定里的 skill 名，读目录名够了；
+    解析 YAML 要引一个解析器，还会把「技能叫什么」和「文件里写了什么」搅在一起。
+    """
+    p = os.path.abspath(path)
+    if os.path.basename(p).lower() in ("skill.md", "skill.markdown"):
+        return os.path.basename(os.path.dirname(p))
+    return os.path.splitext(os.path.basename(p))[0]
+
+
+def parse_skill_refs(text: str) -> list[int]:
+    """从技能文件正文里抠出 `[据实:#12]` 的 id，去重后按出现顺序返回。"""
+    ids: list[int] = []
+    for m in SKILL_REF_RE.finditer(text or ""):
+        cid = int(m.group(1))
+        if cid not in ids:
+            ids.append(cid)
+    return ids
+
+
+def bind_skill_refs(path: str, skill_name: str, claim_ids: list[int]) -> tuple[int, list[int]]:
+    """登记引用，返回 (新登记条数, 库里不存在的那些 id)。
+
+    幂等靠表上的 UNIQUE(skill_name, claim_id)：同一文件登记两次，第二次一条都不新增。
+    指向不存在知识的 id 不当成空登记，单独报回去让调用方处理——静默吞掉等于纵容写错 id。
+    """
+    added, missing = 0, []
+    conn = connect(path)
+    try:
+        for cid in claim_ids:
+            row = conn.execute("SELECT 1 FROM claims WHERE id = ?", (int(cid),)).fetchone()
+            if row is None:
+                missing.append(int(cid))
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO skill_refs (skill_name, claim_id, registered_at) "
+                "VALUES (?, ?, ?)",
+                (skill_name, int(cid), datetime.datetime.now().isoformat(timespec="seconds")))
+            added += max(cur.rowcount, 0)
+        conn.commit()
+    finally:
+        conn.close()
+    return added, missing
+
+
+def refs_of_claim(path: str, claim_id: int) -> list[dict]:
+    """反查：这条知识被哪些 skill 引用（按 skill 名排序，结果可能为空）。"""
+    conn = connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT skill_name, registered_at FROM skill_refs WHERE claim_id = ? "
+            "ORDER BY skill_name", (int(claim_id),)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def check_skill(path: str, skill_name: str) -> list[dict]:
+    """逐条判这个 skill 引用的知识现在还能不能当依据。
+
+    返回 [{claim_id, ok, reason}]；三种不正常：
+    - 知识已作废：status 不是 active；
+    - 原文哈希对不上：痕迹里钉的哈希 ≠ 现在这条 quote 的哈希（引文或原文被改过）；
+    - 知识不存在：表里已经没有这一行（登记之后被删掉了）。
+    `unchecked` 那种没有痕迹可比，算正常但要写明「未核对」，不能假装核过。
+    """
+    conn = connect(path)
+    try:
+        rows = conn.execute(
+            "SELECT r.claim_id AS claim_id, c.id AS cid, c.status AS status, "
+            "       c.quote AS quote, c.check_state AS check_state "
+            "FROM skill_refs r LEFT JOIN claims c ON c.id = r.claim_id "
+            "WHERE r.skill_name = ? ORDER BY r.claim_id", (skill_name,)).fetchall()
+    finally:
+        conn.close()
+
+    out: list[dict] = []
+    for r in rows:
+        claim_id = int(r["claim_id"])
+        if r["cid"] is None:
+            out.append({"claim_id": claim_id, "ok": False,
+                        "reason": "知识不存在（表里没有这一条）"})
+            continue
+        if str(r["status"] or "") != "active":
+            out.append({"claim_id": claim_id, "ok": False,
+                        "reason": f"knowledge 已作废（status={r['status']}）"})
+            continue
+        recorded = trace_quote_hash(r["check_state"])
+        if recorded is None:
+            out.append({"claim_id": claim_id, "ok": True,
+                        "reason": "未核对，没有痕迹可比（不算异常，但别当成核过）"})
+            continue
+        now = quote_hash(r["quote"])
+        if recorded != now:
+            out.append({"claim_id": claim_id, "ok": False,
+                        "reason": f"原文哈希对不上：痕迹里是 {recorded}，现在这条 quote 是 {now}"})
+            continue
+        out.append({"claim_id": claim_id, "ok": True, "reason": "核对痕迹对得上"})
+    return out

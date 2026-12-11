@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from . import store
@@ -87,6 +88,59 @@ def _cmd_verify(args) -> int:
     return 0
 
 
+def _cmd_refs(args) -> int:
+    """反查：这条知识被哪些 skill 引用。查不到就明说，不返回一个空数组了事。"""
+    if store.get_claim(args.db, args.claim_id) is None:
+        print(f"没有 id={args.claim_id} 这条断言", file=sys.stderr)
+        return 1
+    rows = store.refs_of_claim(args.db, args.claim_id)
+    payload = {"ok": True, "claim_id": args.claim_id, "skills": rows}
+    if not rows:
+        payload["message"] = "没有 skill 引用它"
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def _cmd_bind_skill(args) -> int:
+    """扫一个技能文件里的 [据实:#id] 并登记；重复执行幂等，没有标记要明说。"""
+    if not os.path.isfile(args.path):
+        print(f"找不到这个文件：{args.path}", file=sys.stderr)
+        return 1
+    with open(args.path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    ids = store.parse_skill_refs(text)
+    name = store.skill_name_from_path(args.path)
+    if not ids:
+        print(f"文件里没有任何 [据实:#id] 引用，什么都没登记：{args.path}", file=sys.stderr)
+        return 1
+    added, missing = store.bind_skill_refs(args.db, name, ids)
+    for cid in missing:
+        print(f"[据实:#{cid}] 指向的知识库里没有（id={cid}），这一条拒收", file=sys.stderr)
+    print(json.dumps({"ok": not missing, "skill": name, "added": added,
+                      "already": len(ids) - len(missing) - added, "claims": ids},
+                     ensure_ascii=False))
+    return 1 if missing else 0
+
+
+def _cmd_check_skill(args) -> int:
+    """逐条检查这个 skill 引用的知识现在还能不能当依据；有一条不正常就非 0 并报「待重审」。"""
+    rows = store.check_skill(args.db, args.skill_name)
+    if not rows:
+        print(f"skill「{args.skill_name}」没有登记任何引用（先跑 bind-skill）", file=sys.stderr)
+        return 0
+    bad = 0
+    for r in rows:
+        mark = "正常" if r["ok"] else "待重审"
+        print(f"#{r['claim_id']}  {mark}：{r['reason']}")
+        bad += 0 if r["ok"] else 1
+    if bad:
+        print(f"待重审：skill「{args.skill_name}」引用的知识里有 {bad} 条不能当依据"
+              f"（共 {len(rows)} 条）", file=sys.stderr)
+        return 1
+    print(f"skill「{args.skill_name}」：{len(rows)} 条引用全部正常")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="kb", description="据实（知识库）：写一条、按 id 读、核一条")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -108,6 +162,18 @@ def main(argv=None) -> int:
     p_ver.add_argument("--date", default=None, help="核对日期 YYYY-MM-DD，默认今天")
     _with_db(p_ver)
 
+    p_refs = sub.add_parser("refs", help="反查：这条知识被哪些 skill 引用")
+    p_refs.add_argument("claim_id", type=int)
+    _with_db(p_refs)
+
+    p_bind = sub.add_parser("bind-skill", help="扫一个技能文件里的 [据实:#id] 并登记（幂等）")
+    p_bind.add_argument("path", help="技能文件路径，如 skills\\foo\\SKILL.md")
+    _with_db(p_bind)
+
+    p_chk = sub.add_parser("check-skill", help="逐条检查这个 skill 引用的知识现在还能不能用")
+    p_chk.add_argument("skill_name", help="技能名（skills\\<名字>\\SKILL.md 的目录名）")
+    _with_db(p_chk)
+
     args = ap.parse_args(argv)
     store.init_db(args.db)  # 幂等：第一次用就在默认路径把库建好，调用方不用先建表
 
@@ -115,6 +181,12 @@ def main(argv=None) -> int:
         return _cmd_add(args)
     if args.cmd == "get":
         return _cmd_get(args)
+    if args.cmd == "refs":
+        return _cmd_refs(args)
+    if args.cmd == "bind-skill":
+        return _cmd_bind_skill(args)
+    if args.cmd == "check-skill":
+        return _cmd_check_skill(args)
     return _cmd_verify(args)
 
 

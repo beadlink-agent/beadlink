@@ -53,6 +53,16 @@ def check_state_trace(state: str, quote: str, date: str) -> str:
     return f"{state}@{date}#{quote_hash(quote)}"
 
 
+def trace_quote_hash(state: str) -> str | None:
+    """从 check_state 的痕迹里取出「核对时那份原文的哈希」；没有痕迹（unchecked 或自填词）返回 None。
+
+    为什么敢用正则取：这个格式由 check_state_trace() 生成，写入口也只放行这一种形状，
+    取不到就返回 None，绝不猜一个出来。
+    """
+    m = _TRACE_RE.match(str(state or "").strip())
+    return m.group(3) if m else None
+
+
 def content_tokens(sentence: str) -> set[str]:
     """把一段文字切成「实词」集合，用来判两份文字讲的是不是同一件事。
 

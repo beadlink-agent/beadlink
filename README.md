@@ -13,9 +13,9 @@
 | `kb/store.py` | 建库、写入、按 id 读回、计数。写入前先问 `validate.py` |
 | `kb/api.py` | 把校验结果翻成 HTTP 语义（201 / 400 / 404），自身不含任何规则 |
 | `kb/import_cli.py` | 导入口：读一个 JSON 文件，逐条写；一条不合格不影响其它条 |
-| `kb/cli.py` + `kb.py` | 命令行入口 `kb add / kb get / kb verify`，给别的 Bot 用，不必 import 这个包 |
+| `kb/cli.py` + `kb.py` | 命令行入口 `kb add / get / verify / refs / bind-skill / check-skill`，给别的 Bot 用，不必 import 这个包 |
 | `tests/test_gates.py` | 各条拒收 + 放行 + API 层不抛栈，共 16 个用例 |
-| `tests/test_cli.py` | 在项目目录外用命令行写、拒、读、核，共 6 个用例 |
+| `tests/test_cli.py` | 在项目目录外用命令行写、拒、读、核，以及 skill 引用绑定，共 12 个用例 |
 
 主流程只有一句：**任何写入 → `validate_claim()` 判 → 合格进库、不合格给人话原因**。
 四处入口（库层、HTTP 接口、导入脚本、命令行）走的都是同一个 `validate_claim()`，
@@ -25,11 +25,14 @@
 
 ```powershell
 $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-& $py -m unittest discover -s tests -v          # 22 个用例
+& $py -m unittest discover -s tests -v          # 28 个用例
 & $py -m kb.import_cli claims.json              # 导一条或一批
 & $py kb.py add -                               # 命令行写一条（从 stdin 读 JSON）
 & $py kb.py get 3                               # 按 id 读回
 & $py kb.py verify 3 --by 鉴真                  # 核一条，写核对痕迹与核对人
+& $py kb.py refs 3                              # 反查：这条知识被哪些 skill 引用
+& $py kb.py bind-skill skills\foo\SKILL.md     # 扫文件里的 [据实:#3] 并登记（幂等）
+& $py kb.py check-skill foo                     # 逐条查它引用的知识还能不能当依据
 ```
 
 数据库文件默认放在项目根下的 `kb.db`（命令行用 `--db` 指定别处），与当前工作目录无关；仓库里不放库文件。
@@ -85,6 +88,32 @@ ranking position.`，比原文开头多了个 `RRF`。原因是真实录入口�
 - 两者相同时**允许写入但不许沉默**：写一条 `自核` 日志，`store.is_self_checked()` 返回真，
   对外给出来源时必须标出来，不能当成独立核对；
 - 规矩一条：**核对人不该是提交人**。
+
+## skill 怎么引知识（引用关系存在表里，不靠扫目录）
+
+skill 里引知识**只写标记**，不复制原文：`[据实:#12]`。原文留在库里，贴副本就有了两份，早晚对不上。
+
+引用关系落在 `skill_refs` 表（`skill_name`、`claim_id`、`registered_at`，唯一键两列一起），
+理由三条：
+
+1. 扫目录只能回答「这个 skill 引了什么」，回答不了**「这条知识被谁引用了」**——
+   而知识作废时要重审的正是后者；
+2. skill 目录在别人手里随时会变，扫出来的是当时那一刻，存进表里才是可核对的登记；
+3. 唯一键让同一文件重复登记幂等，跑十遍也不会长行。
+
+三条命令：
+
+| 命令 | 做什么 |
+|---|---|
+| `kb bind-skill <文件>` | 扫文件里的 `[据实:#id]`，登记进表。同一文件重复执行幂等；文件里一个引用都没有会**明说并以非 0 退出**，不静默成功 |
+| `kb refs <id>` | 反查这条知识被哪些 skill 引用；没有就明说「没有 skill 引用它」，不返回一个空数组了事 |
+| `kb check-skill <名字>` | 逐条判它引用的知识现在还能不能用：正常 / 知识已作废（status 不是 active）/ 原文哈希对不上（`check_state` 痕迹里的哈希 ≠ 现在这条 quote 的哈希）。有任何一条不正常就**退出码非 0 并打「待重审」** |
+
+skill 名从路径取：`skills\<名字>\SKILL.md` 用目录名，其它文件用去扩展名的文件名。
+不解析 YAML 头、不读 capability 系统、不改 `skills\` 下任何文件——只读文件正文里的标记。
+
+`check_state` 是 `unchecked` 的条目没有痕迹可比，判「正常（未核对：没有核对痕迹可比）」，
+不算不正常但必须写明，不能假装核过。
 
 ## 并发写是串行的
 

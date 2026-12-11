@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,18 @@ def good_claim(**over) -> dict:
     return base
 
 
-class CliOutsideProject(unittest.TestCase):
+def other_claim(**over) -> dict:
+    """第二条能过闸的断言：与第一条引文不同（同一段引文不许撑两个结论）。"""
+    base = good_claim(text="Our ranking is computed this way",
+                      quote="Ranking quality is what we care about here.",
+                      locator="§4.1")
+    base.update(over)
+    return base
+
+
+class CliCase(unittest.TestCase):
+    """公共夹具：一份独立库 + 一个项目外的工作目录。"""
+
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="kb-cli-")
         self.db = os.path.join(self.dir, "kb.db")
@@ -50,6 +62,30 @@ class CliOutsideProject(unittest.TestCase):
         return subprocess.run(cmd, input=stdin, capture_output=True, text=True,
                               encoding="utf-8", cwd=self.elsewhere, env=env)
 
+    def add(self, claim=None) -> int:
+        res = self.run_kb("add", "-", stdin=json.dumps(claim or good_claim(), ensure_ascii=False))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout.strip().splitlines()[-1])["id"]
+
+    def write_skill(self, name: str, body: str) -> str:
+        """造一个技能文件：目录名就是 skill 名，内容里放 [据实:#id] 标记。"""
+        d = os.path.join(self.dir, "skills", name)
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "SKILL.md")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        return p
+
+    def sql(self, statement: str, params: tuple = ()) -> None:
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(statement, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+
+class CliOutsideProject(CliCase):
     def test_add_valid_claim_from_stdin(self):
         res = self.run_kb("add", "-", stdin=json.dumps(good_claim(), ensure_ascii=False))
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -63,8 +99,7 @@ class CliOutsideProject(unittest.TestCase):
         self.assertIn("ref_id", res.stderr, "错误原文要打到 stderr，不许吞")
 
     def test_get_reads_back(self):
-        added = self.run_kb("add", "-", stdin=json.dumps(good_claim(), ensure_ascii=False))
-        claim_id = json.loads(added.stdout.strip().splitlines()[-1])["id"]
+        claim_id = self.add()
         res = self.run_kb("get", str(claim_id))
         self.assertEqual(res.returncode, 0, res.stderr)
         row = json.loads(res.stdout.strip().splitlines()[-1])["claim"]
@@ -79,8 +114,7 @@ class CliOutsideProject(unittest.TestCase):
         self.assertIn("999", res.stderr)
 
     def test_verify_writes_trace_and_checker(self):
-        added = self.run_kb("add", "-", stdin=json.dumps(good_claim(), ensure_ascii=False))
-        claim_id = json.loads(added.stdout.strip().splitlines()[-1])["id"]
+        claim_id = self.add()
         res = self.run_kb("verify", str(claim_id), "--by", "鉴真")
         self.assertEqual(res.returncode, 0, res.stderr)
         row = json.loads(self.run_kb("get", str(claim_id)).stdout.strip().splitlines()[-1])["claim"]
@@ -91,13 +125,92 @@ class CliOutsideProject(unittest.TestCase):
         self.assertFalse(row["self_checked"])
 
     def test_verify_by_submitter_is_marked_self(self):
-        added = self.run_kb("add", "-", stdin=json.dumps(good_claim(), ensure_ascii=False))
-        claim_id = json.loads(added.stdout.strip().splitlines()[-1])["id"]
+        claim_id = self.add()
         res = self.run_kb("verify", str(claim_id), "--by", "琢玉")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("自核", res.stderr + res.stdout, "自核必须说出来，不许沉默")
         row = json.loads(self.run_kb("get", str(claim_id)).stdout.strip().splitlines()[-1])["claim"]
         self.assertTrue(row["self_checked"])
+
+
+class SkillRefs(CliCase):
+    """skill 与知识的绑定：反查、幂等、以及「知识变了 skill 要重审」。"""
+
+    def test_bind_then_refs_finds_only_that_skill(self):
+        a = self.add()
+        b = self.add(other_claim())
+        pa = self.write_skill("alpha", "第一处 [据实:#%d]\n" % a)
+        pb = self.write_skill("beta", "另一处 [据实:#%d]\n" % b)
+        self.assertEqual(self.run_kb("bind-skill", pa).returncode, 0)
+        self.assertEqual(self.run_kb("bind-skill", pb).returncode, 0)
+
+        res = self.run_kb("refs", str(a))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        names = [s["skill_name"] for s in payload["skills"]]
+        self.assertEqual(names, ["alpha"], "别的 skill 不该混进来")
+
+        res_b = json.loads(self.run_kb("refs", str(b)).stdout.strip().splitlines()[-1])
+        self.assertEqual([s["skill_name"] for s in res_b["skills"]], ["beta"])
+
+    def test_bind_twice_is_idempotent(self):
+        a = self.add()
+        p = self.write_skill("alpha", "[据实:#%d] 与 [据实:#%d]\n" % (a, a))
+        first = self.run_kb("bind-skill", p)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(json.loads(first.stdout.strip().splitlines()[-1])["added"], 1,
+                         "同一文件里重复写同一个 id 只登记一条")
+        second = self.run_kb("bind-skill", p)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout.strip().splitlines()[-1])["added"], 0)
+
+        refs = json.loads(self.run_kb("refs", str(a)).stdout.strip().splitlines()[-1])
+        self.assertEqual(len(refs["skills"]), 1, "重复执行不许让引用表长行")
+
+    def test_check_skill_ok_then_quote_changed_is_pending_review(self):
+        a = self.add()
+        self.assertEqual(self.run_kb("verify", str(a), "--by", "鉴真").returncode, 0)
+        p = self.write_skill("alpha", "[据实:#%d]\n" % a)
+        self.assertEqual(self.run_kb("bind-skill", p).returncode, 0)
+
+        ok = self.run_kb("check-skill", "alpha")
+        self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+        self.assertIn("正常", ok.stdout)
+
+        # 人为把引文改一个字：痕迹里钉的哈希就对不上了
+        self.sql("UPDATE claims SET quote = quote || 'x' WHERE id = ?", (a,))
+
+        bad = self.run_kb("check-skill", "alpha")
+        self.assertNotEqual(bad.returncode, 0, "引文被改过必须报非 0")
+        self.assertIn("待重审", bad.stdout + bad.stderr)
+        self.assertIn("哈希", bad.stdout + bad.stderr)
+
+    def test_refs_on_unreferenced_claim_says_so(self):
+        a = self.add()
+        res = self.run_kb("refs", str(a))
+        self.assertEqual(res.returncode, 0)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["skills"], [])
+        self.assertIn("没有 skill 引用它", res.stdout, "空结果要明说，不许返回一个空数组就走")
+
+    def test_bind_file_without_markers_is_loud(self):
+        self.add()
+        p = self.write_skill("empty", "# 这个技能没有引用任何知识\n")
+        res = self.run_kb("bind-skill", p)
+        self.assertNotEqual(res.returncode, 0, "什么都没登记必须说出来，不许静默成功")
+        self.assertIn("据实:#", res.stderr)
+
+    def test_check_skill_archived_is_pending_review(self):
+        a = self.add()
+        self.assertEqual(self.run_kb("verify", str(a), "--by", "鉴真").returncode, 0)
+        p = self.write_skill("alpha", "[据实:#%d]\n" % a)
+        self.assertEqual(self.run_kb("bind-skill", p).returncode, 0)
+        self.sql("UPDATE claims SET status = 'archived' WHERE id = ?", (a,))
+
+        res = self.run_kb("check-skill", "alpha")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("待重审", res.stdout + res.stderr)
+        self.assertIn("作废", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":
