@@ -102,7 +102,7 @@ def _cmd_refs(args) -> int:
 
 
 def _cmd_bind_skill(args) -> int:
-    """扫一个技能文件里的 [据实:#id] 并登记；重复执行幂等，没有标记要明说。"""
+    """把技能文件里的 [据实:#id] 同步进引用表：文件里有的留下、没有的删掉（幂等）。"""
     if not os.path.isfile(args.path):
         print(f"找不到这个文件：{args.path}", file=sys.stderr)
         return 1
@@ -110,16 +110,17 @@ def _cmd_bind_skill(args) -> int:
         text = fh.read()
     ids = store.parse_skill_refs(text)
     name = store.skill_name_from_path(args.path)
-    if not ids:
-        print(f"文件里没有任何 [据实:#id] 引用，什么都没登记：{args.path}", file=sys.stderr)
-        return 1
-    added, missing = store.bind_skill_refs(args.db, name, ids)
-    for cid in missing:
+    result = store.sync_skill_refs(args.db, name, ids)
+    for cid in result["missing"]:
         print(f"[据实:#{cid}] 指向的知识库里没有（id={cid}），这一条拒收", file=sys.stderr)
-    print(json.dumps({"ok": not missing, "skill": name, "added": added,
-                      "already": len(ids) - len(missing) - added, "claims": ids},
+    if not ids:
+        print(f"这个 skill 现在不引用任何知识（{name}）：表里原来的 {result['removed']} 条已清空",
+              file=sys.stderr)
+    print(json.dumps({"ok": not result["missing"], "skill": name,
+                      "added": result["added"], "removed": result["removed"],
+                      "kept": result["kept"], "claims": result["claims"]},
                      ensure_ascii=False))
-    return 1 if missing else 0
+    return 1 if result["missing"] else 0
 
 
 def _cmd_check_skill(args) -> int:

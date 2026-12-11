@@ -162,10 +162,55 @@ class SkillRefs(CliCase):
                          "同一文件里重复写同一个 id 只登记一条")
         second = self.run_kb("bind-skill", p)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(json.loads(second.stdout.strip().splitlines()[-1])["added"], 0)
+        again = json.loads(second.stdout.strip().splitlines()[-1])
+        self.assertEqual(again["added"], 0)
+        self.assertEqual(again["removed"], 0, "文件没变，表也不该变")
 
         refs = json.loads(self.run_kb("refs", str(a)).stdout.strip().splitlines()[-1])
         self.assertEqual(len(refs["skills"]), 1, "重复执行不许让引用表长行")
+
+    def test_bind_second_run_drops_the_removed_ref(self):
+        """文件里删掉一条引用，表里那行必须跟着消失——否则 check-skill 会报一条凭空多出来的引用。"""
+        a = self.add()
+        b = self.add(other_claim())
+        p = self.write_skill("alpha", "[据实:#%d] 与 [据实:#%d]\n" % (a, b))
+        self.assertEqual(self.run_kb("bind-skill", p).returncode, 0)
+        for cid in (a, b):
+            refs = json.loads(self.run_kb("refs", str(cid)).stdout.strip().splitlines()[-1])
+            self.assertEqual([s["skill_name"] for s in refs["skills"]], ["alpha"])
+
+        self.write_skill("alpha", "只留这一条 [据实:#%d]\n" % a)
+        res = self.run_kb("bind-skill", p)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["added"], 0)
+        self.assertEqual(payload["removed"], 1)
+
+        kept = json.loads(self.run_kb("refs", str(a)).stdout.strip().splitlines()[-1])
+        self.assertEqual([s["skill_name"] for s in kept["skills"]], ["alpha"])
+        gone = json.loads(self.run_kb("refs", str(b)).stdout.strip().splitlines()[-1])
+        self.assertEqual(gone["skills"], [])
+        self.assertIn("没有 skill 引用它", self.run_kb("refs", str(b)).stdout)
+
+    def test_bind_empty_file_clears_rows_and_says_so(self):
+        a = self.add()
+        p = self.write_skill("alpha", "[据实:#%d]\n" % a)
+        self.assertEqual(self.run_kb("bind-skill", p).returncode, 0)
+
+        self.write_skill("alpha", "# 这个技能现在不引用任何知识了\n")
+        res = self.run_kb("bind-skill", p)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["removed"], 1)
+        self.assertIn("不引用任何知识", res.stdout + res.stderr, "清空了要明说，别静默成功")
+
+        refs = json.loads(self.run_kb("refs", str(a)).stdout.strip().splitlines()[-1])
+        self.assertEqual(refs["skills"], [])
+
+    def test_bind_missing_file_is_still_an_error(self):
+        res = self.run_kb("bind-skill", os.path.join(self.dir, "nope.md"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("找不到", res.stderr)
 
     def test_check_skill_ok_then_quote_changed_is_pending_review(self):
         a = self.add()
@@ -192,13 +237,6 @@ class SkillRefs(CliCase):
         payload = json.loads(res.stdout.strip().splitlines()[-1])
         self.assertEqual(payload["skills"], [])
         self.assertIn("没有 skill 引用它", res.stdout, "空结果要明说，不许返回一个空数组就走")
-
-    def test_bind_file_without_markers_is_loud(self):
-        self.add()
-        p = self.write_skill("empty", "# 这个技能没有引用任何知识\n")
-        res = self.run_kb("bind-skill", p)
-        self.assertNotEqual(res.returncode, 0, "什么都没登记必须说出来，不许静默成功")
-        self.assertIn("据实:#", res.stderr)
 
     def test_check_skill_archived_is_pending_review(self):
         a = self.add()

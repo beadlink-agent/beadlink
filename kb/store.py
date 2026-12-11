@@ -173,29 +173,44 @@ def parse_skill_refs(text: str) -> list[int]:
     return ids
 
 
-def bind_skill_refs(path: str, skill_name: str, claim_ids: list[int]) -> tuple[int, list[int]]:
-    """登记引用，返回 (新登记条数, 库里不存在的那些 id)。
+def sync_skill_refs(path: str, skill_name: str, claim_ids: list[int]) -> dict:
+    """把表里这个 skill 的记录同步成文件「现在」写的样子：文件里有的留下，文件里没有的删掉。
 
-    幂等靠表上的 UNIQUE(skill_name, claim_id)：同一文件登记两次，第二次一条都不新增。
-    指向不存在知识的 id 不当成空登记，单独报回去让调用方处理——静默吞掉等于纵容写错 id。
+    为什么必须同步而不是只加不减：文件里删掉一条 `[据实:#id]` 之后，表里那一行还在，
+    `check-skill` 就会报一条**凭空多出来的引用**——那不是「待重审」，是脏数据，比漏报更误导。
+    幂等：文件不变时表也不变（多的不加、少的不删）。
+
+    返回 {added, removed, kept, claims, missing}：
+    - `missing` 是文件里写了、但库里不存在的 id（这些无法登记，由调用方报出去）；
+    - `claims` 是真正生效的 id，顺序按文件里出现的顺序。
     """
-    added, missing = 0, []
+    wanted: list[int] = []
+    for cid in claim_ids:
+        if int(cid) not in wanted:
+            wanted.append(int(cid))
+
     conn = connect(path)
     try:
-        for cid in claim_ids:
-            row = conn.execute("SELECT 1 FROM claims WHERE id = ?", (int(cid),)).fetchone()
-            if row is None:
-                missing.append(int(cid))
-                continue
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO skill_refs (skill_name, claim_id, registered_at) "
-                "VALUES (?, ?, ?)",
-                (skill_name, int(cid), datetime.datetime.now().isoformat(timespec="seconds")))
-            added += max(cur.rowcount, 0)
+        missing = [c for c in wanted
+                   if conn.execute("SELECT 1 FROM claims WHERE id = ?", (c,)).fetchone() is None]
+        valid = [c for c in wanted if c not in missing]
+        current = {int(r[0]) for r in conn.execute(
+            "SELECT claim_id FROM skill_refs WHERE skill_name = ?", (skill_name,)).fetchall()}
+        to_add = [c for c in valid if c not in current]
+        to_del = [c for c in current if c not in valid]
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        for cid in to_add:
+            conn.execute("INSERT OR IGNORE INTO skill_refs (skill_name, claim_id, registered_at) "
+                         "VALUES (?, ?, ?)", (skill_name, cid, now))
+        for cid in to_del:
+            conn.execute("DELETE FROM skill_refs WHERE skill_name = ? AND claim_id = ?",
+                         (skill_name, cid))
         conn.commit()
     finally:
         conn.close()
-    return added, missing
+    return {"added": len(to_add), "removed": len(to_del),
+            "kept": len([c for c in valid if c in current]),
+            "claims": valid, "missing": missing}
 
 
 def refs_of_claim(path: str, claim_id: int) -> list[dict]:
