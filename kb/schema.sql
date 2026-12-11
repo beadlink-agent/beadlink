@@ -1,0 +1,28 @@
+-- 据实（知识库）第一版表结构：只存「某篇文献说了什么」，每条必须能追回原文。
+-- 与存真 facts 的分工见 docs\knowledge-base-design-20261211.md 第二节。
+
+CREATE TABLE IF NOT EXISTS claims (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts            TEXT,                    -- 系统入库时间（与采集日期不同）
+  text          TEXT NOT NULL,           -- 一条断言的规范化表述，给人读与检索
+  kind          TEXT DEFAULT 'claim',    -- claim / definition / procedure / number
+  embedding     BLOB,                    -- 向量，第一版留空（今天不做检索）
+  source        TEXT DEFAULT 'cli',      -- 入库渠道：http / cli / import
+  status        TEXT DEFAULT 'active',   -- active / archived
+  importance    REAL DEFAULT 0.5,        -- 打分项，第一版固定 0.5
+
+  -- 五个必填：缺一样就不许写
+  ref_id        TEXT NOT NULL,           -- 文献标识：DOI / arXiv / 标准号 / 书名+版次 / 文档路径
+  locator       TEXT NOT NULL,           -- 定位：页码、§3.2、小节标题、URL 片段
+  quote         TEXT NOT NULL,           -- 原文逐字引用，40–400 字符
+  collected_at  TEXT NOT NULL,           -- 采集日期 YYYY-MM-DD
+  check_state   TEXT NOT NULL,           -- unchecked | cross_checked@日期#原文哈希 | two_sources@日期#原文哈希
+
+  -- 认「断言」不认「引文」：同一段原文若被拆成两个结论，就是拆错
+  claim_hash    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status);
+CREATE INDEX IF NOT EXISTS idx_claims_hash   ON claims(claim_hash);
+CREATE INDEX IF NOT EXISTS idx_claims_ref    ON claims(ref_id);
+CREATE INDEX IF NOT EXISTS idx_claims_quote  ON claims(quote);
