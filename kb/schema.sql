@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS claims (
   collected_at  TEXT NOT NULL,           -- 采集日期 YYYY-MM-DD
   check_state   TEXT NOT NULL,           -- unchecked | cross_checked@日期#原文哈希 | two_sources@日期#原文哈希
 
+  -- 谁提交、谁核对：第一版没有鉴权，挡不住自己给自己签「已核对」，
+  -- 所以目标只是「留痕能查」——两者相同时按「自核」记一条日志并标记，
+  -- 对外给出来源时要把自核标出来（store.is_self_checked()）。
+  submitted_by  TEXT NOT NULL,
+  checked_by    TEXT NOT NULL,
+
   -- 认「断言」不认「引文」：同一段原文若被拆成两个结论，就是拆错
   claim_hash    TEXT NOT NULL
 );

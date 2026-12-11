@@ -17,6 +17,8 @@ QUOTE_MAX = 400
 CHECK_STATES = ("unchecked", "cross_checked", "two_sources")
 _TRACE_RE = re.compile(r"^(cross_checked|two_sources)@(\d{4}-\d{2}-\d{2})#([0-9a-f]{16})$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# 切「实词」用：拉丁文与数字自成一个词，汉字连成一段（段内再切二元组）
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
 
 
 def normalize_text(text: str) -> str:
@@ -44,6 +46,32 @@ def check_state_trace(state: str, quote: str, date: str) -> str:
     return f"{state}@{date}#{quote_hash(quote)}"
 
 
+def content_tokens(sentence: str) -> set[str]:
+    """把一段文字切成「实词」集合，用来判两份文字讲的是不是同一件事。
+
+    切法只有两条：拉丁文与数字整词保留（长度 ≥2 才算），汉字切二元组（单字不算）。
+    为什么不给中文上分词：没有词典也能切，而且两个字已经足够分开「名次」和「名字」。
+    已知代价：英文引文 + 纯中文断言（术语也译了）会判成「没有共用实词」而拒收——
+    这是这条闸买来的代价，取舍写在 README「引文与断言必须共用实词」一节。
+    另一点：长度 ≥2 的虚词（of / in / the）也会算进去，所以这条闸比字面的「实词」松；
+    要更严就补停用词表，第一版先按小满给的口径（长度 ≥2）实现。
+    """
+    tokens: set[str] = set()
+    for run in _TOKEN_RE.findall(normalize_text(sentence)):
+        if run[0].isascii():          # 拉丁 / 数字：整词保留，单字母、单数字不算
+            if len(run) >= 2:
+                tokens.add(run)
+        elif len(run) >= 2:           # 汉字：切二元组，单字不成词
+            for i in range(len(run) - 1):
+                tokens.add(run[i:i + 2])
+    return tokens
+
+
+def shared_tokens(text: str, quote: str) -> set[str]:
+    """断言与引文共用的实词；为空就说明这段引文跟这条断言对不上。"""
+    return content_tokens(text) & content_tokens(quote)
+
+
 def validate_claim(payload: dict, conn=None) -> str | None:
     """返回错误人话，合法返回 None。字段名一律写进错误里，方便提审方自己改。"""
     p = payload or {}
@@ -61,11 +89,24 @@ def validate_claim(payload: dict, conn=None) -> str | None:
     if not str(p.get("text") or "").strip():
         return "claim 必须带断言：text 为空"
 
+    # 一之补：提交人、核对人都必填。第一版没有鉴权挡不住自己给自己签名，
+    # 但至少要能查出来这条是谁提交、谁核的，自核的还要单独标记。
+    for field, label in (("submitted_by", "提交人"), ("checked_by", "核对人")):
+        if not str(p.get(field) or "").strip():
+            return f"claim 必须写清{label}：{field} 为空"
+
     # 二、引文长度：超了直接拒收，不自动截断（截断会造出假引文）
     qlen = len(str(p["quote"]))
     if qlen > QUOTE_MAX:
         return (f"quote 太长：{qlen} 字符 > 上限 {QUOTE_MAX}，超出 {qlen - QUOTE_MAX} 字符；"
                 f"请自己决定拆哪一句，不要交给自动截断")
+
+    # 二之补：引文与断言至少共用一个实词。
+    # 不强求互相包含（断言是规范化表述，常常不是原文子串，会误杀合法录入），
+    # 但必须绑在一起，否则「随便贴一段真原文」就能给任何断言当出处。
+    if not shared_tokens(str(p["text"]), str(p["quote"])):
+        return ("quote 与 text 没有任何共用的实词：这段引文撑不起这条断言；"
+                "请换一段真正支持它的原文，或在断言里保留原文的术语写法")
 
     # 三、采集日期格式
     date = str(p["collected_at"]).strip()

@@ -1,4 +1,4 @@
-"""据实（知识库）第一批闸门测试：能写、能查、能拒收。
+"""据实（知识库）闸门测试：能写、能查、能拒收。
 
 先写、先红、再实现（小满 2026-12-11 的要求）。跑法：
     python -m unittest discover -s tests -v
@@ -23,14 +23,20 @@ def fresh_db():
 
 
 def good_claim(**over):
-    """一条齐字段的合法断言；用例里只覆盖要测的那个字段。"""
+    """一条齐字段的合法断言；用例里只覆盖要测的那个字段。
+
+    引文里带着 «RRF» 这个术语、断言里也带着——真实录入就是这个样子：
+    断言用中文写，但术语保留原文写法。共用实词那道闸就靠它。
+    """
     base = {
         "text": "RRF 用名次的倒数求和，不依赖分数尺度",
         "ref_id": "arXiv:2601.01234",
         "locator": "§3.2",
-        "quote": "Reciprocal Rank Fusion sums the reciprocal of each ranking position.",
+        "quote": "RRF (Reciprocal Rank Fusion) sums the reciprocal of each ranking position.",
         "collected_at": "2026-01-08",
         "check_state": "unchecked",
+        "submitted_by": "琢玉",
+        "checked_by": "鉴真",
     }
     base.update(over)
     return base
@@ -57,6 +63,30 @@ class QuoteTooLong(unittest.TestCase):
         self.assertIn("超出 12", msg, "要报出超出多少字符，提交方才知道拆哪里")
         self.assertIn("quote", msg)
         self.assertEqual(store.count_claims(path), before)
+
+
+class QuoteMustShareWordWithText(unittest.TestCase):
+    """引文与断言至少共用一个实词。
+
+    防的不是措辞差异（断言允许是规范化表述），防的是「随便贴一段真原文糊过去」：
+    撤掉「互相包含」之后，若不补这条，任何一段真原文都能给任何一条断言当出处。
+    """
+
+    def test_unrelated_quote_is_rejected(self):
+        store, path = fresh_db()
+        with self.assertRaises(ValueError) as ctx:
+            store.add_claim(path, good_claim(
+                text="名次的倒数求和更稳，不依赖分数尺度",
+                quote="The weather in the valley stayed cold all week."))
+        msg = str(ctx.exception)
+        self.assertIn("实词", msg)
+        self.assertEqual(store.count_claims(path), 0)
+
+    def test_shared_word_is_accepted(self):
+        store, path = fresh_db()
+        cid = store.add_claim(path, good_claim())  # 引文与断言都带 RRF
+        self.assertGreater(cid, 0)
+        self.assertEqual(store.count_claims(path), 1)
 
 
 class OneQuoteTwoConclusions(unittest.TestCase):
@@ -89,6 +119,40 @@ class CheckStateNeedsTrace(unittest.TestCase):
         trace = store.check_state_trace("cross_checked", "别的原文", "2026-12-11")
         with self.assertRaises(ValueError):
             store.add_claim(path, good_claim(check_state=trace))
+
+
+class SubmitterAndChecker(unittest.TestCase):
+    """第一版没有鉴权，挡不住有人给自己签「已核对」；能做的只有留痕 + 标记。"""
+
+    def test_missing_submitted_by_is_rejected(self):
+        store, path = fresh_db()
+        with self.assertRaises(ValueError) as ctx:
+            store.add_claim(path, good_claim(submitted_by=""))
+        self.assertIn("submitted_by", str(ctx.exception))
+        self.assertEqual(store.count_claims(path), 0)
+
+    def test_missing_checked_by_is_rejected(self):
+        store, path = fresh_db()
+        with self.assertRaises(ValueError) as ctx:
+            store.add_claim(path, good_claim(checked_by=""))
+        self.assertIn("checked_by", str(ctx.exception))
+        self.assertEqual(store.count_claims(path), 0)
+
+    def test_self_check_is_accepted_and_marked(self):
+        """提交人 = 核对人：允许写入（第一版只有一个 Bot 在灌数据），但必须留下可见标记。"""
+        store, path = fresh_db()
+        with self.assertLogs("kb.store", level="INFO") as logs:
+            cid = store.add_claim(path, good_claim(submitted_by="琢玉", checked_by="琢玉"))
+        row = store.get_claim(path, cid)
+        self.assertEqual(row["submitted_by"], "琢玉")
+        self.assertEqual(row["checked_by"], "琢玉")
+        self.assertTrue(store.is_self_checked(row))
+        self.assertTrue(any("自核" in line for line in logs.output), "自核必须留下可见标记")
+
+    def test_normal_check_is_not_marked_self(self):
+        store, path = fresh_db()
+        cid = store.add_claim(path, good_claim())
+        self.assertFalse(store.is_self_checked(store.get_claim(path, cid)))
 
 
 class HappyPath(unittest.TestCase):
