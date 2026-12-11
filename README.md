@@ -13,21 +13,30 @@
 | `kb/store.py` | 建库、写入、按 id 读回、计数。写入前先问 `validate.py` |
 | `kb/api.py` | 把校验结果翻成 HTTP 语义（201 / 400 / 404），自身不含任何规则 |
 | `kb/import_cli.py` | 导入口：读一个 JSON 文件，逐条写；一条不合格不影响其它条 |
+| `kb/cli.py` + `kb.py` | 命令行入口 `kb add / kb get / kb verify`，给别的 Bot 用，不必 import 这个包 |
 | `tests/test_gates.py` | 各条拒收 + 放行 + API 层不抛栈，共 14 个用例 |
+| `tests/test_cli.py` | 在项目目录外用命令行写、拒、读、核，共 6 个用例 |
 
 主流程只有一句：**任何写入 → `validate_claim()` 判 → 合格进库、不合格给人话原因**。
-三处入口（库层、HTTP 接口、导入脚本）走的都是同一个 `validate_claim()`，
+四处入口（库层、HTTP 接口、导入脚本、命令行）走的都是同一个 `validate_claim()`，
 因为 2026-12-09 出过一个事故：只在库层拦，异步入口绕过去，错数据悄悄进了库。
 
 ## 怎么跑
 
 ```powershell
 $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-& $py -m unittest discover -s tests -v          # 14 个用例
+& $py -m unittest discover -s tests -v          # 20 个用例
 & $py -m kb.import_cli claims.json              # 导一条或一批
+& $py kb.py add -                               # 命令行写一条（从 stdin 读 JSON）
+& $py kb.py get 3                               # 按 id 读回
+& $py kb.py verify 3 --by 鉴真                  # 核一条，写核对痕迹与核对人
 ```
 
-数据库文件路径由调用方给（`init_db(path)`），仓库里不放库文件。
+数据库文件默认放在项目根下的 `kb.db`（命令行用 `--db` 指定别处），与当前工作目录无关；仓库里不放库文件。
+
+**给别的 Bot 用**：在任何工作目录直接 `python <项目>\kb.py ...`，不用先 cd、不用装包、不用建表。
+成功把结果打成一行 JSON 到 stdout；失败一律退出码非 0，错误原文打到 stderr，不吞。
+`kb verify` 的核对人 `--by` 必填——谁核的这件事不许省。
 
 
 ## 拒收清单（判据写在测试里，不在文档里）
@@ -66,3 +75,9 @@ $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 - 两者相同时**允许写入但不许沉默**：写一条 `自核` 日志，`store.is_self_checked()` 返回真，
   对外给出来源时必须标出来，不能当成独立核对；
 - 规矩一条：**核对人不该是提交人**。
+
+## 并发写是串行的
+
+几个 Bot 同时写同一个 SQLite 文件会排队（SQLite 一把写锁），量大之后写入会互相等，
+不是并行。第一版量小，先这样；**量大之后要换入口**（一个写服务或按 Bot 分库），
+别以为现在是并行的。

@@ -24,6 +24,8 @@ from .validate import (  # noqa: F401 —— 供外部按 store.xxx 调用，测
 logger = logging.getLogger(__name__)
 
 SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "schema.sql")
+# 默认库文件放在项目根：与当前工作目录无关，别的 Bot 从任何目录调用都写进同一个库
+DEFAULT_DB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kb.db")
 FIELDS = ("text", "kind", "source", "importance", "ref_id", "locator", "quote",
           "collected_at", "check_state", "claim_hash", "submitted_by", "checked_by")
 
@@ -89,9 +91,40 @@ def get_claim(path: str, claim_id: int) -> dict | None:
     conn = connect(path)
     try:
         row = conn.execute("SELECT * FROM claims WHERE id = ?", (int(claim_id),)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        data = dict(row)
+        # 读回来的每一行都带上「是不是自核」：标记跟着行走，调用方没法忘了标
+        data["self_checked"] = is_self_checked(data)
+        return data
     finally:
         conn.close()
+
+
+def verify_claim(path: str, claim_id: int, by: str, state: str = "cross_checked",
+                 date: str | None = None) -> dict | None:
+    """核一条：写上带痕迹的 check_state 与核对人，返回更新后的整行；没有这条返回 None。
+
+    痕迹由 check_state_trace() 生成而不是让人手写：哈希一旦算成别的东西，
+    这条「已核对」就等于没核。核对人等于是提交人时不算错，但要留自核日志。
+    """
+    conn = connect(path)
+    try:
+        row = conn.execute("SELECT * FROM claims WHERE id = ?", (int(claim_id),)).fetchone()
+        if row is None:
+            return None
+        day = date or datetime.date.today().isoformat()
+        trace = check_state_trace(state, row["quote"], day)
+        conn.execute("UPDATE claims SET check_state = ?, checked_by = ? WHERE id = ?",
+                     (trace, str(by).strip(), int(claim_id)))
+        conn.commit()
+    finally:
+        conn.close()
+
+    updated = get_claim(path, claim_id)
+    if updated and updated["self_checked"]:
+        logger.info("自核：id=%s 提交人=核对人=%s（这条不能当独立核对用）", claim_id, by)
+    return updated
 
 
 def count_claims(path: str) -> int:

@@ -17,7 +17,8 @@ import sys
 
 from . import store
 
-DEFAULT_DB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kb.db")
+# 库文件默认位置只定义一处（store.DEFAULT_DB）：两个入口写进同一个库，别各写一份
+DEFAULT_DB = store.DEFAULT_DB
 
 
 def main(argv=None) -> int:
