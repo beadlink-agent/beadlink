@@ -133,6 +133,26 @@ class CliOutsideProject(CliCase):
         self.assertTrue(row["self_checked"])
 
 
+class EmbeddingHealth(CliCase):
+    """向量的健康计数：上检索之前必须能一眼查出「有几条 active 但没向量」。"""
+
+    def test_health_counts_active_rows_without_embedding(self):
+        self.add()
+        self.add(other_claim())
+        res = self.run_kb("health")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["active_total"], 2)
+        self.assertEqual(payload["active_without_embedding"], 2)
+
+    def test_health_does_not_count_archived_rows(self):
+        a = self.add()
+        self.sql("UPDATE claims SET status = 'archived' WHERE id = ?", (a,))
+        payload = json.loads(self.run_kb("health").stdout.strip().splitlines()[-1])
+        self.assertEqual(payload["active_total"], 0)
+        self.assertEqual(payload["active_without_embedding"], 0)
+
+
 class SkillRefs(CliCase):
     """skill 与知识的绑定：反查、幂等、以及「知识变了 skill 要重审」。"""
 

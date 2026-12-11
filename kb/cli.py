@@ -88,6 +88,17 @@ def _cmd_verify(args) -> int:
     return 0
 
 
+def _cmd_health(args) -> int:
+    """向量健康计数：active 几条、其中几条没有向量。上检索之前这个数必须是 0。"""
+    counts = store.embedding_health(args.db)
+    payload = {"ok": True, "db": os.path.abspath(args.db), **counts}
+    if counts["active_without_embedding"]:
+        payload["warning"] = ("这些条目还没有向量：能写得进、词法查得到，但向量检索永远查不到；"
+                             "上检索之前必须先补向量")
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
 def _cmd_refs(args) -> int:
     """反查：这条知识被哪些 skill 引用。查不到就明说，不返回一个空数组了事。"""
     if store.get_claim(args.db, args.claim_id) is None:
@@ -171,6 +182,9 @@ def main(argv=None) -> int:
     p_bind.add_argument("path", help="技能文件路径，如 skills\\foo\\SKILL.md")
     _with_db(p_bind)
 
+    p_health = sub.add_parser("health", help="向量健康计数：active 几条、几条还没有向量")
+    _with_db(p_health)
+
     p_chk = sub.add_parser("check-skill", help="逐条检查这个 skill 引用的知识现在还能不能用")
     p_chk.add_argument("skill_name", help="技能名（skills\\<名字>\\SKILL.md 的目录名）")
     _with_db(p_chk)
@@ -182,6 +196,8 @@ def main(argv=None) -> int:
         return _cmd_add(args)
     if args.cmd == "get":
         return _cmd_get(args)
+    if args.cmd == "health":
+        return _cmd_health(args)
     if args.cmd == "refs":
         return _cmd_refs(args)
     if args.cmd == "bind-skill":

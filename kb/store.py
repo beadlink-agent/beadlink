@@ -140,6 +140,27 @@ def count_claims(path: str) -> int:
         conn.close()
 
 
+def embedding_health(path: str) -> dict:
+    """向量健康计数：active 的有几条、其中几条压根没有向量。
+
+    为什么现在就要有这条：第一版不做检索，embedding 全是 NULL，看着无害。
+    但存真 2026-12-09 踩过——空向量的条目写得进库、词法查得到、向量查不到，
+    真名次掉到 27/1129。上检索之前必须先补向量，而「补没补完」得有个数能查。
+
+    为什么只数 active：作废的条目不参与检索，没向量也不该算进缺口。
+    """
+    conn = connect(path)
+    try:
+        total = int(conn.execute(
+            "SELECT COUNT(*) FROM claims WHERE status = 'active'").fetchone()[0])
+        missing = int(conn.execute(
+            "SELECT COUNT(*) FROM claims WHERE status = 'active' "
+            "AND (embedding IS NULL OR length(embedding) = 0)").fetchone()[0])
+    finally:
+        conn.close()
+    return {"active_total": total, "active_without_embedding": missing}
+
+
 def table_info(path: str) -> list[dict]:
     """PRAGMA table_info(claims)：交付时要贴原文的那个。"""
     conn = connect(path)

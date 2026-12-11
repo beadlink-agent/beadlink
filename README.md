@@ -34,7 +34,7 @@
 | `kb/import_cli.py` | 导入口：读一个 JSON 文件，逐条写；一条不合格不影响其它条 |
 | `kb/cli.py` + `kb.py` | 命令行入口 `kb add / get / verify / refs / bind-skill / check-skill`，给别的 Bot 用，不必 import 这个包 |
 | `tests/test_gates.py` | 各条拒收 + 放行 + API 层不抛栈，共 16 个用例 |
-| `tests/test_cli.py` | 在项目目录外用命令行写、拒、读、核，以及 skill 引用绑定，共 12 个用例 |
+| `tests/test_cli.py` | 在项目目录外用命令行写、拒、读、核、skill 引用绑定、向量健康计数，共 14 个用例 |
 
 主流程只有一句：**任何写入 → `validate_claim()` 判 → 合格进库、不合格给人话原因**。
 四处入口（库层、HTTP 接口、导入脚本、命令行）走的都是同一个 `validate_claim()`，
@@ -44,7 +44,7 @@
 
 ```powershell
 $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
-& $py -m unittest discover -s tests -v          # 30 个用例（只碰临时库）
+& $py -m unittest discover -s tests -v          # 32 个用例（只碰临时库）
 & $py -m kb.import_cli claims.json              # 导一条或一批
 & $py kb.py add -                               # 命令行写一条（从 stdin 读 JSON）
 & $py kb.py get 3                               # 按 id 读回
@@ -52,6 +52,7 @@ $py = "C:\Users\xiaoa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 & $py kb.py refs 3                              # 反查：这条知识被哪些 skill 引用
 & $py kb.py bind-skill skills\foo\SKILL.md     # 扫文件里的 [据实:#3] 并登记（幂等）
 & $py kb.py check-skill foo                     # 逐条查它引用的知识还能不能当依据
+& $py kb.py health                              # 向量健康计数：几条 active 还没向量
 ```
 
 数据库文件默认放在项目根下的 `kb.db`（命令行用 `--db` 指定别处），与当前工作目录无关；仓库里不放库文件。
@@ -141,6 +142,28 @@ skill 名从路径取：`skills\<名字>\SKILL.md` 用目录名，其它文件�
 
 `check_state` 是 `unchecked` 的条目没有痕迹可比，判「正常（未核对：没有核对痕迹可比）」，
 不算不正常但必须写明，不能假装核过。
+
+## 上检索之前必须先补向量（空向量是个会埋很久的坑）
+
+第一版不做检索，`embedding` 全是 NULL——现在无害，但**上检索之前必须先补向量**，否则会重演存真
+2026-12-09 那个坑：空向量的条目写得进库、词法查得到、向量查不到，结果一条真事实在 1129 条里排到第 27 名，
+平时看不出来，等发现时已经攒了一批。
+
+所以表上先留一个健康计数入口，随时能查出「有几条 active 但没向量」：
+
+```powershell
+& $py kb.py health        # 打一行 JSON：active_total / active_without_embedding
+```
+
+等价的 SQL（任何 sqlite 客户端都能跑）：
+
+```sql
+SELECT COUNT(*) FROM claims
+ WHERE status = 'active' AND (embedding IS NULL OR length(embedding) = 0);
+```
+
+**判据：上检索那天，这个数必须是 0。** 不是 0 就先补向量再谈检索——补的办法是把每条 `text`
+算成向量写回 `embedding`，不是拿空向量当「还没算」糊过去。
 
 ## 并发写是串行的
 
