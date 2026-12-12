@@ -72,6 +72,7 @@
   <a href="#write" class="l2">— 写入四站</a>
   <a href="#lianzhen" class="l2">— 炼真（想法）</a>
   <a href="#jushi" class="l2">— 据实（知识）</a>
+  <a href="#eval" class="l2">— 质量闸门（25 题）</a>
   <a href="#tools" class="l2">工具层</a>
   <a href="#orch" class="l2">编排层</a>
   <a href="#builtin" class="l2">内置功能与边界</a>
@@ -116,7 +117,7 @@
 
 <table>
   <tr><th>一级</th><th>二级</th><th>它管什么</th><th>状态</th><th>证据</th></tr>
-  <tr><td rowspan="3"><b>珠联</b></td><td>记忆层</td><td>记得住：把说过的事存下来、按需要取出来。是<b>一个层</b>，下辖五个库（存真、联想边、炼真、据实、六个 Bot 库）</td><td><span class="tag t-run">跑着</span></td><td>在用代码合计 11088 行 Python（存真 9531 + 据实 1267 + 炼真 290）；存真服务 8890 探活通；1308 条事实</td></tr>
+  <tr><td rowspan="3"><b>珠联</b></td><td>记忆层</td><td>记得住：把说过的事存下来、按需要取出来。是<b>一个层</b>，下辖五个库（存真、联想边、炼真、据实、六个 Bot 库）</td><td><span class="tag t-run">跑着</span></td><td>在用代码合计 11088 行 Python（存真 9531 + 据实 1267 + 炼真 290）；存真服务 8890 探活通；1126 条活跃事实；25 题质量闸门全过</td></tr>
   <tr><td>工具层</td><td>能做事：读写文件、跑命令，且按风险分级审批</td><td><span class="tag t-doc">只有方案</span></td><td>企划书写「工具层 在做，第一批只接只读」；参赛说明写「一条都还没接」</td></tr>
   <tr><td>编排层</td><td>把一串事连起来：多步、有阶段、能验收</td><td><span class="tag t-miss">未开始</span></td><td>参赛说明写「未开始」</td></tr>
   <tr><td><b>璧合</b></td><td>客户端</td><td>人和 AI 共用的编辑器：看文件、改文件、看改动</td><td><span class="tag t-run">跑着</span></td><td><b>11897 行 Rust</b>（三个文件）＋130 行 Python；你在天天用、天天报 bug</td></tr>
@@ -149,7 +150,7 @@
     <td><b>存真主库</b><br><span class="path">neurons\data\memory.db</span></td>
     <td>长期的「我们怎么回事」：人的画像、一条条原子事实、原始对话、事实之间的结构边</td>
     <td>靠人写（自动抽取接上了，但没接进日常使用）</td>
-    <td>事实 1308 条、对话 420 段、边 5628 条</td>
+    <td>事实 1126 条活跃（另 184 条已作废）、对话 420 段、边 5628 条</td>
     <td><span class="tag t-run">跑着</span></td>
   </tr>
   <tr>
@@ -499,6 +500,36 @@
 <div class="warn"><b>没验</b>：代码里保留了「抽不出来降级到本地小模型」这条兜底，而本地 Ollama 已经卸载。这条兜底现在还能不能跑，没查过。</div>
 </section>
 
+<h3 id="eval">质量闸门：25 道题量它准不准 <span class="path">memory\存真\eval\</span></h3>
+<p><span class="tag t-run">跑着</span> 存真能跑、有数据，但「准不准」一直靠人问几句——问法一变结论就变，等于没有判据。<b>这套题就是给它立一把尺子。</b>题库在 <span class="path">questions.json</span>，跑分脚本 <span class="path">run-eval.py</span>，每次结果落 <span class="path">reports\</span>。</p>
+
+<h4>四类题考四件不同的事，不能混成总分</h4>
+<table>
+  <tr><th>类</th><th>多少题</th><th>考什么</th><th>这一类挂了说明</th></tr>
+  <tr><td>精确事实</td><td>6</td><td>原词对得上就算过：库里有、问得到</td><td>检索断了</td></tr>
+  <tr><td>同义改写</td><td>6</td><td>换个说法还找得到</td><td>向量没在干活，靠字面撞</td></tr>
+  <tr><td>多跳</td><td>6</td><td>答案要两条事实拼起来</td><td>单条能找，凑不成串</td></tr>
+  <tr><td>该说不知道</td><td>7</td><td>库里没有的，材料必须是「沾边但不回答」</td><td>召回在拿不相干的东西充数——<b>比找不到更坏</b></td></tr>
+</table>
+
+<h4>为什么判断这一步要交给另一个模型</h4>
+<p>检索归存真，<b>判断归 Claude</b>，两半分开。Claude 只看「问题 + 召回来的材料」，<b>看不到库里的正确答案，也不知道出题人期望什么</b>。它判的是「这些材料够不够回答问题」，不是「答得对不对」——这个判断它有资格做，超出材料的事它管不着。</p>
+<p class="muted">混在一起就分不清是「没找到」还是「找到了没用上」。这个区别决定了接下来该改检索还是改拼装。</p>
+
+<h4>三道闸，每道都是踩出来的</h4>
+<ul>
+  <li><b>题目必须锚定库里真有的东西。</b>自己编题、答案不在库里，测出来的是噪声，不是记忆层。</li>
+  <li><b>裁判必须通读全部材料，材料互相矛盾就判不足。</b>第一版没写这条，它看到第一条能答就收工，把一道真矛盾的题判成「足够」，跑出过假的满分。</li>
+  <li><b>每题判三次取多数。</b>实测裁判会抖：同一批材料、同一个模型、同样的提示词，有一次判「不足」、下一次判「足够」（理由是它自己从「必须走接口」推了一步「不能绕过服务」）。单次判决不能当基线。报告里 `disputed` 字段记下哪几题出现过分歧。</li>
+</ul>
+
+<div class="note">
+<b>当前基线：25/25（判三次取多数，零分歧）。</b>清库前的 23/25 挂在声音定稿那件事上——库里五条记录给出两个相反的答案（一批说 `female-shaonv`，一条说已改成 voice_design 捏的 A 版），时间新的没标取代旧的。清完之后两题都回到通过。
+</div>
+
+<div class="warn"><b>边界题</b>：第 13 题问「为什么不能直接往数据库里插」，答案在库里（直连 SQLite 没有向量会导致召不回来），但召回十条里带不出这一条，裁判只能从「必须走接口做向量化」推一步。这道题严格判定下会挂、多数票下会过。<b>谁以后看到它挂了，先别当成回归。</b></div>
+</section>
+
 <section id="tools">
 <h2>工具层<span class="lvl">方案已经很细，一行代码没有</span></h2>
 <p><span class="tag t-doc">只有方案</span> 出处：<span class="path">docs\harness-交互式coding-agent.md</span>、<span class="path">珠联-企划书.md</span></p>
@@ -782,7 +813,8 @@ AI 在命令行里改文件<br>
 <h2>跨层 · 数据在哪</h2>
 <table>
   <tr><th>东西</th><th>路径</th><th>里面有什么</th><th>状态</th></tr>
-  <tr><td>存真主库</td><td class="path">memory\存真\neurons\data\memory.db</td><td>画像 1 条、事实 1308 条、原始对话 420 段、结构边 5628 条</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>存真主库</td><td class="path">memory\存真\neurons\data\memory.db</td><td>画像 1 条、事实 1126 条活跃（另 184 条已作废）、原始对话 420 段、结构边 5628 条</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>质量闸门</td><td class="path">memory\存真\eval\</td><td>25 道题（四类）、跑分脚本、每轮报告</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>联想边</td><td class="path">memory\存真\state\assoc.db</td><td>共召次数 8049 条、经验边 1188 条</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>服务</td><td>本机 8890 端口</td><td>上面那套的 HTTP 接口</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>璧合客户端</td><td class="path">projects\products\bihe-desktop\src\main.rs</td><td>界面、编辑、文件树、会话保存</td><td><span class="tag t-run">跑着</span></td></tr>
