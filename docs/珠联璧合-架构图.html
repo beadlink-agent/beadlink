@@ -800,7 +800,7 @@ AI 在命令行里改文件<br>
   <tr><td>召回接入（记忆层）</td><td>DS Bot 调的记忆工具走另一条路，不是这套三层</td><td>这套再准，日常也用不上</td><td><span class="tag t-miss">没做</span></td></tr>
   <tr><td>工具层</td><td>只有方案，一个工具没接</td><td>珠联只能记，不能做</td><td><span class="tag t-doc">只有方案</span></td></tr>
   <tr><td>编排层</td><td>未开始</td><td>串不起多步的活</td><td><span class="tag t-miss">未开始</span></td></tr>
-  <tr><td><b>本地模型兜底失效，向量那处已有解</b></td><td>有三处都靠本地 Ollama：算向量、抽取抽不出时的兜底、画像的第三档保底。而 Ollama 已卸载。<b>2026-12-12 实测：ModelGo 的 qwen3.7-text-embedding 返回 1024 维，跟库里的维度一模一样</b></td><td>向量这条路通了，<b>但代码还在调 Ollama，没改</b>；抽取兜底与画像第三档仍无解</td><td><span class="tag t-doc">有解，未改代码</span></td></tr>
+  <tr><td><b>本地模型兜底：向量已换云端，另两处仍无解</b></td><td>原来三处都靠本地 Ollama：算向量、抽取兜底、画像第三档，而 Ollama 已卸载。<b>2026-12-12 向量已解决</b>：改用 ModelGo 的 qwen3.7-text-embedding（1024 维、支持 dimensions），并把库里 1129 条事实＋420 段对话整库重算</td><td>向量这条路通了且有实测；<b>抽取兜底与画像第三档仍无解</b></td><td><span class="tag t-run">已恢复</span></td></tr>
   <tr><td>共现边没参与打分</td><td>每次检索都记「哪几条一起被挑中」，但这份统计没有任何一处读它</td><td>用出来的关系白攒了；不过这是有意的，等基线造出来再让它参与</td><td><span class="tag t-doc">按设计</span></td></tr>
   <tr><td>弃答</td><td>只有「分数低于 0.12 就停」，没有「该说不知道」的判定</td><td>问库里没有的东西，它会拿沾边的凑</td><td><span class="tag t-miss">没做</span></td></tr>
 </table>
