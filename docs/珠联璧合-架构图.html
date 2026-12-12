@@ -406,7 +406,77 @@
   <tr><td>底部面板</td><td>AI 对话、终端之类，几块互斥切换</td></tr>
   <tr><td>状态栏</td><td>分支、改动条数、编码换行符等</td></tr>
 </table>
-<div class="warn"><b>没验</b>：以上是按界面部位列的，<b>我没逐个核对代码里的模块划分</b>。璧合没有分层架构，代码级别怎么分块、哪块多大，这一版没读透——所以这张表是「看得见什么」，不是「代码怎么组织」。</div>
+<div class="note">
+<b>看代码才看得出来的一件事</b>：璧合不是按层搭的，是按「一个应用状态 + 一堆功能函数」搭的。一万一千行里，有一个约 3300 行的 <code>impl App</code>（应用状态的所有方法）和一个约 1400 行的界面主循环，其余全是各自干一件事的小函数。
+</div>
+
+<h3>内部怎么组织（按职责分块）</h3>
+<table>
+  <tr><th>块</th><th>关键代码</th><th>它管什么、依据什么判断</th></tr>
+  <tr>
+    <td><b>外壳与启动</b></td>
+    <td class="path">main() :1029</td>
+    <td>开窗口、单实例守卫（<code>already_running</code> :1000）。同一时刻只能有一个璧合，连点三次不会开三个。</td>
+  </tr>
+  <tr>
+    <td rowspan="2"><b>应用状态</b></td>
+    <td class="path">struct App :1796</td>
+    <td>一个结构体装下所有状态：打开的标签、当前文件、文件树、面板、对话框、AI 状态、git 信息。<b>整个应用只有这一份状态</b>——这是它不乱跳的前提。</td>
+  </tr>
+  <tr>
+    <td class="path">impl eframe::App :5894</td>
+    <td>界面主循环：每帧重画一次。所有绘制都从这里进，往下调各块。</td>
+  </tr>
+  <tr>
+    <td><b>文件树</b></td>
+    <td class="path">build_tree_rows :2397<br>tree_menu :2297<br>walk_dir* :5142</td>
+    <td>扫目录 → 拼出要显示的行 → 每行记着自己的路径。<b>点一下做什么由 <code>row_click_action</code> 决定</b>，现在改成「单击就打开」（以前要双击，识别率太低）。右键菜单里是新建文件/文件夹、重命名、删除。</td>
+  </tr>
+  <tr>
+    <td><b>编辑器</b></td>
+    <td class="path">Doc :1596<br>toggle_comments :2968<br>line_op_* :3091<br>goto_target :3189</td>
+    <td>文档状态、行操作（复制行/删行/移行）、注释切换、跳转到行。行号栏宽度<b>按总行数位数算</b>（<code>gutter_width_for</code> :2474），所以一万行会自动变成五位。</td>
+  </tr>
+  <tr>
+    <td><b>顶栏</b></td>
+    <td class="path">TopSlot :657<br>fit_top_slots :782</td>
+    <td>有哪些按钮是枚举定死的；<b>露几个由剩余宽度算</b>——<code>fit_top_slots(预算宽度, 运行宽, AI 宽)</code> 返回这一帧该显示哪些，放不下的整批进「更多」。这是修「挤错位」的地方。</td>
+  </tr>
+  <tr>
+    <td><b>编码与换行</b></td>
+    <td class="path">decode_bytes :1544<br>encode_text :1577</td>
+    <td>读文件时自动认编码（含 GBK）和换行符，写回时照原样写回。所以改一个 GBK 的老文件不会把整个文件变成乱码。</td>
+  </tr>
+  <tr>
+    <td><b>命令与风险分级</b></td>
+    <td class="path">classify_cmd :5597<br>Risk :5589</td>
+    <td>把命令分成风险档（只读／要谨慎／危险），不同档的提示和处理不一样。<b>这是「AI 能做事但不乱做事」的第一个落点</b>——虽然只做到提示，还没做到拦。</td>
+  </tr>
+  <tr>
+    <td><b>检查与报错</b></td>
+    <td class="path">run_check :5637<br>parse_diagnostics :1325</td>
+    <td>跑项目自己的检查（cargo 之类），把输出解析成「第几行第几列、什么错」，点一下能跳到出错那行。</td>
+  </tr>
+  <tr>
+    <td><b>AI 协作</b></td>
+    <td class="path">AiTask :1983<br>parse_proposals :5281<br>record_ai_lines :1668</td>
+    <td>让模型回一段带改动的建议 → 解析成一条条可单独采纳的提案 → 采纳后<b>记下这些行是 AI 写的</b>（provenance）。为什么要记：人和 AI 共用一个文件时，得能分清哪些是对方改的。</td>
+  </tr>
+  <tr>
+    <td><b>草稿与会话</b></td>
+    <td class="path">write_draft :2848<br>load_drafts :2860<br>secret.rs</td>
+    <td>没保存的内容定期存草稿，崩了能捞回来；窗口大小、上次打开的文件存在本地配置里。</td>
+  </tr>
+  <tr>
+    <td><b>性能与诊断</b></td>
+    <td class="path">CountingAlloc :344<br>perf_editor_frame :2554<br>*_log :2673-2827</td>
+    <td>统计每帧内存分配、缓存文本排版结果；另有一套诊断日志（文件树、按键、滚动、浮层），每类都有默认落盘路径，不靠环境变量开关。</td>
+  </tr>
+</table>
+
+<div class="note">
+<b>这块最值得记的一条取舍</b>：所有状态只存在一个 <code>App</code> 里，界面每帧从它重画。之前出过的「两行同时显示选中蓝」，根子就是有一处没认这份状态、自己去读了一份落后的副本。<b>一份状态、一处真相</b>——这条比任何界面技巧都重要。
+</div>
 
 <h3 id="bihe-gap">它的缺口</h3>
 <p>缺口不按层看，按「用起来卡在哪」看。最近连着修的几处都在同一条线上：<b>找文件和打开文件</b>。</p>
