@@ -11,6 +11,7 @@
 //! - 密钥只在内存里以明文存在，落盘一律是 DPAPI 密文；任何界面文案都不回显密钥。
 
 mod ai;
+mod outline;
 mod secret;
 
 use eframe::egui;
@@ -456,6 +457,109 @@ fn widen_hit(ui: &mut egui::Ui, resp: egui::Response, tag: &str) -> egui::Respon
 fn widen_hit_vertical(ui: &mut egui::Ui, resp: &egui::Response, extra: f32, tag: &str) -> egui::Response {
     let rect = resp.rect.expand2(egui::vec2(0.0, extra));
     ui.interact(rect, resp.id.with(tag), egui::Sense::click())
+}
+
+/// 大纲与项目地图共用的小三角折叠箭头。
+/// 不用 ▸/▾ 字形：和文件树同一个原因——这两个字符在部分字体里缺字会画成方块。
+fn sym_fold_button(ui: &mut egui::Ui, open: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), egui::Sense::click());
+    let c = rect.center();
+    let r = 4.0;
+    let pts = if open {
+        vec![
+            egui::pos2(c.x - r, c.y - r * 0.6),
+            egui::pos2(c.x + r, c.y - r * 0.6),
+            egui::pos2(c.x, c.y + r * 0.8),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - r * 0.6, c.y - r),
+            egui::pos2(c.x + r * 0.8, c.y),
+            egui::pos2(c.x - r * 0.6, c.y + r),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, ui.visuals().weak_text_color(), egui::Stroke::NONE));
+    resp.clicked()
+}
+
+/// 大纲与项目地图共用的符号行：缩进 → 折叠箭头 → 类型徽标 → 名字 → 行号。
+/// `fold` 是折叠键集合（键是「前缀 + 下标」的路径，不按行号——文本一改行号就错位）；
+/// `cur_key` 是光标所在符号的键（只在大纲里传；地图恒为 None）。
+/// 筛选时全部展开：筛到的方法不许藏在收起的父节点下面。
+/// 返回被点中的行号（1 起）。
+fn sym_tree_ui(
+    ui: &mut egui::Ui,
+    syms: &[outline::Sym],
+    prefix: &str,
+    depth: usize,
+    needle: &str,
+    fold: &mut std::collections::HashSet<String>,
+    cur_key: Option<&str>,
+) -> Option<usize> {
+    let mut picked = None;
+    for (i, s) in syms.iter().enumerate() {
+        if !needle.is_empty() && !outline::sym_visible(s, needle) {
+            continue;
+        }
+        let key = format!("{prefix}{i}");
+        let has_kids = !s.children.is_empty();
+        let open = if !needle.is_empty() {
+            true
+        } else {
+            !fold.contains(&key)
+        };
+        let weak = ui.visuals().weak_text_color();
+        ui.horizontal(|ui| {
+            ui.add_space(4.0 + depth as f32 * 13.0);
+            if has_kids {
+                if sym_fold_button(ui, open) && needle.is_empty() {
+                    if fold.contains(&key) {
+                        fold.remove(&key);
+                    } else {
+                        fold.insert(key.clone());
+                    }
+                }
+            } else {
+                ui.add_space(14.0);
+            }
+            ui.add_sized(
+                [18.0, 20.0],
+                egui::Label::new(egui::RichText::new(s.kind.badge()).size(12.0).color(weak)),
+            )
+            .on_hover_text(s.kind.label());
+            let is_cur = cur_key == Some(key.as_str());
+            let text = if is_cur {
+                egui::RichText::new(&s.name).size(13.0).strong()
+            } else {
+                egui::RichText::new(&s.name).size(13.0)
+            };
+            let resp = ui
+                .selectable_label(is_cur, text)
+                .on_hover_text(s.kind.label());
+            ui.label(egui::RichText::new(s.line.to_string()).size(12.0).color(weak));
+            if resp.clicked() {
+                picked = Some(s.line);
+            }
+        });
+        if has_kids && open {
+            if let Some(line) =
+                sym_tree_ui(ui, &s.children, &format!("{key}."), depth + 1, needle, fold, cur_key)
+            {
+                picked.get_or_insert(line);
+            }
+        }
+    }
+    picked
+}
+
+/// 项目地图里一个文件命中筛选吗：文件名命中，或它下面有命中的符号。
+fn map_file_matches(f: &MapFile, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let name = f.path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    name.contains(needle) || f.syms.iter().any(|s| outline::sym_visible(s, needle))
 }
 
 /// 顶栏里那些低频操作：宽的时候平铺成图标，窄的时候收进「更多」菜单，
@@ -1739,17 +1843,17 @@ struct SearchState {
     info: String,
 }
 
-struct MapEntry {
+/// 项目地图里的一个文件：路径 + 它的符号树（与当前文件大纲同一套解析）。
+struct MapFile {
     path: PathBuf,
-    line: usize,
-    name: String,
+    syms: Vec<outline::Sym>,
 }
 
 /// 项目地图的状态。与「当前文件大纲」共用同一套识别口径，但范围是全项目，
 /// 所以界面上必须分开写，两个数字口径不同。
 #[derive(Default)]
 struct MapState {
-    entries: Vec<MapEntry>,
+    files: Vec<MapFile>,
     info: String,
 }
 
@@ -1949,6 +2053,18 @@ struct App {
     wrap_code: bool,
     /// 折叠起来的目录（点一下目录行就收起/展开）
     collapsed_dirs: std::collections::HashSet<PathBuf>,
+    /// 当前文件大纲：顶部筛选框 + 折叠的符号（键是符号路径如 `0.2`，不按行号——
+    /// 行号一改折叠就错位）。
+    outline_filter: String,
+    outline_fold: std::collections::HashSet<String>,
+    /// 大纲缓存：(路径, 文本指纹, 符号树, 来源)。文本没变就不重新解析。
+    outline_cache: Option<(PathBuf, u64, Vec<outline::Sym>, outline::SymSource)>,
+    /// 项目地图：筛选框 + 折叠的目录/文件/符号。
+    map_filter: String,
+    map_fold: std::collections::HashSet<String>,
+    map_dir_fold: std::collections::HashSet<PathBuf>,
+    /// 点了符号以后要跳的行（1 起）。等编辑器这一帧画完、拿到新标签的编辑器 id 再跳。
+    pending_jump: Option<usize>,
     /// 大文件打开时要先让窗口出来：这一帧只画骨架，排版留给下一帧
     defer_paint: bool,
     /// 「新建文件夹」的落点：右键点的那一层，或者当前选中的目录
@@ -3709,6 +3825,13 @@ impl App {
             cmds,
             wrap_code: false,
             collapsed_dirs: std::collections::HashSet::new(),
+            outline_filter: String::new(),
+            outline_fold: std::collections::HashSet::new(),
+            outline_cache: None,
+            map_filter: String::new(),
+            map_fold: std::collections::HashSet::new(),
+            map_dir_fold: std::collections::HashSet::new(),
+            pending_jump: None,
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             defer_paint: false,
             dir_menu_target: None,
@@ -3885,8 +4008,8 @@ impl App {
             app.show_git();
         }
         if std::env::var("BIHE_MAP_DEMO").is_ok() {
-            let (entries, info) = build_map(&app.files);
-            app.map = MapState { entries, info };
+            let (files, info) = build_map(&app.files);
+            app.map = MapState { files, info };
             app.right = Some(RightView::Map);
         }
         match open_file {
@@ -5057,9 +5180,44 @@ impl App {
         self.status = "命令执行完毕".into();
     }
 
-    fn outline_lines(&self) -> Vec<(usize, String)> {
-        let Some(d) = self.tabs.get(self.active) else { return Vec::new() };
-        outline_of(&d.path, &d.text)
+    /// 当前文件的符号树（带缓存：文本没变就不重新解析——大文件每帧重算会卡）。
+    fn outline_symbols(&mut self) -> (Vec<outline::Sym>, outline::SymSource) {
+        let Some(d) = self.tabs.get(self.active) else {
+            return (Vec::new(), outline::SymSource::Tree);
+        };
+        // 文本指纹（FNV-1a）：比「指向同一个 String」可靠——原地改内容地址不变。
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in d.text.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        if let Some((p, ph, syms, src)) = &self.outline_cache {
+            if p == &d.path && *ph == h {
+                return (syms.clone(), *src);
+            }
+        }
+        let (syms, src) = outline::parse_symbols(&d.path, &d.text);
+        self.outline_cache = Some((d.path.clone(), h, syms.clone(), src));
+        (syms, src)
+    }
+
+    /// 光标在第几行（1 起）。拿不到（还没点过编辑器）就返回 None。
+    fn cursor_line_of(&self, ctx: &egui::Context) -> Option<usize> {
+        let id = self.editor_id?;
+        let st = egui::text_edit::TextEditState::load(ctx, id)?;
+        let range = st.cursor.char_range()?;
+        let idx = range.primary.index;
+        let d = self.tabs.get(self.active)?;
+        let mut line = 1usize;
+        for (n, ch) in d.text.chars().enumerate() {
+            if n >= idx {
+                break;
+            }
+            if ch == '\n' {
+                line += 1;
+            }
+        }
+        Some(line)
     }
 
     /// 新建文件对话框，指定建在哪个目录下（右键菜单用；顶栏那条建在根）。
@@ -5425,55 +5583,19 @@ fn set_caret_range(ctx: &egui::Context, id: egui::Id, a: usize, b: usize) {
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
-/// 从一个文件里认出函数与类。当前文件大纲和项目地图共用这一套口径，
-/// 免得同一个词在两处判断不一样，让人对着两个数字犯疑。
-fn outline_of(path: &Path, text: &str) -> Vec<(usize, String)> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let t = line.trim_start();
-        let hit = match ext.as_str() {
-            "rs" => {
-                t.starts_with("fn ")
-                    || t.starts_with("pub fn ")
-                    || t.starts_with("pub async fn ")
-                    || t.starts_with("struct ")
-                    || t.starts_with("pub struct ")
-                    || t.starts_with("enum ")
-                    || t.starts_with("impl ")
-                    || t.starts_with("trait ")
-            }
-            "py" => t.starts_with("def ") || t.starts_with("class "),
-            "ps1" | "psm1" => t.to_lowercase().starts_with("function "),
-            "js" | "ts" | "mjs" => {
-                t.starts_with("function ") || t.starts_with("class ") || t.starts_with("export ")
-            }
-            "java" => t.contains("class ") || t.contains("interface ") || t.contains("void "),
-            _ => false,
-        };
-        if hit {
-            let name: String = t.chars().take(60).collect();
-            out.push((i + 1, name));
-        }
-    }
-    out
-}
-
-/// 扫全项目建一张函数与类的清单。只认代码文件，同样有 2 秒 / 3000 文件 / 1 MB 的预算，
-/// 到上限就停并说明不全。
-fn build_map(files: &[PathBuf]) -> (Vec<MapEntry>, String) {
+/// 扫全项目建一张符号地图。只认代码文件，同样有 2 秒 / 3000 文件 / 1 MB 的预算，
+/// 到上限就停并说明不全。每个文件存一棵符号树（与当前文件大纲同一份解析）。
+fn build_map(files: &[PathBuf]) -> (Vec<MapFile>, String) {
     let started = std::time::Instant::now();
     let budget = std::time::Duration::from_secs(2);
     const MAX_FILES: usize = 3000;
     const MAX_BYTES: u64 = 1024 * 1024;
 
-    let mut entries: Vec<MapEntry> = Vec::new();
+    let mut out: Vec<MapFile> = Vec::new();
     let mut scanned = 0usize;
+    let mut total = 0usize;
     let mut truncated = false;
+    let mut flat_files = 0usize;
 
     let mut order: Vec<&PathBuf> = files.iter().filter(|p| is_code_file(p)).collect();
     order.sort();
@@ -5488,21 +5610,32 @@ fn build_map(files: &[PathBuf]) -> (Vec<MapEntry>, String) {
         }
         let Ok(text) = std::fs::read_to_string(p) else { continue };
         scanned += 1;
-        for (line, name) in outline_of(p, &text) {
-            entries.push(MapEntry {
+        let (syms, source) = outline::parse_symbols(p, &text);
+        if !syms.is_empty() {
+            if source == outline::SymSource::Flat {
+                flat_files += 1;
+            }
+            total += outline::count(&syms);
+            out.push(MapFile {
                 path: p.clone(),
-                line,
-                name,
+                syms,
             });
         }
     }
 
-    let mut info = format!("{scanned} 个代码文件，{} 项（函数与类）", entries.len());
+    let mut info = format!(
+        "{scanned} 个代码文件，{} 个有符号（{total} 项）",
+        out.len()
+    );
+    if flat_files > 0 {
+        info.push_str(&format!("；其中 {flat_files} 个语言只做平铺"));
+    }
     if truncated {
         info.push_str("；到上限就停了，可能不全");
     }
-    (entries, info)
+    (out, info)
 }
+
 
 fn is_code_file(p: &Path) -> bool {    matches!(
         p.extension()
@@ -6915,8 +7048,8 @@ impl eframe::App for App {
                 self.right = if self.right == Some(RightView::Map) {
                     None
                 } else {
-                    let (entries, info) = build_map(&self.files);
-                    self.map = MapState { entries, info };
+                    let (files, info) = build_map(&self.files);
+                    self.map = MapState { files, info };
                     Some(RightView::Map)
                 };
             }
@@ -7583,6 +7716,10 @@ impl eframe::App for App {
 
         // 大纲
         if self.right == Some(RightView::Outline) {
+            let (syms, source) = self.outline_symbols();
+            let cur_line = self.cursor_line_of(ctx);
+            let cur_key = cur_line.and_then(|l| outline::cursor_key(&syms, l, ""));
+            let mut jump: Option<usize> = None;
             egui::SidePanel::right(RightView::Outline.panel_id())
                 .resizable(true)
                 .default_width(RightView::Outline.default_width())
@@ -7593,28 +7730,73 @@ impl eframe::App for App {
                     }
                     ui.label("当前文件大纲");
                     ui.separator();
+                    // 顶部筛选框：输入即过滤（对齐 VS Code Outline 底部那个 find 输入框）
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.outline_filter)
+                            .hint_text("筛选符号…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        // 大纲里的行号也不写死 4 位：五位数排进去会把后面文字推歪。
-                        let items = self.outline_lines();
-                        let width = items
-                            .iter()
-                            .map(|(l, _)| l.to_string().len())
-                            .max()
-                            .unwrap_or(1)
-                            .max(2);
-                        for (line, text) in items {
+                        if self.tabs.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("{line:>width$}  {text}")).small(),
+                                egui::RichText::new("先打开一个文件，才有大纲。")
+                                    .weak()
+                                    .small(),
                             );
+                        } else if syms.is_empty() {
+                            let msg = if source == outline::SymSource::Flat {
+                                "这个文件类型认不出层级，退化为平铺；里面也没找到函数或类。"
+                            } else {
+                                "这个文件里没认出可列出的符号。"
+                            };
+                            ui.label(egui::RichText::new(msg).weak().small());
+                        } else {
+                            let needle = self.outline_filter.trim().to_lowercase();
+                            if !needle.is_empty()
+                                && !syms.iter().any(|s| outline::sym_visible(s, &needle))
+                            {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "没有匹配「{}」的符号。",
+                                        self.outline_filter.trim()
+                                    ))
+                                    .weak()
+                                    .small(),
+                                );
+                            } else {
+                                jump = sym_tree_ui(
+                                    ui,
+                                    &syms,
+                                    "",
+                                    0,
+                                    &needle,
+                                    &mut self.outline_fold,
+                                    cur_key.as_deref(),
+                                );
+                                if source == outline::SymSource::Flat {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("这个文件类型认不出层级，退化为平铺。")
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
+                            }
                         }
                     });
                 });
+            if let Some(line) = jump {
+                self.pending_jump = Some(line);
+            }
         }
 
         // 项目地图（全项目）
         if self.right == Some(RightView::Map) {
-            let mut pick: Option<(PathBuf, usize)> = None;
-            let mut rebuild = false;
+            let mut jump: Option<(PathBuf, usize)> = None;
+            // 第一次打开这张面板（还没扫过）就自动扫一次：从右侧标签直接点进来时，
+            // 不该先看到一张「还没扫到符号」的空面板，还得再点一下重扫。
+            let mut rebuild = self.map.files.is_empty() && self.map.info.is_empty();
             egui::SidePanel::right(RightView::Map.panel_id())
                 .resizable(true)
                 .default_width(RightView::Map.default_width())
@@ -7624,42 +7806,145 @@ impl eframe::App for App {
                         self.right = act;
                     }
                     ui.horizontal(|ui| {
-                        // 面板名已经写在上面那排标签里了，这里只放这条面板自己的动作，
-                        // 不再重复一次标题——重复的标题占的是代码的高度。
                         if ui.button("重扫").clicked() {
                             rebuild = true;
                         }
                     });
                     ui.label(egui::RichText::new(&self.map.info).weak().small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.map_filter)
+                            .hint_text("筛选文件或符号…")
+                            .desired_width(f32::INFINITY),
+                    );
                     ui.separator();
                     let root = self.root.clone();
+                    let needle = self.map_filter.trim().to_lowercase();
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for e in &self.map.entries {
-                            let rel = e
-                                .path
-                                .strip_prefix(&root)
-                                .unwrap_or(&e.path)
-                                .display()
-                                .to_string();
-                            let label = format!("{rel}:{}  {}", e.line, e.name);
-                            if ui
-                                .selectable_label(false, egui::RichText::new(label).small())
-                                .clicked()
-                            {
-                                pick = Some((e.path.clone(), e.line));
+                        if self.map.files.is_empty() {
+                            ui.label(
+                                egui::RichText::new("还没扫到符号。点「重扫」再看一次。")
+                                    .weak()
+                                    .small(),
+                            );
+                            return;
+                        }
+                        let mut matched_any = false;
+                        // 文件已按路径排序，同目录的自然相邻——按目录分组列出来
+                        let mut i = 0usize;
+                        while i < self.map.files.len() {
+                            let dir_of = |p: &Path| p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
+                            let dir = dir_of(&self.map.files[i].path);
+                            let mut j = i;
+                            while j < self.map.files.len() && dir_of(&self.map.files[j].path) == dir {
+                                j += 1;
                             }
+                            if !self.map.files[i..j]
+                                .iter()
+                                .any(|f| map_file_matches(f, &needle))
+                            {
+                                i = j;
+                                continue;
+                            }
+                            matched_any = true;
+                            let rel_dir = dir.strip_prefix(&root).unwrap_or(&dir).display().to_string();
+                            let dir_open = !needle.is_empty() || !self.map_dir_fold.contains(&dir);
+                            ui.horizontal(|ui| {
+                                if sym_fold_button(ui, dir_open) && needle.is_empty() {
+                                    if self.map_dir_fold.contains(&dir) {
+                                        self.map_dir_fold.remove(&dir);
+                                    } else {
+                                        self.map_dir_fold.insert(dir.clone());
+                                    }
+                                }
+                                let shown = if rel_dir.is_empty() {
+                                    "./".to_string()
+                                } else {
+                                    format!("{rel_dir}/")
+                                };
+                                ui.label(egui::RichText::new(shown).size(13.0).strong());
+                            });
+                            if dir_open {
+                                for f in &self.map.files[i..j] {
+                                    if !map_file_matches(f, &needle) {
+                                        continue;
+                                    }
+                                    let name = f
+                                        .path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("?")
+                                        .to_string();
+                                    let nore = f
+                                        .path
+                                        .strip_prefix(&root)
+                                        .unwrap_or(&f.path)
+                                        .display()
+                                        .to_string();
+                                    let fkey = format!("file:{nore}");
+                                    let name_hit = needle.is_empty()
+                                        || name.to_lowercase().contains(&needle);
+                                    let syms_hit = f
+                                        .syms
+                                        .iter()
+                                        .any(|s| outline::sym_visible(s, &needle));
+                                    let f_open = !needle.is_empty() || !self.map_fold.contains(&fkey);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        if sym_fold_button(ui, f_open) && needle.is_empty() {
+                                            if self.map_fold.contains(&fkey) {
+                                                self.map_fold.remove(&fkey);
+                                            } else {
+                                                self.map_fold.insert(fkey.clone());
+                                            }
+                                        }
+                                        let t = if name_hit && !needle.is_empty() {
+                                            egui::RichText::new(&name).size(13.0).strong()
+                                        } else {
+                                            egui::RichText::new(&name).size(13.0)
+                                        };
+                                        ui.label(t);
+                                    });
+                                    if f_open && (!needle.is_empty() && syms_hit || needle.is_empty())
+                                    {
+                                        if let Some(line) = sym_tree_ui(
+                                            ui,
+                                            &f.syms,
+                                            &format!("{fkey}."),
+                                            1,
+                                            &needle,
+                                            &mut self.map_fold,
+                                            None,
+                                        ) {
+                                            jump = Some((f.path.clone(), line));
+                                        }
+                                    }
+                                }
+                            }
+                            i = j;
+                        }
+                        if !matched_any {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "没有匹配「{}」的文件或符号。",
+                                    self.map_filter.trim()
+                                ))
+                                .weak()
+                                .small(),
+                            );
                         }
                     });
                 });
             if rebuild {
-                let (entries, info) = build_map(&self.files);
-                self.map = MapState { entries, info };
+                let (files, info) = build_map(&self.files);
+                self.map = MapState { files, info };
             }
-            if let Some((p, line)) = pick {
+            if let Some((p, line)) = jump {
                 self.open(p);
+                self.pending_jump = Some(line);
                 self.status = format!("项目地图：第 {line} 行");
             }
         }
+
 
         // AI 面板
         if self.right == Some(RightView::Ai) {
@@ -9255,6 +9540,13 @@ impl eframe::App for App {
             }
             if let Some(id) = editor_id_out {
                 self.editor_id = Some(id);
+            }
+            // 大纲/项目地图点了一行：等编辑器这一帧画完、拿到（可能是新标签的）编辑器 id 再跳。
+            // 放在这里而不是点击那一刻：切标签后编辑器 id 会换，旧 id 跳的是上一个文件。
+            if let Some(line) = self.pending_jump.take() {
+                if self.editor_id.is_some() {
+                    self.jump_to_line(ctx, line);
+                }
             }
             if self.reload_external {
                 self.reload_external = false;
@@ -11300,9 +11592,10 @@ mod tests {
         std::fs::write(dir.join("b.py"), "def three():\n    pass\n").unwrap();
         std::fs::write(dir.join("c.md"), "# fn fake\n").unwrap();
         let files = vec![dir.join("a.rs"), dir.join("b.py"), dir.join("c.md")];
-        let (entries, info) = build_map(&files);
-        assert_eq!(entries.len(), 3, "只算代码文件里的定义，md 里的不算");
-        assert!(info.contains("2 个代码文件"));
+        let (map, info) = build_map(&files);
+        let n: usize = map.iter().map(|f| outline::count(&f.syms)).sum();
+        assert_eq!(n, 3, "只算代码文件里的定义，md 里的不算");
+        assert!(info.contains("2 个代码文件"), "{info}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
