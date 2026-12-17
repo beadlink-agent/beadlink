@@ -414,3 +414,17 @@ pub(crate) fn extract_code_block(s: &str) -> Option<String> {
         None
     }
 }
+
+/// 第 `line` 行（1 起）行首在全文里的字符下标；行号越界就夹到全文末尾，不 panic。
+/// 跳行（光标定位）和「把那一行滚进可见区」都用这一个算式，免得两处各算一遍还错位。
+pub(crate) fn line_start_char(text: &str, line: usize) -> usize {
+    let mut idx = 0usize;
+    for (n, l) in text.split_inclusive('\n').enumerate() {
+        if n + 1 >= line {
+            break;
+        }
+        idx += l.chars().count();
+    }
+    idx
+}
+

@@ -23,6 +23,12 @@ pub(crate) fn widen_hit_vertical(ui: &mut egui::Ui, resp: &egui::Response, extra
 /// 大纲与项目地图共用的小三角折叠箭头。
 /// 不用 ▸/▾ 字形：和文件树同一个原因——这两个字符在部分字体里缺字会画成方块。
 pub(crate) fn sym_fold_button(ui: &mut egui::Ui, open: bool) -> bool {
+    sym_fold_button_at(ui, open).0
+}
+
+/// 同 sym_fold_button，但连箭头自己的矩形一起带出来：
+/// 大纲整行可点的时候要把箭头那一小块挖掉，点它只折叠、不跳行。
+pub(crate) fn sym_fold_button_at(ui: &mut egui::Ui, open: bool) -> (bool, egui::Rect) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 22.0), egui::Sense::click());
     let c = rect.center();
     let r = 4.0;
@@ -41,7 +47,38 @@ pub(crate) fn sym_fold_button(ui: &mut egui::Ui, open: bool) -> bool {
     };
     ui.painter()
         .add(egui::Shape::convex_polygon(pts, ui.visuals().weak_text_color(), egui::Stroke::NONE));
-    resp.clicked()
+    (resp.clicked(), rect)
+}
+
+/// 大纲符号行的命中区：整行矩形，若这一行有折叠箭头且折叠生效，就把箭头那一小块挖掉。
+/// 返回 1 块（无箭头，或筛选时箭头不生效 → 整行都算）或 2 块（箭头左、箭头右）。
+/// 拆开是为了「点行里任意位置（缩进、徽标、名字、行号、右侧空白）都算点这一行」，
+/// 同时「点箭头只折叠」；两块几何上互不重叠，不靠控件叠放顺序决定谁吃到点击。
+/// 纯函数，单测直接量它。
+pub(crate) fn sym_row_hit_rects(
+    row: egui::Rect,
+    arrow: Option<egui::Rect>,
+    fold_active: bool,
+) -> Vec<egui::Rect> {
+    match (arrow, fold_active) {
+        (Some(a), true) => {
+            let mut v = Vec::new();
+            if a.left() - row.left() > 0.5 {
+                v.push(egui::Rect::from_min_max(
+                    row.min,
+                    egui::pos2(a.left(), row.max.y),
+                ));
+            }
+            if row.right() - a.right() > 0.5 {
+                v.push(egui::Rect::from_min_max(
+                    egui::pos2(a.right(), row.min.y),
+                    row.max,
+                ));
+            }
+            v
+        }
+        _ => vec![row],
+    }
 }
 
 /// 大纲与项目地图共用的符号行：缩进 → 折叠箭头 → 类型徽标 → 名字 → 行号。
@@ -71,10 +108,16 @@ pub(crate) fn sym_tree_ui(
             !fold.contains(&key)
         };
         let weak = ui.visuals().weak_text_color();
-        ui.horizontal(|ui| {
+        let row_left = ui.cursor().min.x;
+        let row_w = ui.available_width();
+        // 箭头自己的矩形（有子项才有）：整行点击要把它挖掉，点箭头只折叠。
+        let mut arrow_rect: Option<egui::Rect> = None;
+        let row = ui.horizontal(|ui| {
             ui.add_space(4.0 + depth as f32 * 13.0);
             if has_kids {
-                if sym_fold_button(ui, open) && needle.is_empty() {
+                let (clicked, rect) = sym_fold_button_at(ui, open);
+                arrow_rect = Some(rect);
+                if clicked && needle.is_empty() {
                     if fold.contains(&key) {
                         fold.remove(&key);
                     } else {
@@ -95,14 +138,35 @@ pub(crate) fn sym_tree_ui(
             } else {
                 egui::RichText::new(&s.name).size(13.0)
             };
-            let resp = ui
-                .selectable_label(is_cur, text)
+            // 名字只负责画与高亮；点击归下面那条整行命中区统一接——
+            // 点名字、徽标、行号、缩进或右侧空白都算点这一行（以前只挂在名字上）。
+            ui.selectable_label(is_cur, text)
                 .on_hover_text(s.kind.label());
             ui.label(egui::RichText::new(s.line.to_string()).size(12.0).color(weak));
-            if resp.clicked() {
-                picked = Some(s.line);
-            }
         });
+        // 整行命中：横向从行首铺到栏右边，竖向取这一行的高度。
+        // 画完再注册，所以它压在行内那些标签上面，落在行里哪一处都算。
+        // 折叠箭头那一小块挖掉（点它只折叠）；筛选时全部展开、箭头不生效，
+        // 那一块也归整行。两个命中区几何上不重叠，不靠谁压谁。
+        let row_rect = egui::Rect::from_min_max(
+            egui::pos2(row_left, row.response.rect.top()),
+            egui::pos2(row_left + row_w, row.response.rect.bottom()),
+        );
+        let mut row_hit = false;
+        for (k, rect) in sym_row_hit_rects(row_rect, arrow_rect, needle.is_empty())
+            .into_iter()
+            .enumerate()
+        {
+            let r = ui.interact(
+                rect,
+                egui::Id::new(("sym-row", &key, k)),
+                egui::Sense::click(),
+            );
+            row_hit |= r.on_hover_text(s.kind.label()).clicked();
+        }
+        if row_hit {
+            picked = Some(s.line);
+        }
         if has_kids && open {
             if let Some(line) =
                 sym_tree_ui(ui, &s.children, &format!("{key}."), depth + 1, needle, fold, cur_key)

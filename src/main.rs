@@ -671,6 +671,8 @@ struct App {
     map_dir_fold: std::collections::HashSet<PathBuf>,
     /// 点了符号以后要跳的行（1 起）。等编辑器这一帧画完、拿到新标签的编辑器 id 再跳。
     pending_jump: Option<usize>,
+    /// 跳行之后要把目标行滚进可见区（居中）。等编辑器排版出来、拿到那一行的真实位置再滚。
+    scroll_to_line: Option<usize>,
     /// 大文件打开时要先让窗口出来：这一帧只画骨架，排版留给下一帧
     defer_paint: bool,
     /// 「新建文件夹」的落点：右键点的那一层，或者当前选中的目录
@@ -1265,6 +1267,7 @@ impl App {
             map_fold: std::collections::HashSet::new(),
             map_dir_fold: std::collections::HashSet::new(),
             pending_jump: None,
+            scroll_to_line: None,
             galley_cache: Arc::new(std::sync::Mutex::new(None)),
             defer_paint: false,
             dir_menu_target: None,

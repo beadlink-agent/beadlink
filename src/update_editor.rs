@@ -182,6 +182,8 @@ impl App {
                 .tabs
                 .get(active)
                 .and_then(|t| self.agent_note_for(&t.path));
+            // 跳行后要滚到的那一行：先取出来（等会儿编辑区里借了 d，不能再借 self）。
+            let scroll_line = self.scroll_to_line.take();
             if let Some(d) = self.tabs.get_mut(active) {
                 // 面包屑：绝对路径太长，一眼抓不到「哪个文件的哪一层」。
                 // 只留末三级，目录用弱色、文件名用正文色，层级之间用 › 分隔。
@@ -243,6 +245,8 @@ impl App {
                 // 原来这一帧要一口气排两万行，两百多毫秒什么都不显示。
                 if self.defer_paint {
                     self.defer_paint = false;
+                    // 这一帧没排版，滚不了：把目标行放回去，下一帧接着滚。
+                    self.scroll_to_line = scroll_line;
                     log_t0();
                     frame_log("骨架帧：只画「正在准备排版…」");
                     LOG_NEXT_LAYOUT.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -296,6 +300,27 @@ impl App {
                         editor_id_out = Some(output.response.id);
                         if LOG_NEXT_LAYOUT.swap(false, std::sync::atomic::Ordering::Relaxed) {
                             frame_log("整篇排版帧：已完成，内容可以画了");
+                        }
+                        // 跳行后把目标行滚进可见区并居中。
+                        // 位置用刚排出来的 galley 现算（折行也能对）；横向把目标点钉在
+                        // 可视区中线上，居中公式在 x 轴就算出 0，长行不会被横着拽走。
+                        // 动画关掉：点下去立刻到位，符合「点了就跳过去」的预期。
+                        if let Some(line) = scroll_line {
+                            let idx = line_start_char(&d.text, line);
+                            let target = output
+                                .galley
+                                .pos_from_ccursor(egui::text::CCursor::new(idx))
+                                .translate(output.galley_pos.to_vec2());
+                            let mid_x = ui.clip_rect().center().x;
+                            let line_rect = egui::Rect::from_min_max(
+                                egui::pos2(mid_x, target.min.y),
+                                egui::pos2(mid_x, target.max.y),
+                            );
+                            ui.scroll_to_rect_animation(
+                                line_rect,
+                                Some(egui::Align::Center),
+                                egui::style::ScrollAnimation::none(),
+                            );
                         }
                         // 右键：落在编辑器里就记下位置和那一行，菜单在闭包外面画。
                         if let Some(pos) = ui.input(|i| {

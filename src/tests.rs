@@ -1330,3 +1330,48 @@
         assert!(info.starts_with("没有匹配"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 大纲整行可点：有折叠箭头时命中区拆成左右两块，合起来是整行减去箭头那一小块；
+    /// 没有箭头（或筛选时箭头不生效）就是整行一块。点名字、徽标、行号、缩进、右侧空白都算点行。
+    #[test]
+    fn outline_row_hit_covers_whole_row_except_fold_arrow() {
+        let row = egui::Rect::from_min_max(egui::pos2(100.0, 40.0), egui::pos2(400.0, 62.0));
+        let arrow = egui::Rect::from_min_max(egui::pos2(113.0, 40.0), egui::pos2(127.0, 62.0));
+        let parts = sym_row_hit_rects(row, Some(arrow), true);
+        assert_eq!(parts.len(), 2, "有箭头：箭头左一块、右一块");
+        assert_eq!(parts[0].min, row.min);
+        assert_eq!(parts[0].max.x, arrow.left());
+        assert_eq!(parts[1].min.x, arrow.right());
+        assert_eq!(parts[1].max, row.max);
+        assert_eq!(
+            parts[0].width() + parts[1].width(),
+            row.width() - arrow.width(),
+            "两块合起来是整行减去箭头"
+        );
+        // 只是边贴着边不算重叠：交集的宽或高必须为 0
+        assert!(
+            parts.iter().all(|p| {
+                let inter = p.intersect(arrow);
+                inter.width() <= 0.0 || inter.height() <= 0.0
+            }),
+            "箭头那一小块不算行命中区"
+        );
+        assert_eq!(sym_row_hit_rects(row, None, true), vec![row], "没有箭头：整行一块");
+        assert_eq!(
+            sym_row_hit_rects(row, Some(arrow), false),
+            vec![row],
+            "筛选时箭头不生效：整行都归点击"
+        );
+    }
+
+    /// 跳行用的行首换算：1 起、按字符算、空行也占一行、越界夹到文末不 panic。
+    #[test]
+    fn line_start_char_matches_lines() {
+        let t = "ab\ncd\n\nef";
+        assert_eq!(line_start_char(t, 1), 0);
+        assert_eq!(line_start_char(t, 2), 3);
+        assert_eq!(line_start_char(t, 3), 6);
+        assert_eq!(line_start_char(t, 4), 7);
+        assert_eq!(line_start_char(t, 99), 9, "越界夹到文末");
+    }
+

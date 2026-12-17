@@ -28,13 +28,7 @@ impl App {
             return;
         };
         let Some(d) = self.tabs.get(self.active) else { return };
-        let mut idx = 0usize;
-        for (n, l) in d.text.split_inclusive('\n').enumerate() {
-            if n + 1 >= line {
-                break;
-            }
-            idx += l.chars().count();
-        }
+        let idx = line_start_char(&d.text, line);
         let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
         state
             .cursor
@@ -43,6 +37,11 @@ impl App {
             ))));
         state.store(ctx, id);
         ctx.memory_mut(|m| m.request_focus(id));
+        // 只改光标还不够：长文件里目标行可能早就在屏幕外，看起来就像没跳。
+        // 浏览器/编辑器都是「光标到哪，视图跟到哪」——记下目标行，等编辑器排版出来
+        // 在滚动区里把那一行滚到正中（见 update_editor.rs 里消费它的地方）。
+        self.scroll_to_line = Some(line);
+        ctx.request_repaint();
         self.status = format!("已跳到第 {line} 行");
     }
     /// 当前文件里替换。`all` 为真就全换，否则从光标处换下一处。
