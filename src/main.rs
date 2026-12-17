@@ -13,6 +13,8 @@
 mod ai;
 mod outline;
 mod secret;
+mod ai_panel;
+use ai_panel::*;
 mod panel;
 use panel::*;
 mod tree;
@@ -1568,23 +1570,6 @@ struct App {
     galley_cache: GalleyCache,
 }
 
-#[derive(PartialEq, Clone, Copy, Debug, Default)]
-enum AiTask {
-    #[default]
-    Explain,
-    Annotate,
-    Edit,
-}
-
-#[derive(PartialEq, Clone, Debug, Default)]
-enum AiState {
-    #[default]
-    Idle,
-    Streaming,
-    Done,
-    Stopped,
-    Failed(String),
-}
 
 
 /// 把「10-15、30」这种说明解析成行号集合。行号显示用它给 AI 改过的行上色。
@@ -4540,62 +4525,6 @@ fn load_project_cmds(root: &Path) -> ProjectCmds {
     }
 }
 
-/// 多文件改动：模型回复里每个文件一块，逐块解析。
-struct Proposal {
-    /// 相对工作区的路径
-    path: String,
-    code: String,
-    /// 生成那一刻磁盘上这个文件的哈希；应用前用它做基线校验
-    base: Option<u64>,
-    applied: bool,
-}
-
-/// 解析多文件回复。格式是 `### 文件: 相对路径` 起头，紧跟一个 ``` 围起来的完整内容。
-/// 不合这个格式就返回空，调用方退回单文件那套，绝不猜哪段属于哪个文件。
-fn parse_proposals(reply: &str) -> Vec<Proposal> {
-    let mut out: Vec<Proposal> = Vec::new();
-    let mut cur: Option<String> = None;
-    let mut body = String::new();
-    let mut in_code = false;
-
-    let flush = |cur: &mut Option<String>, body: &mut String, out: &mut Vec<Proposal>| {
-        if let Some(p) = cur.take() {
-            let code = body.trim_end().to_string();
-            if !code.trim().is_empty() {
-                out.push(Proposal {
-                    path: p,
-                    code,
-                    base: None,
-                    applied: false,
-                });
-            }
-        }
-        body.clear();
-    };
-
-    for line in reply.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("### 文件:") {
-            flush(&mut cur, &mut body, &mut out);
-            in_code = false;
-            cur = Some(rest.trim().to_string());
-            continue;
-        }
-        if cur.is_none() {
-            continue;
-        }
-        if t.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-    flush(&mut cur, &mut body, &mut out);
-    out
-}
 
 /// 路径必须是工作区里的、已经存在的文件：不新建、不往外跳。
 fn safe_rel_path(root: &Path, rel: &str) -> Option<PathBuf> {
