@@ -30,10 +30,13 @@
 本机没有 MSVC 链接器，用 MinGW-GNU 工具链：
 
 ```
+$env:CARGO_TARGET_DIR = 'C:\bihe-target'   # 固定成纯 ASCII 路径：仓库目录带中文时 gcc/dlltool 会崩
 cargo +stable-x86_64-pc-windows-gnu build --release
 ```
 
-产物 `target\release\bihe.exe`，发布用的副本放 `bin\bihe.exe`（桌面快捷方式指向它，避免 cargo clean 把快捷方式弄坏）。
+直接跑 `build.ps1` 最省事：它已经把 `CARGO_TARGET_DIR` 固定成 `C:\bihe-target` 并设好 PATH 与图标嵌入。
+
+产物 `C:\bihe-target\release\bihe.exe`，发布用的副本放 `bin\bihe.exe`（桌面快捷方式指向它，避免 cargo clean 把快捷方式弄坏）。
 
 ## 还没做
 
