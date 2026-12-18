@@ -22,3 +22,15 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# 存真记忆层（2026-12-18 从 memory\存真 搬入）：数据、日志、运行状态不进仓库
+存真/neurons/data/
+存真/logs/
+存真/state/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+__pycache__/
+*.bak-*

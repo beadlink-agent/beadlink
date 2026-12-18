@@ -1,0 +1,2 @@
+{"at": "2026-12-04 22:04:56", "text": "存真写入改成 journal + 夜间静默入库，主 Bot 不再在 21:30 占着写库", "source": "小满"}
+{"at": "2026-12-04 22:04:56", "text": "记忆库写入工具的接口是 POST /api/learn?wait=1，body 只要 text/source/session", "source": "小满"}

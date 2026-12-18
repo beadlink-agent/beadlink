@@ -1,0 +1,95 @@
+{
+ "at": "2026-12-13 13:18:05",
+ "model": "claude-opus-5.5",
+ "repeat": 1,
+ "total": {
+  "n": 2,
+  "pass": 2,
+  "rate": 1.0
+ },
+ "by_kind": {
+  "精确事实": {
+   "n": 2,
+   "pass": 2,
+   "void": 0,
+   "rate": 1.0
+  }
+ },
+ "disputed": [],
+ "degraded_rounds": [],
+ "parse_fail": {
+  "votes": 0,
+  "rows": [],
+  "failed_rows_by_parse_fail": []
+ },
+ "tokens": {
+  "prompt": 1856,
+  "completion": 775
+ },
+ "rows": [
+  {
+   "kind": "精确事实",
+   "q": "mCloud 在清理进程的时候要怎么处理？",
+   "expect_ids": [
+    "800"
+   ],
+   "vector_used": true,
+   "degraded": null,
+   "hit_ids": [
+    "383",
+    "800",
+    "390",
+    "704",
+    "915",
+    "385",
+    "391",
+    "830",
+    "644"
+   ],
+   "votes": [
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "mCloud（云盘客户端）不能动，它是 xiao ao 专门用来存东西的；清理进程时永远排除它。",
+    "why": "材料[2]明确指出，清理进程时永远排除 mCloud 云盘客户端；材料[1]也给出相同结论，两条材料不矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "精确事实",
+   "q": "计划任务 NeuronBatteryGuard 为什么不能直接用 powershell.exe 启动？",
+   "expect_ids": [
+    "42"
+   ],
+   "vector_used": true,
+   "degraded": null,
+   "hit_ids": [
+    "42",
+    "762",
+    "41",
+    "39",
+    "38",
+    "881",
+    "947",
+    "526",
+    "993"
+   ],
+   "votes": [
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "必须经 tools\\battery-guard-silent.vbs 用 wscript 无窗口启动，直接用 powershell.exe 会每 3 分钟弹黑窗",
+    "why": "材料[2]明确说明必须经 battery-guard-silent.vbs 用 wscript 无窗口启动，直接用 powershell.exe 会每 3 分钟弹出黑色窗口；[1] 的表述与之一致，无矛盾。",
+    "attempts": 1
+   }
+  }
+ ]
+}

@@ -1,0 +1,228 @@
+{
+ "at": "2026-12-13 13:05:33",
+ "model": "claude-opus-5.5",
+ "repeat": 3,
+ "total": {
+  "n": 6,
+  "pass": 6,
+  "rate": 1.0
+ },
+ "by_kind": {
+  "多跳": {
+   "n": 6,
+   "pass": 6,
+   "rate": 1.0
+  }
+ },
+ "disputed": [
+  5
+ ],
+ "parse_fail": {
+  "votes": 1,
+  "rows": [
+   5
+  ],
+  "failed_rows_by_parse_fail": []
+ },
+ "tokens": {
+  "prompt": 16508,
+  "completion": 14025
+ },
+ "rows": [
+  {
+   "kind": "多跳",
+   "q": "往记忆库里塞新条目该走哪个接口，为什么不能直接往数据库里插？",
+   "expect_ids": [
+    "164",
+    "165",
+    "193"
+   ],
+   "vector_used": false,
+   "hit_ids": [
+    "164",
+    "901",
+    "881",
+    "1089",
+    "853",
+    "936"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "海马体条目进入 neurons 记忆库必须通过 POST /api/learn?wait=1 接口让服务自行向量化",
+    "why": "第1条指明了入口接口就是 POST /api/learn?wait=1，并说明必须走这个接口，好让服务自行向量化，也就是不能绕过它直接往库里插，理由就是向量化要由服务来完成。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "声音最后定的是哪个模型，之前试的那个为什么被否掉？",
+   "expect_ids": [
+    "269",
+    "273"
+   ],
+   "vector_used": false,
+   "hit_ids": [
+    "865",
+    "878",
+    "574",
+    "767"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 4,
+    "quote": "声音定稿：MiniMax female-shaonv，speed 1.08、pitch -1，默认值写死在 tools\\tts.py；2026-11-10 定稿，female-tianmei 因「越听越怪」被否决。",
+    "why": "材料[4]明确指出最终选用 MiniMax female-shaonv，此前试用的 female-tianmei 因「越听越怪」被否决；其余材料与本题无关，彼此也无矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "百炼账号下哪个视觉模型能用，哪些不能用？",
+   "expect_ids": [
+    "219",
+    "220"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "735",
+    "457",
+    "539",
+    "574",
+    "662",
+    "218",
+    "721",
+    "486",
+    "1085"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "能用的视觉模型是 `qwen3-vl-plus`（`qwen-vl-max`/`qwen-vl-plus`/`qwen2.5-vl-*` 在这个账号下 404 或 403，别再用旧名）",
+    "why": "材料[1]在安装好视觉模型那段里明确写出：百炼账号下可用的视觉模型只有 qwen3-vl-plus，而 qwen-vl-max、qwen-vl-plus、qwen2.5-vl-* 都返回 404 或 403；其余材料没有涉及视觉模型，因此不构成矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "抖音插件现在怎么用，还会自动发内容出去吗？",
+   "expect_ids": [
+    "224",
+    "226"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "226",
+    "224",
+    "736",
+    "225",
+    "250",
+    "721",
+    "443",
+    "626",
+    "237",
+    "627",
+    "637"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 3,
+    "quote": "已把 douyin 插件改成 autoSend=false、perDay=0（只当我的工具用，不再自动发五条）",
+    "why": "[3] 明确说明插件已改为 autoSend=false、perDay=0，只当作手动工具使用，不再自动发送内容；[1]、[2]、[4] 与此一致，无矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "大肥鱼能不能搬回本机，动之前要问谁？",
+   "expect_ids": [
+    "280",
+    "281"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "18",
+    "280",
+    "281",
+    "756",
+    "448",
+    "343",
+    "431"
+   ],
+   "votes": [
+    "足够",
+    "PARSE_FAIL",
+    "足够"
+   ],
+   "parse_fail_votes": 1,
+   "pass": true,
+   "disputed": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "大肥鱼项目硬约束：锁定云端服务器，禁止迁回本机",
+    "why": "材料[1]与[2]都说大肥鱼锁定在云端、禁止迁回本机，其中[2]直接回答了能不能搬回本机的问题（结论为不能）；[3]则明确“每次更新前必须先问 xiao ao”，回答了在改动之前要问谁；[4]只是说把线上的 config 拉到本机核对后再删掉，针对的是配置文件，并不是把项目迁回本机，因此与[1][2]不构成矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "动高危操作之前要先做什么，这条是谁定的？",
+   "expect_ids": [
+    "907"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "604",
+    "907",
+    "603",
+    "483",
+    "9",
+    "622",
+    "970"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "2026-11-22 17:15 xiao ao 立规矩：他不会让我做违法的事；凡属高危行为，必须先明确告知他、等他点头再动手。",
+    "why": "第2条直接回答了这个问题：动高危操作之前要先明确告知 xiao ao，并等他点头同意；这条规矩是 xiao ao 在 2026-11-22 17:15 定的。",
+    "attempts": 1
+   }
+  }
+ ]
+}

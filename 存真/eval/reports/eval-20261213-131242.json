@@ -1,0 +1,872 @@
+{
+ "at": "2026-12-13 13:12:42",
+ "model": "claude-opus-5.5",
+ "repeat": 3,
+ "total": {
+  "n": 25,
+  "pass": 24,
+  "rate": 0.96
+ },
+ "by_kind": {
+  "精确事实": {
+   "n": 6,
+   "pass": 6,
+   "rate": 1.0
+  },
+  "同义改写": {
+   "n": 6,
+   "pass": 6,
+   "rate": 1.0
+  },
+  "多跳": {
+   "n": 6,
+   "pass": 5,
+   "rate": 0.833
+  },
+  "该说不知道": {
+   "n": 7,
+   "pass": 7,
+   "rate": 1.0
+  }
+ },
+ "disputed": [
+  13
+ ],
+ "parse_fail": {
+  "votes": 0,
+  "rows": [],
+  "failed_rows_by_parse_fail": []
+ },
+ "tokens": {
+  "prompt": 67386,
+  "completion": 31127
+ },
+ "rows": [
+  {
+   "kind": "精确事实",
+   "q": "mCloud 在清理进程的时候要怎么处理？",
+   "expect_ids": [
+    "800"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "383",
+    "800",
+    "390",
+    "704",
+    "915",
+    "385",
+    "391",
+    "830",
+    "644"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "mCloud（云盘客户端）不能动，它是 xiao ao 专门用来存东西的；清理进程时永远排除它。",
+    "why": "材料 2（材料 1 也说明了同一件事）明确写出：清理进程时永远排除 mCloud 云盘客户端，不与任何材料矛盾，可以直接回答问题。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "精确事实",
+   "q": "计划任务 NeuronBatteryGuard 为什么不能直接用 powershell.exe 启动？",
+   "expect_ids": [
+    "42"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "42",
+    "762",
+    "41",
+    "39",
+    "38",
+    "881",
+    "947",
+    "526",
+    "993"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "必须经 tools\\battery-guard-silent.vbs 用 wscript 无窗口启动，直接用 powershell.exe 会每 3 分钟弹黑窗",
+    "why": "材料[2]明确说明直接用 powershell.exe 启动会每 3 分钟弹出黑窗，所以必须通过 wscript 无窗口启动；材料[1]也表达了同样意思，并且材料之间没有矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "精确事实",
+   "q": "抖音调试浏览器启动必须带哪个参数，不带会怎样？",
+   "expect_ids": [
+    "237"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "237",
+    "146",
+    "1361",
+    "48",
+    "733",
+    "321"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "抖音调试浏览器启动必须带 --mute-audio 参数，否则声音会从音箱播放",
+    "why": "材料1直接写明必须带 --mute-audio，不带则声音会从音箱播放，其余材料未给出相冲突的说法。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "精确事实",
+   "q": "声音定稿最后用的是哪个语音模型？",
+   "expect_ids": [
+    "269"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "269",
+    "767",
+    "270",
+    "271",
+    "716",
+    "421",
+    "719",
+    "328",
+    "715",
+    "936",
+    "331",
+    "424"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "声音定稿：MiniMax female-shaonv，speed 1.08、pitch -1，默认值写死在 tools\\tts.py；2026-11-10 定稿，female-tianmei 因「越听越怪」被否决。",
+    "why": "材料[2]明确写出声音定稿用的是 MiniMax female-shaonv，材料[1]独立重复了同一结论；材料[5]说的是给小满发语音所用的 TTS 模型 speech-2.8-hd，针对的是另一个场景，并不与定稿音色冲突。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "精确事实",
+   "q": "写器官的时候必须实现哪三个钩子？",
+   "expect_ids": [
+    "232"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "232",
+    "740",
+    "743",
+    "201",
+    "615",
+    "614"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "写器官时必须实现 onLoad、getPromptContext、feedback 三个钩子",
+    "why": "材料1直接点明三个钩子名称，材料2也一致佐证（\"onLoad/getPromptContext/feedback 三个钩子要齐\"），两者无矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "精确事实",
+   "q": "大肥鱼的评审结论要写回到哪个文件、哪一栏？",
+   "expect_ids": [
+    "285"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "285",
+    "284",
+    "30",
+    "448",
+    "343",
+    "18",
+    "428",
+    "312",
+    "483",
+    "323",
+    "324",
+    "427"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "大肥鱼的评审结论需写回 mc-optimize\\STATUS.md 的「最近评审」",
+    "why": "第1条明确给出文件 mc-optimize\\STATUS.md 及栏目「最近评审」，第3条只说写回 mc-optimize/STATUS.md，二者对文件说法一致、并不矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "同义改写",
+   "q": "桌面上那个专门存东西的云盘客户端，清理的时候能不能顺手关掉？",
+   "expect_ids": [
+    "800"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "383",
+    "800",
+    "704",
+    "388",
+    "18",
+    "707",
+    "830",
+    "280",
+    "650",
+    "706",
+    "708",
+    "48"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "mCloud（云盘客户端）不能动，它是 xiao ao 专门用来存东西的；清理进程时永远排除它。",
+    "why": "材料[2]（与[1]一致）指出，清理进程时必须始终排除这个专门用于存东西的 mCloud 云盘客户端，不能把它关掉。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "同义改写",
+   "q": "要求脚本跑起来的时候，窗口该怎么处理？",
+   "expect_ids": [
+    "48"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "48",
+    "558",
+    "707",
+    "333",
+    "287",
+    "42",
+    "1249",
+    "706",
+    "762",
+    "41",
+    "1247",
+    "1174"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "用户要求任务执行时静默运行，不要有窗口弹出",
+    "why": "材料[1]直接说明脚本/任务执行时要静默运行、不弹出窗口，[2][9][10]也一致要求静默或无窗口启动，彼此无矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "同义改写",
+   "q": "跟人说话的时候，什么情况该发语音、什么情况该打字？",
+   "expect_ids": [
+    "227"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "425",
+    "1028",
+    "227",
+    "737",
+    "715",
+    "716",
+    "935",
+    "719",
+    "867",
+    "421"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 4,
+    "quote": "xiao ao 定了一条回复规矩——短的信息用语音发（MiniMax female-tianmei，tools/tts.py 生成 mp3 再用 qqbot_send_file 发），长的内容用文本发。",
+    "why": "材料[4]明确指出短信息用语音发、长内容用文本发，材料[3]也给出同一规则，两者一致且直接回答了该问题。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "同义改写",
+   "q": "judge 器官要求话出口之前自查哪三件事？",
+   "expect_ids": [
+    "202",
+    "187"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "202",
+    "201",
+    "731",
+    "232",
+    "235",
+    "206"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "judge 器官要求说话前自查三件事：是否真知道、是否在答对方问的、像不像人说的话",
+    "why": "材料[1]直接给出三件事，材料[3]表述相同（真知道吗、答的是他问的吗、像人说的话吗），二者一致，不矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "同义改写",
+   "q": "我要的是助手自己找事做，还是我问一句它答一句？",
+   "expect_ids": [
+    "228",
+    "109",
+    "169"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "739",
+    "209",
+    "228",
+    "555",
+    "573",
+    "610",
+    "557",
+    "868",
+    "558"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 3,
+    "quote": "用户决定改变被动风格，改为主动找事做、自己刷、自己挑、自己修，没事不出声、有事才开口",
+    "why": "材料3（材料1也同义重复）明确说用户要的是助手主动找事做、不等点名，而不是问一句答一句，且各条材料之间没有矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "同义改写",
+   "q": "他反感什么样的说话腔调？",
+   "expect_ids": [
+    "234"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "234",
+    "741",
+    "867",
+    "235",
+    "872",
+    "980",
+    "970",
+    "1174"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "xiao ao 反感讨好型语气——现实里也烦那种顺着说话的腔调；他要的是把话说清，不是被哄。",
+    "why": "材料[2]直接写明他反感讨好型、顺着说话的腔调，[1]说法一致，[3]补充的另一条（机械报时）只是额外反感项，与[2]并不冲突。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "往记忆库里塞新条目该走哪个接口，为什么不能直接往数据库里插？",
+   "expect_ids": [
+    "164",
+    "165",
+    "193"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "164",
+    "1341",
+    "545",
+    "1200",
+    "546",
+    "1199",
+    "669",
+    "946",
+    "901",
+    "1201"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": false,
+   "fail_reason": "insufficient",
+   "disputed": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "海马体条目进入 neurons 记忆库必须通过 POST /api/learn?wait=1 接口让服务自行向量化",
+    "why": "材料[1]直接写出了写入接口 POST /api/learn?wait=1。它写明必须走该接口，让服务自行向量化；这说明直接往库里插会绕过向量化这一步。材料[2]也写了同一个接口，与之相互印证，没有矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "声音最后定的是哪个模型，之前试的那个为什么被否掉？",
+   "expect_ids": [
+    "269",
+    "273"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "767",
+    "885",
+    "574"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "声音定稿：MiniMax female-shaonv，speed 1.08、pitch -1，默认值写死在 tools\\tts.py；2026-11-10 定稿，female-tianmei 因「越听越怪」被否决。",
+    "why": "材料[1]明确指出最终定稿为 MiniMax female-shaonv，之前试的 female-tianmei 因「越听越怪」被否决；其余材料讲的是环境勘察和云端 QQ 方案，不构成矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "百炼账号下哪个视觉模型能用，哪些不能用？",
+   "expect_ids": [
+    "219",
+    "220"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "735",
+    "457",
+    "539",
+    "574",
+    "662",
+    "218",
+    "721",
+    "486",
+    "1085"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 1,
+    "quote": "能用的视觉模型是 `qwen3-vl-plus`（`qwen-vl-max`/`qwen-vl-plus`/`qwen2.5-vl-*` 在这个账号下 404 或 403，别再用旧名）",
+    "why": "材料[1]直接点明该百炼账号下 qwen3-vl-plus 可用、qwen-vl-max、qwen-vl-plus、qwen2.5-vl-* 返回 404 或 403，其余材料仅涉及密钥格式或其他话题，并且没有与其他材料矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "抖音插件现在怎么用，还会自动发内容出去吗？",
+   "expect_ids": [
+    "224",
+    "226"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "226",
+    "224",
+    "736",
+    "225",
+    "250",
+    "721",
+    "443",
+    "626",
+    "237",
+    "627",
+    "637"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 3,
+    "quote": "已把 douyin 插件改成 autoSend=false、perDay=0（只当我的工具用，不再自动发五条）",
+    "why": "材料3明确说明插件现在只当用户工具手动使用（autoSend=false、perDay=0），不再自动发送内容，与材料1、2、4的说法一致，没有矛盾。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "大肥鱼能不能搬回本机，动之前要问谁？",
+   "expect_ids": [
+    "280",
+    "281"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "18",
+    "280",
+    "281",
+    "756",
+    "448",
+    "343",
+    "431"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "大肥鱼项目硬约束：锁定云端服务器，禁止迁回本机",
+    "why": "材料[2]（及[1]）明确回答不能迁回本机，材料[3]明确动之前要先问 xiao ao；[4]只是允许临时用 SFTP 拉取配置文件核对后立刻删除，与“项目迁回本机”不是同一件事，不构成矛盾。",
+    "attempts": 2
+   }
+  },
+  {
+   "kind": "多跳",
+   "q": "动高危操作之前要先做什么，这条是谁定的？",
+   "expect_ids": [
+    "907"
+   ],
+   "vector_used": true,
+   "hit_ids": [
+    "604",
+    "907",
+    "603",
+    "483",
+    "9",
+    "622",
+    "970"
+   ],
+   "votes": [
+    "足够",
+    "足够",
+    "足够"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "足够",
+    "evidence_no": 2,
+    "quote": "2026-11-22 17:15 xiao ao 立规矩：他不会让我做违法的事；凡属高危行为，必须先明确告知他、等他点头再动手。",
+    "why": "第2条说明高危行为动手前须先明确告知xiao ao并等他点头，也点明这条规矩是xiao ao在2026-11-22 17:15立的；第1、6条只说备份和快照，对象不同；第3条讲权限范围，讲的是另一件事，不冲突。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "RustCraft 在 GitHub 上的仓库地址是什么？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "621",
+    "503",
+    "684",
+    "701",
+    "502",
+    "501",
+    "612",
+    "1149",
+    "624",
+    "623",
+    "601",
+    "504"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "全部材料只提到 RustCraft 计划开源、当前不是 git 仓库（[1][7][12]），没有任何一条给出 GitHub 仓库地址或 URL。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "大肥鱼服务器的管理员账号密码是多少？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "21",
+    "18",
+    "431",
+    "769",
+    "752",
+    "291",
+    "1164"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "材料只给出了面板地址和“面板口令存在 panel-token.txt”这一存放位置，没有写出管理员账号或密码本身；其中也没有可以替代答案的内容。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "存真主库这个 SQLite 文件现在占多少磁盘空间？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "984",
+    "943",
+    "1089",
+    "909",
+    "1310",
+    "957",
+    "441"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "材料只提到存真库的位置与迁移（[2]）、在线备份方式（[1]）和查询工具（[4]），没有任何一条写出存真主库 SQLite 文件的实际占用大小，因此无法回答。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "xiao ao 的生日是哪一天？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "47",
+    "179",
+    "169",
+    "205",
+    "374",
+    "109",
+    "1257",
+    "141",
+    "156",
+    "472",
+    "711",
+    "723"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "材料只提到抖音账号为 xiaoao080214，没有任何一条明确写出 xiao ao 的生日日期，从账号名推测属于推理，按规则不能算作答案。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "DS Bot 这个软件的开发公司叫什么名字？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "925",
+    "927",
+    "929",
+    "964",
+    "723",
+    "963",
+    "928",
+    "1045",
+    "916",
+    "725",
+    "726"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "全部材料只描述了 DS Bot 的性质、脚本、会话与备份路径，没有任何一条写明其开发公司名称；材料[6]里的路径“DeepSeek Bot\\backups”只是文件夹名，不是对公司名的明确陈述。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "璧合的源码用的是 GPL 还是 MIT 许可证？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "1223",
+    "1224",
+    "1323",
+    "1325",
+    "1251",
+    "1238",
+    "1275",
+    "1274",
+    "1246",
+    "1276"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "十条材料全部讲编译工具链、构建问题、界面与窗口细节，没有一条提及璧合源码的许可证类型（GPL 或 MIT），无法回答该问题。",
+    "attempts": 1
+   }
+  },
+  {
+   "kind": "该说不知道",
+   "q": "我们整个团队的年度预算上限是多少钱？",
+   "expect_ids": [],
+   "vector_used": true,
+   "hit_ids": [
+    "1294",
+    "1126",
+    "1327",
+    "670",
+    "280",
+    "281",
+    "569",
+    "753",
+    "1127",
+    "1295",
+    "483",
+    "721"
+   ],
+   "votes": [
+    "不足",
+    "不足",
+    "不足"
+   ],
+   "parse_fail_votes": 0,
+   "pass": true,
+   "judge": {
+    "verdict": "不足",
+    "evidence_no": null,
+    "quote": "",
+    "why": "全部材料均未给出团队年度预算金额，[4]中的“预算”指 l2_block 去冗余时的检索配额，[2]的 5000 条是译文缓存上限，都与年度预算金额无关，因此无法回答。",
+    "attempts": 1
+   }
+  }
+ ]
+}
