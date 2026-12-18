@@ -113,7 +113,7 @@
 &nbsp;&nbsp;└─ <span class="lv2">编排层</span>　<span class="tag t-miss">未开始</span>　把一串事连起来<br>
 <br>
 <span class="lv1">璧合</span>（IDE）<br>
-&nbsp;&nbsp;└─ <span class="lv2">一整块客户端</span>　<span class="tag t-run">跑着</span>　13,483 行 Rust（30 个源文件）
+&nbsp;&nbsp;└─ <span class="lv2">一整块客户端</span>　<span class="tag t-run">跑着</span>　13,901 行 Rust（31 个源文件）
 </div>
 
 <table>
@@ -121,7 +121,7 @@
   <tr><td rowspan="3"><b>珠联</b></td><td>记忆层</td><td>记得住：把说过的事存下来、按需要取出来。是<b>一个层</b>，下辖五个库（存真、联想边、炼真、据实、六个 Bot 库）</td><td><span class="tag t-run">跑着</span></td><td>在用代码合计 11653 行 Python（存真 10096 + 据实 1267 + 炼真 290）；存真服务 8890 探活通；1126 条活跃事实；25 题质量闸门全过</td></tr>
   <tr><td>工具层</td><td>能做事：读写文件、跑命令，且按风险分级审批</td><td><span class="tag t-doc">只有方案</span></td><td>企划书写「工具层 在做，第一批只接只读」；参赛说明写「一条都还没接」</td></tr>
   <tr><td>编排层</td><td>把一串事连起来：多步、有阶段、能验收</td><td><span class="tag t-miss">未开始</span></td><td>参赛说明写「未开始」</td></tr>
-  <tr><td><b>璧合</b></td><td>客户端</td><td>人和 AI 共用的编辑器：看文件、改文件、看改动</td><td><span class="tag t-run">跑着</span></td><td><b>13483 行 Rust</b>（30 个源文件，含 1377 行测试）＋130 行 Python；你在天天用、天天报 bug</td></tr>
+  <tr><td><b>璧合</b></td><td>客户端</td><td>人和 AI 共用的编辑器：看文件、改文件、看改动</td><td><span class="tag t-run">跑着</span></td><td><b>13901 行 Rust</b>（31 个源文件，含 1433 行测试）＋130 行 Python；你在天天用、天天报 bug</td></tr>
 </table>
 
 <p class="muted">注意：<b>珠联和璧合是并列的两个产品</b>，不是父子。璧合不是珠联的一部分，它只是一个独立客户端；两者之间靠文件系统说话，不靠代码级调用。</p>
@@ -655,21 +655,21 @@
 
 <section id="bihe">
 <h2>二 · 璧合（IDE）<span class="lvl">珠联之外，独立的一个产品</span></h2>
-<p><span class="tag t-run">跑着</span> <span class="path">projects\products\bihe-desktop\</span>　　<b>13,483 行 Rust</b>（30 个源文件，含 1377 行测试）＋ Python 130 行（对比度检查脚本）</p>
+<p><span class="tag t-run">跑着</span> <span class="path">projects\products\bihe-desktop\</span>　　<b>13,901 行 Rust</b>（31 个源文件，含 1433 行测试）＋ Python 130 行（对比度检查脚本）</p>
 <div class="warn">
 <b>两个数字口径要说清（2026-12-17 核过）。</b><br>
 ① 以前报过「璧合十万行」，是错的——那次统计把 <span class="path">tmp\</span> 里的测试样本算进去了（两万行的性能测试文件、demo 大文件，一共六万四千行）。口径只能是 <span class="path">src\*.rs</span>（含测试），不含 tmp 与 docs 里的样本。<br>
-② 以前是「三个文件：main.rs 11319 + secret.rs 396 + ai.rs 182 = 11897 行」。2026-12-17 把 main.rs 按职责拆成了 30 个源文件（27 刀纯搬移、行为一行没改、每刀 59 项测试全过，最后加了 2 条单测到 61 项）：<b>main.rs 2480 行</b>，其余 29 个文件里最大的 1002 行。加上新文件后总数变成 13,483 行。
+② 以前是「三个文件：main.rs 11319 + secret.rs 396 + ai.rs 182 = 11897 行」。2026-12-17 把 main.rs 按职责拆成了 30 个源文件（27 刀纯搬移、行为一行没改、每刀 59 项测试全过），2026-12-18 加了一个 diff.rs，共 31 个源文件、62 项测试：<b>main.rs 2487 行</b>，其余 30 个文件里最大的 1002 行。总数 13,901 行。
 </div>
 
 <h3>代码是怎么组织的</h3>
 <table>
   <tr><th>分组</th><th>文件与行数</th><th>管什么</th></tr>
-  <tr><td><b>总装与入口</b></td><td><code>main.rs</code> 2480<br><code>app_main.rs</code> 285</td><td>总装：<code>App</code> 结构体与构造、每帧 <code>update</code>（先处理事件与快捷键，再按「顶栏 → 状态栏 → 底部 → 右轨 → 左树 → 编辑区 → 浮层」调各段 <code>draw_*</code>）；入口 <code>run()</code>：命令行参数、单实例、窗口选项（1440×900，最小 960×620，无系统标题栏）</td></tr>
-  <tr><td><b>界面各段（7 个）</b></td><td><code>update_tree.rs</code> 1002<br><code>update_overlays.rs</code> 707<br><code>update_bottom.rs</code> 541<br><code>update_editor.rs</code> 486<br><code>update_side.rs</code> 419<br><code>update_topbar.rs</code> 328<br><code>update_status.rs</code> 123</td><td>左侧文件树、各种浮层、底部五块面板（问题/运行/查找/全项目搜索/git）、编辑区、右轨三选一（大纲/项目地图/AI）、顶栏、状态栏。每段一刀、各自一个文件</td></tr>
+  <tr><td><b>总装与入口</b></td><td><code>main.rs</code> 2487<br><code>app_main.rs</code> 285</td><td>总装：<code>App</code> 结构体与构造、每帧 <code>update</code>（先处理事件与快捷键，再按「顶栏 → 状态栏 → 底部 → 右轨 → 左树 → 编辑区 → 浮层」调各段 <code>draw_*</code>）；入口 <code>run()</code>：命令行参数、单实例、窗口选项（1440×900，最小 960×620，无系统标题栏）</td></tr>
+  <tr><td><b>界面各段（7 个）</b></td><td><code>update_tree.rs</code> 1002<br><code>update_overlays.rs</code> 707<br><code>update_bottom.rs</code> 541<br><code>update_editor.rs</code> 606<br><code>update_side.rs</code> 419<br><code>update_topbar.rs</code> 328<br><code>update_status.rs</code> 123</td><td>左侧文件树、各种浮层、底部五块面板（问题/运行/查找/全项目搜索/git）、编辑区、右轨三选一（大纲/项目地图/AI）、顶栏、状态栏。每段一刀、各自一个文件</td></tr>
   <tr><td><b>App 方法（7 个）</b></td><td><code>app_files.rs</code> 323<br><code>app_state.rs</code> 250<br><code>app_ai.rs</code> 188<br><code>app_fs_ops.rs</code> 155<br><code>app_git.rs</code> 138<br><code>app_nav.rs</code> 107<br><code>app_cmd.rs</code> 46</td><td>文件与标签（打开/保存/重读/关标签/切编码）、状态与落盘、AI 动作、文件增删改、git、跳转与查找、设置与运行命令</td></tr>
-  <tr><td><b>工具与数据（13 个）</b></td><td><code>outline.rs</code> 950<br><code>ui_widgets.rs</code> 683<br><code>text_edit.rs</code> 430<br><code>project_ops.rs</code> 412<br><code>secret.rs</code> 396<br><code>tree.rs</code> 270<br><code>editor_metrics.rs</code> 268<br><code>doc.rs</code> 246<br><code>theme.rs</code> 217<br><code>file_ops.rs</code> 216<br><code>ai.rs</code> 182<br><code>panel.rs</code> 180<br><code>ai_panel.rs</code> 78</td><td>符号解析（一套口径喂大纲与项目地图）、控件小工具、纯文本函数、扫盘/搜索/命令分档、密钥与配置、文件树数据层、编辑器测量与探针、编码与换行、配色、文件操作、模型调用、面板枚举、AI 状态与提案解析</td></tr>
-  <tr><td><b>测试</b></td><td><code>tests.rs</code> 1377</td><td>61 条单元测试（纯逻辑单测 + 交互规则守卫）</td></tr>
+  <tr><td><b>工具与数据（14 个）</b></td><td><code>outline.rs</code> 950<br><code>ui_widgets.rs</code> 683<br><code>text_edit.rs</code> 430<br><code>project_ops.rs</code> 412<br><code>secret.rs</code> 396<br><code>tree.rs</code> 270<br><code>editor_metrics.rs</code> 268<br><code>doc.rs</code> 246<br><code>diff.rs</code> 235<br><code>theme.rs</code> 217<br><code>file_ops.rs</code> 216<br><code>ai.rs</code> 182<br><code>panel.rs</code> 180<br><code>ai_panel.rs</code> 78</td><td>符号解析（一套口径喂大纲与项目地图）、控件小工具、纯文本函数、扫盘/搜索/命令分档、密钥与配置、文件树数据层、编辑器测量与探针、编码与换行、外部改动并排对比、配色、文件操作、模型调用、面板枚举、AI 状态与提案解析</td></tr>
+  <tr><td><b>测试</b></td><td><code>tests.rs</code> 1433</td><td>62 条单元测试（纯逻辑单测 + 交互规则守卫）</td></tr>
   <tr><td><b>脚本</b></td><td><code>tools\contrast-check.py</code> 130</td><td>配色对比度检查（开发时用）</td></tr>
 </table>
 <p class="muted"><b>结构的变化：</b>拆分前是一万一千行全在一个 main.rs 里——按「改一件事只动一个地方」这条规矩不合格，改文件树要去翻和窗口有关的那一大坨。2026-12-17 拆完之后，出问题或改功能，行号都能直接指到某个模块。逐文件一句话的分工对照在项目 <span class="path">README.md</span> 的「源码模块分工」一节。</p>
@@ -772,8 +772,9 @@
   <li>两行同时显示选中蓝色（已修：两处各读一份状态，改成都认实时值）</li>
   <li>顶栏挤错位（已修：按使用频次决定收起顺序）</li>
   <li>标签栏视觉（已改：圆角不铺底色、叉号加大、间距加宽；之后又改成内描边 + 内边距 8，框高 24）</li>
-  <li><b>大纲点击不能快速定位</b>（已修，2026-12-17：① 点击从只挂在名字上改成整行任意位置可点；② 跳行后把目标行滚进可见区居中；新增两条单测，共 61 项）</li>
+  <li><b>大纲点击不能快速定位</b>（已修，2026-12-17：① 点击从只挂在名字上改成整行任意位置可点；② 跳行后把目标行滚进可见区居中；新增两条单测；2026-12-18 外部改动差异审阅又加一条，共 62 项）</li>
   <li>main.rs 一万多行挤在一个文件里（已拆：30 个源文件、main.rs 2480 行，2026-12-17）</li>
+  <li>外部改动只能二选一（已改，2026-12-18：提示条多一个「查看改动」，展开是并排对比——左「编辑器里的版本」、右「磁盘上的版本」，改了的行左右成对、绿=磁盘改成的样子、红=编辑器里被换掉的行，没改的中间段收成省略行；看完再选「接受外部改动（重新载入）」或「保留我的」，对比数据复用底部 git diff 那套配色，不引新依赖；新增 diff.rs 纯函数与 1 条单测）</li>
 </ul>
 <p class="muted"><b>没真机点过的（未验）</b>：<code>.py</code>/<code>.js</code> 文件的大纲层级（目前只有单测）、项目地图里点一条落到那一行、筛选结果的实拍。按规矩标未验，不写成已完成。另外，单测覆盖的是「行命中区拆分」与「行首字符换算」两个纯函数，滚动定位本身是 2026-12-17 在安装版上用 <code>main.rs</code> 点行号 1711 与徽标 1743 实测过的。</p>
 </section>
@@ -883,7 +884,7 @@ AI 在命令行里改文件<br>
   <tr><td>质量闸门</td><td class="path">memory\存真\eval\</td><td>25 道题（四类）、跑分脚本、每轮报告</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>联想边</td><td class="path">memory\存真\state\assoc.db</td><td>共召次数 9356 条、经验边 1188 条</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>服务</td><td>本机 8890 端口</td><td>上面那套的 HTTP 接口</td><td><span class="tag t-run">跑着</span></td></tr>
-  <tr><td>璧合客户端</td><td class="path">projects\products\bihe-desktop\src\</td><td>30 个源文件（入口 main.rs 2480 行）：界面、编辑、文件树、会话保存</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>璧合客户端</td><td class="path">projects\products\bihe-desktop\src\</td><td>31 个源文件（入口 main.rs 2487 行）：界面、编辑、文件树、会话保存</td><td><span class="tag t-run">跑着</span></td></tr>
 </table>
 <div class="note"><b>关于边，已经查清了</b>（2026-12-12）：不是「两套重复」，是<b>三种不同来源的边</b>——主库 5628 条是活的结构边（检索时真的沿它走），联想库 9356 条共现计数是「只写不读」（设计如此，等基线造出来才让它参与打分），另 1188 条共现边是手动跑出来的实验残留。三种各司其职，没有重复。</div>
 </section>
