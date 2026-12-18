@@ -1,0 +1,2487 @@
+#![windows_subsystem = "windows"]
+
+//! 璧合 —— 独立运行的代码编辑与 AI 协作工具。
+//!
+//! 本版新增：配置与密钥（DPAPI 加密存本地）、模型连接测试、运行命令三档、项目地图、全项目搜索。
+//!
+//! 设计取舍：
+//! - 每打开一个文件就是一个 Doc，各自记住自己的文本与「已保存版本」，
+//!   切标签不会丢掉未保存的改动。
+//! - 文件操作走系统的标准接口（create/rename/remove），删除前必须二次确认。
+//! - 密钥只在内存里以明文存在，落盘一律是 DPAPI 密文；任何界面文案都不回显密钥。
+
+mod ai;
+mod outline;
+mod secret;
+mod update_side;
+mod update_status;
+mod update_tree;
+mod update_editor;
+mod update_overlays;
+mod update_bottom;
+mod update_topbar;
+mod app_cmd;
+mod app_main;
+mod app_nav;
+mod app_fs_ops;
+mod app_state;
+mod app_git;
+mod app_files;
+mod app_ai;
+mod ai_panel;
+use ai_panel::*;
+mod panel;
+use panel::*;
+mod tree;
+use tree::*;
+mod doc;
+use doc::*;
+mod theme;
+mod diff;
+mod text_edit;
+mod file_ops;
+mod project_ops;
+mod editor_metrics;
+use editor_metrics::*;
+mod ui_widgets;
+use ui_widgets::*;
+use project_ops::*;
+use file_ops::*;
+use text_edit::*;
+use theme::*;
+
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+/// 图标字体族名（Segoe MDL2 Assets）
+const ICON_FAMILY: &str = "icons";
+
+/// 把窗口标题栏也切成深色。Windows 自己不跟应用的主题走，
+/// 不调这一下，深色界面顶上会压一条白条。
+#[cfg(windows)]
+fn set_dark_titlebar() -> bool {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let title: Vec<u16> = "璧合\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        let on: i32 = 1;
+        // 20 = Windows 11 的 DWMWA_USE_IMMERSIVE_DARK_MODE，19 是 Win10 的旧编号
+        let r = DwmSetWindowAttribute(hwnd, 20, &on as *const i32 as *const _, 4);
+        if r != 0 {
+            let r2 = DwmSetWindowAttribute(hwnd, 19, &on as *const i32 as *const _, 4);
+            if r2 != 0 {
+                return false;
+            }
+        }
+        // 拆掉系统边框后还得让 DWM 把四角磨圆，否则是个直角方块
+        let round: i32 = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, 33, &round as *const i32 as *const _, 4);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn set_dark_titlebar() -> bool {
+    true
+}
+
+
+thread_local! {
+    // 只在尺寸或最大化状态变化时才重设窗口区域，别每帧都调
+    static LAST_REGION: std::cell::Cell<Option<((u32, u32), bool)>> = std::cell::Cell::new(None);
+}
+
+/// 把窗口本身裁成圆角：拆掉系统标题栏之后，客户区是方的，面板会一直画到直角，
+/// DWM 的圆角也就看不出来了。这里直接给窗口设圆角区域，四角真的被切掉。
+#[cfg(windows)]
+fn set_round_region(w: u32, h: u32, rounded: bool) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+    let title: Vec<u16> = "璧合\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return false;
+        }
+        if !rounded {
+            SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            return true;
+        }
+        // 尺寸一律问系统要真实像素：界面的逻辑尺寸乘了 DPI 缩放，
+        // 拿逻辑尺寸去设区域会把窗口裁掉一大块（1.5 倍缩放下只剩四分之一）。
+        let _ = (w, h);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        const D: i32 = 20; // 直径 20 ≈ 半径 10：6 太浅，看着还像方的，Windows 11 自己也是这个量级
+        let rgn = CreateRoundRectRgn(0, 0, rc.right - rc.left + 1, rc.bottom - rc.top + 1, D, D);
+        if rgn.is_null() {
+            return false;
+        }
+        SetWindowRgn(hwnd, rgn, 1);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn set_round_region(_w: u32, _h: u32, _rounded: bool) -> bool {
+    true
+}
+
+
+/// 分词器内部两处分配的计数（只在测试构建里统计，正式产物一行都不留）：
+/// 每行那份 `Vec<char>`、以及每个片段那份 `String`。
+#[cfg(test)]
+static TOK_CHARS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOK_CHARS_B: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOK_STR_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TOK_STR_B: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn note_token_string(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TOK_STR_N.fetch_add(1, Relaxed);
+    TOK_STR_B.fetch_add(bytes, Relaxed);
+}
+
+#[cfg(test)]
+fn note_line_chars(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TOK_CHARS_N.fetch_add(1, Relaxed);
+    TOK_CHARS_B.fetch_add(bytes, Relaxed);
+}
+
+/// 性能自检用的计数分配器：只在测试构建里装上，正式产物不受影响。
+/// 用来回答「这一帧里整段文本被拷了几次」——一次整段拷贝必然是一次与文本等长的分配。
+#[cfg(test)]
+struct CountingAlloc;
+
+#[cfg(test)]
+static A_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static A_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static A_BIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static A_BIG_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+#[cfg(test)]
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        use std::sync::atomic::Ordering::Relaxed;
+        A_COUNT.fetch_add(1, Relaxed);
+        A_BYTES.fetch_add(l.size(), Relaxed);
+        if l.size() >= A_BIG_LIMIT.load(Relaxed) {
+            A_BIG.fetch_add(1, Relaxed);
+        }
+        std::alloc::System.alloc(l)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, l: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, l)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static THE_ALLOC: CountingAlloc = CountingAlloc;
+
+/// 超过这个行数就降级高亮：整篇只一种颜色，不做分词着色。
+/// 依据（2026-12-06 实测，2 万行）：分词占改字那一帧 52 毫秒，排版占 16，egui 建 galley 占其余；
+/// 降级之后省下的是分词那一段，文字本身一字不变，只是没有颜色。
+const DEGRADE_HIGHLIGHT_LINES: usize = 10_000;
+
+/// 帧日志：只有设了 BIHE_FRAME_LOG=<文件> 才写。用来在**真程序**里确认
+/// 「先画骨架、下一帧再整篇排版」这个先后是真实发生的，而不是两条路各测各的。
+/// 平时不设这个变量，一行都不写。
+static LOG_NEXT_LAYOUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn log_t0() -> std::time::Instant {
+    use std::sync::OnceLock;
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    *T0.get_or_init(std::time::Instant::now)
+}
+fn frame_log(msg: &str) {
+    let Ok(path) = std::env::var("BIHE_FRAME_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{:>8.3} ms  {}", log_t0().elapsed().as_secs_f64() * 1000.0, msg);
+    }
+}
+
+const HIT: f32 = 44.0;
+const VIS: f32 = 28.0;
+
+/// 快捷键表：设置里照这张表显示，代码里的按键判断也照着它写。
+/// 只有这一份口径——改了键位必须同时改这里，否则界面上的说法就成了谎话。
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+S", "保存当前文件（保存后才跑检查）"),
+    ("Ctrl+P", "按文件名快速打开"),
+    ("Ctrl+D", "复制当前行"),
+    ("Ctrl+Shift+K", "删除当前行"),
+    ("Alt+↑ / Alt+↓", "把当前行上下移动"),
+    ("Ctrl+F", "在当前文件里查找"),
+    ("Ctrl+Shift+F", "全项目搜索"),
+    ("Ctrl+G", "git 改动面板"),
+    ("Ctrl+Shift+G", "跳到指定行"),
+    ("Ctrl+W", "关闭当前标签（有改动会先问）"),
+    ("Ctrl+Tab", "切到下一个标签"),
+    ("Ctrl+/", "注释切换（按扩展名选注释符）"),
+    ("Ctrl+M", "跳到配对的括号"),
+    ("Ctrl+1 / 2 / 3", "AI：解释 / 补注释 / 修改选中段"),
+    ("Ctrl+Alt+1", "布局：专注（收起文件栏与所有面板）"),
+    ("Ctrl+Alt+2", "布局：结构（文件栏 + 大纲）"),
+    ("Ctrl+Alt+3", "布局：全开（文件栏 + AI + 问题）"),
+    ("Esc", "关掉右键菜单；在文件树里把焦点交还编辑器"),
+];
+
+
+/// 起子进程时不要弹控制台窗口。
+/// 璧合自己是窗口程序，但命令行子进程默认会新建控制台——启动时调 git 就是那几个闪一下的黑框。
+#[cfg(windows)]
+fn no_window(mut cmd: std::process::Command) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn no_window(cmd: std::process::Command) -> std::process::Command {
+    cmd
+}
+
+/// 把已有控件的命中区撑到至少 44×44，视觉一点不变。
+/// 标签页的关闭叉、文件树的收起按钮这类只能画小的地方用它，
+/// 不然要么命中区不达标，要么为了达标把界面撑胖。
+
+/// 单实例守卫：桌面上点几次图标就起几个进程，用户看到的就是「一堆窗口」。
+/// 用一把命名互斥锁判断；已经在跑的那个直接把窗口提到前面，新进程立刻退出。
+fn already_running() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let mut name: Vec<u16> = "Local\\bihe-single-instance\0".encode_utf16().collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_mut_ptr());
+        if handle.is_null() {
+            // 拿不到锁就不要拦用户，宁可多开一个窗口也别打不开
+            return false;
+        }
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            // 句柄故意不关：进程活着锁就在，进程退出系统自己收回
+            return false;
+        }
+        // 已有实例：把它的窗口提到前面再退出
+        let mut title: Vec<u16> = "璧合\0".encode_utf16().collect();
+        let hwnd = FindWindowW(std::ptr::null(), title.as_mut_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        true
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    app_main::run()
+}
+
+#[derive(Default)]
+struct CheckResult {
+    ran: bool,
+    ok: bool,
+    cmd: String,
+    output: String,
+    /// 从输出里认出「第几行出了什么」，点一下能跳过去
+    items: Vec<(usize, String)>,
+}
+
+/// 从检查命令的输出里找出「第几行、什么毛病」。
+/// 只认三种常见写法：Python 的 `File "x.py", line 12`、node 的 `x.js:12:5`、
+/// cargo 的 `--> src/x.rs:12:5`。认不出就留空，绝不硬凑行号。
+fn parse_diagnostics(output: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut pending_msg = String::new();
+
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("error") || t.starts_with("warning") || t.starts_with("错误") {
+            pending_msg = t.chars().take(160).collect();
+        }
+
+        // cargo: --> src/main.rs:12:5
+        if let Some(rest) = t.strip_prefix("-->") {
+            if let Some((n, _)) = split_line_col(rest.trim()) {
+                out.push((n, pending_msg.clone()));
+                pending_msg.clear();
+                continue;
+            }
+        }
+
+        // python: File "x.py", line 12
+        if t.starts_with("File \"") {
+            if let Some(idx) = t.find(", line ") {
+                if let Ok(n) = t[idx + 7..].trim().parse::<usize>() {
+                    out.push((n, String::new()));
+                    continue;
+                }
+            }
+        }
+
+        // node: /path/x.js:12:5 或 x.js:12
+        if t.contains(".js:") || t.contains(".ts:") || t.contains(".mjs:") {
+            if let Some((n, _)) = split_line_col(t) {
+                out.push((n, String::new()));
+            }
+        }
+    }
+    // 同一条消息后面紧跟的行号已经配上；没配到消息的留空。
+    out.dedup_by(|a, b| a.0 == b.0);
+    out.truncate(200);
+    out
+}
+
+/// 从 `x.rs:12:5` / `x.js:12` 里取出行号。有列号时返回 (行, 列)，没有就是 (行, 0)。
+fn split_line_col(s: &str) -> Option<(usize, usize)> {
+    let mut parts = s.rsplitn(3, ':');
+    let last = parts.next()?.trim();
+    let mid = parts.next();
+    let n: usize = last.parse().ok()?;
+    if let Some(m) = mid {
+        if let Ok(line) = m.trim().parse::<usize>() {
+            return Some((line, n));
+        }
+    }
+    Some((n, 0))
+}
+
+
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
+fn file_hash(p: &Path) -> Option<u64> {
+    std::fs::read(p).ok().map(|b| hash_bytes(&b))
+}
+
+/// 来源记录里的键统一用正斜杠，免得 Windows 的反斜杠与文件里的写法对不上。
+fn rel_key(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+        .replace('\\', "/")
+}
+
+/// 改动来源记录：存在工作区的 `.beadlink\prov.json`，跟着工作区走，不进版本库。
+/// 现在只记「AI 写了哪几行」；人改的行还没法精确到行，界面上不假装有。
+fn prov_path(root: &Path) -> PathBuf {
+    root.join(".beadlink").join("prov.json")
+}
+
+fn load_prov(root: &Path) -> serde_json::Value {
+    std::fs::read_to_string(prov_path(root))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({ "files": {} }))
+}
+
+fn record_ai_lines(root: &Path, rel: &str, from: usize, to: usize) -> bool {
+    let mut v = load_prov(root);
+    let Some(files) = v.get_mut("files").and_then(|f| f.as_object_mut()) else {
+        return false;
+    };
+    let entry = files
+        .entry(rel.to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    let Some(arr) = entry.as_array_mut() else {
+        return false;
+    };
+    arr.push(serde_json::json!({ "from": from, "to": to, "by": "ai" }));
+    let p = prov_path(root);
+    if let Some(dir) = p.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+    }
+    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default()).is_ok()
+}
+
+/// 把一个文件里 AI 改过的行合并成「20-25、30」这样的说明。
+fn ai_lines_of(root: &Path, rel: &str) -> String {
+    let v = load_prov(root);
+    let Some(arr) = v["files"][rel].as_array() else {
+        return String::new();
+    };
+    let mut segs: Vec<(usize, usize)> = arr
+        .iter()
+        .filter_map(|s| {
+            let f = s["from"].as_u64()? as usize;
+            let t = s["to"].as_u64()? as usize;
+            Some((f, t))
+        })
+        .collect();
+    if segs.is_empty() {
+        return String::new();
+    }
+    segs.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (f, t) in segs {
+        match merged.last_mut() {
+            Some(last) if f <= last.1 + 1 => last.1 = last.1.max(t),
+            _ => merged.push((f, t)),
+        }
+    }
+    merged
+        .iter()
+        .map(|(f, t)| {
+            if f == t {
+                format!("{f}")
+            } else {
+                format!("{f}-{t}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+struct Hit {
+    path: PathBuf,
+    line: usize,
+    text: String,
+}
+
+/// 全项目搜索的状态。范围、预算、排序口径与网页版一致：
+/// 代码文件排前、文档排后，同组按修改时间倒序；超预算就停并明说结果不全。
+#[derive(Default)]
+struct SearchState {
+    query: String,
+    hits: Vec<Hit>,
+    info: String,
+}
+
+/// 项目地图里的一个文件：路径 + 它的符号树（与当前文件大纲同一套解析）。
+struct MapFile {
+    path: PathBuf,
+    syms: Vec<outline::Sym>,
+}
+
+/// 项目地图的状态。与「当前文件大纲」共用同一套识别口径，但范围是全项目，
+/// 所以界面上必须分开写，两个数字口径不同。
+#[derive(Default)]
+struct MapState {
+    files: Vec<MapFile>,
+    info: String,
+}
+
+
+/// 仓库的 git 状态：分支名 + 每个文件的改动标记（M/A/D/U/R）
+#[derive(Default)]
+struct GitInfo {
+    branch: String,
+    marks: std::collections::HashMap<String, char>,
+    /// 按路径排好的改动清单，面板里直接照这个列
+    files: Vec<(String, char)>,
+    /// 每个文件新增/删除的行数，清单里跟在文件名后面
+    numstat: std::collections::HashMap<String, (u32, u32)>,
+}
+
+struct App {
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    /// 目录列表（含空目录），与 files 一起构成树
+    dirs: Vec<PathBuf>,
+    tabs: Vec<Doc>,
+    active: usize,
+    status: String,
+    check: CheckResult,
+
+    /// 顶栏左上角那枚标记（与窗口图标同图）
+    brand_tex: Option<egui::TextureHandle>,
+    /// git 分支与改动标记，随文件树一起刷新
+    git: GitInfo,
+    /// 关闭前的确认：哪个标签要关、还是整个程序要退出
+    pending_close: Option<CloseAsk>,
+    /// git 面板：改动清单与当前看的那份 diff
+    git_panel: bool,
+    git_diff_path: String,
+    git_diff_text: String,
+    /// 程序启动的时刻：用来放一段很短的开场，过去就再也不显示
+    /// 深浅切换时的过渡：旧底色、起始时刻、以及从哪个点向外扩散
+    /// 当前这一帧要用的整套色板（深浅之间插出来的）与进度（0＝浅、1＝深）
+    pal: Palette,
+    theme_t: f32,
+    /// 正在走的过渡：(起点进度, 终点进度, 开始时刻)。过渡期间来的请求收进 dark_mode，
+    /// 等这一段走完再朝最终目标走下一段——不叠第二层。
+    theme_anim: Option<(f32, f32, std::time::Instant)>,
+    /// 左侧文件栏宽度：固定值，不跟内容走
+    tree_w: f32,
+    /// 文件树的筛选词：打字即过滤
+    tree_filter: String,
+    /// 整个文件栏是否收起
+    tree_collapsed: bool,
+    /// 文件树的键盘选择：可见行的序号（不是文件序号），None 表示还没用键盘选过。
+    /// 键盘导航（↑↓←→ / Enter / Home / End）改的是它，鼠标点行也会同步过来。
+    tree_sel: Option<usize>,
+    /// 键盘焦点是否在文件树上：点了行、或按过方向键就为真；点编辑区或 Esc 变假。
+    /// 没有它就不知道方向键该归谁——归树还是归编辑器。
+    tree_focus: bool,
+    dark_visuals: Option<egui::Visuals>,
+    light_visuals: Option<egui::Visuals>,
+    dark_mode: bool,
+
+    quick_open: bool,
+    quick_query: String,
+
+    /// 底板当前开的那一种；None 就是关着。四选一由这个字段保证。
+    bottom: Option<BottomView>,
+    run_cmd: String,
+    run_out: String,
+    pending_run: Option<String>,
+    pending_why: String,
+
+    /// 替换面板：查找词、替换词、上一次替换前的全文（给自己留的撤销点）
+    replace_open: bool,
+    replace_with: String,
+    replace_note: String,
+    /// 全项目替换的替换词
+    search_replace: String,
+    /// 替换窗刚打开：下一帧把焦点交给查找框
+    replace_focus: bool,
+    /// 上一次全项目替换前的快照（路径, 旧内容），用来整批撤销
+    replace_snapshot: Vec<(PathBuf, String)>,
+    /// 启动时后台扫盘的结果通道：先出窗口、再填树，别让首帧等两秒
+    scan_rx: Option<std::sync::mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
+    /// 双击间隔只设一次
+    dbl_click_set: bool,
+    /// 要在树里亮出来的那一行（启动恢复、切换标签跟随都走它）。
+    /// 只记路径：行号会随展开状态变。
+    tree_reveal: Option<PathBuf>,
+    /// 第一帧只记录当前标签、不触发跟随（启动时 tabs 可能还没恢复好）
+    tree_follow_ready: bool,
+    /// 上一帧的当前标签文件：变了才做「树跟随」
+    last_active_path: Option<PathBuf>,
+    /// 顶栏布点诊断用：上一次记下来的（可用宽度, 留下的格子）。
+    /// 只在它们变了时写一条日志——每帧都写会把日志刷成一片，反而看不出哪次是真的变了。
+    top_probe: Option<(i32, Vec<TopSlot>)>,
+    /// F2 重命名针对的是树里选中的那一行（不一定是当前标签）
+    rename_target: Option<PathBuf>,
+    /// 展开状态与选中行上次落盘的时刻，按秒节流
+    tree_state_at: Option<std::time::Instant>,
+    /// 文件树的行缓存：键没变就直接用，不再每帧重新摊一次树
+    tree_rows: Vec<TreeRow>,
+    tree_key: Option<TreeKey>,
+    /// 文件清单的代号，refresh() 每跑一次加一
+    files_gen: u64,
+    /// 上次没存下来的草稿（路径, 内容），启动时读出来问一句要不要恢复
+    drafts: Vec<(PathBuf, String)>,
+    /// 草稿提示被别的浮层让过位：不再自动弹，免得一直压在最底下
+    drafts_closed: bool,
+    /// 程序化改动（行操作、注释切换这类一次性整段替换）的撤销栈：
+    /// 每项是（文件路径, 改之前的全文, 改之前的选区）。
+    /// egui 自带的 Undoer 不留这种撤销点，所以自己记一份；Ctrl+Z 先还这里。
+    prog_undo: Vec<(PathBuf, String, (usize, usize))>,
+    /// 上次写草稿时的（活动标签, 文本哈希）：没变就不重复写盘
+    draft_hash: Option<(usize, u64)>,
+    /// 上一帧窗口是不是前台：只有「从别处切回来」那一刻才查盘
+    was_focused: bool,
+    /// 上次做指纹比对的时间（2 秒一次）
+    last_disk_poll: std::time::Instant,
+    reload_external: bool,
+    keep_mine: bool,
+    /// 外部改动审阅：提示条里的并排对比面板是否展开
+    ext_review_open: bool,
+    /// 展开时缓存的一份对比（路径 + 两边文本指纹 + 折叠后的行），没变就不重算
+    ext_review: Option<diff::ReviewCache>,
+    find_query: String,
+    find_info: String,
+    find_hits: Vec<usize>,
+    find_idx: usize,
+    /// 编辑器控件的 id，用来把光标挪到指定行。
+    editor_id: Option<egui::Id>,
+    find_demo_done: bool,
+    /// 右键菜单弹出的位置与它指向的行
+    ctx_menu: Option<(egui::Pos2, usize)>,
+    /// 右键时要作用的行范围（有选中就用选中的范围，否则就是那一行）
+    ctx_range: Option<(usize, usize)>,
+    ctx_demo_done: bool,
+    sel_demo_done: bool,
+    titlebar_done: bool,
+
+    /// 右轨当前开的那一种；None 就是关着。三选一由这个字段保证。
+    right: Option<RightView>,
+    map: MapState,
+
+    dialog: FileDialog,
+    confirm_delete: Option<DelAsk>,
+
+    search: SearchState,
+
+    cfg: secret::Config,
+    api_key: String,
+    show_settings: bool,
+    base_input: String,
+    model_input: String,
+    beadlink_input: String,
+    key_input: String,
+    ai_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_test_out: String,
+
+    ai_task: AiTask,
+    ai_lines: String,
+    ai_inst: String,
+    ai_out: String,
+    ai_state: AiState,
+    ai_stream: Option<(
+        std::sync::mpsc::Receiver<ai::StreamMsg>,
+        Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    /// 多文件改动：逐个等候确认，确认前不碰任何文件
+    proposals: Vec<Proposal>,
+    /// 编辑器最近一次的选区（字符下标范围），用来把「选中哪几行」算出来。
+    last_sel: Option<(usize, usize)>,
+    prov_dirty: bool,
+    prov_note: String,
+    cmds: ProjectCmds,
+    wrap_code: bool,
+    /// 折叠起来的目录（点一下目录行就收起/展开）
+    collapsed_dirs: std::collections::HashSet<PathBuf>,
+    /// 当前文件大纲：顶部筛选框 + 折叠的符号（键是符号路径如 `0.2`，不按行号——
+    /// 行号一改折叠就错位）。
+    outline_filter: String,
+    outline_fold: std::collections::HashSet<String>,
+    /// 大纲缓存：(路径, 文本指纹, 符号树, 来源)。文本没变就不重新解析。
+    outline_cache: Option<(PathBuf, u64, Vec<outline::Sym>, outline::SymSource)>,
+    /// 项目地图：筛选框 + 折叠的目录/文件/符号。
+    map_filter: String,
+    map_fold: std::collections::HashSet<String>,
+    map_dir_fold: std::collections::HashSet<PathBuf>,
+    /// 点了符号以后要跳的行（1 起）。等编辑器这一帧画完、拿到新标签的编辑器 id 再跳。
+    pending_jump: Option<usize>,
+    /// 跳行之后要把目标行滚进可见区（居中）。等编辑器排版出来、拿到那一行的真实位置再滚。
+    scroll_to_line: Option<usize>,
+    /// 大文件打开时要先让窗口出来：这一帧只画骨架，排版留给下一帧
+    defer_paint: bool,
+    /// 「新建文件夹」的落点：右键点的那一层，或者当前选中的目录
+    dir_menu_target: Option<std::path::PathBuf>,
+    dialog_parent: Option<std::path::PathBuf>,
+    /// 对话框刚打开：下一帧把焦点交给输入框
+    dialog_focus: bool,
+    /// 刚建完文件夹：把树滚到选中那一行，别让它停在看不见的地方
+    tree_scroll_to_sel: bool,
+    /// 滚动抽搐诊断：上一帧（上一趟绘制）滚动区自己的偏移量，连带那一趟的趟号。
+    /// 带上趟号是因为同一帧里界面可能被画两趟，同一趟里比出来的差值永远是 0，
+    /// 会得出「没人动过」的假结论。
+    tree_scroll_prev_off: Option<(u64, egui::Vec2)>,
+    /// 上一帧把滚轮从「面板上半截」转给了列表：下一帧日志据此把偏移的变化记成 panel-fwd，
+    /// 不然那一下会被误记成 unknown（没人给却自己动了）。
+    tree_scroll_fwd_pending: bool,
+    /// 「谁在改这个文件」的状态文件：最近读到的时间与原文，用来按秒节流、按内容去重
+    agent_act_at: Option<std::time::Instant>,
+    agent_act_raw: String,
+    agent_act: Option<AgentAct>,
+    /// 自检用：第一帧有编辑器时跳到这一行
+    pending_goto: Option<usize>,
+    /// 缩进宽度：2 / 4 / 8 三档
+    indent_w: usize,
+    /// 回车后要补的缩进（下一帧用）
+    auto_indent_pending: Option<String>,
+    /// 跨帧复用同一份排版结果：文本不变就不重新分词与布局
+    galley_cache: GalleyCache,
+}
+
+
+
+
+/// 在资源管理器中显示：交给系统的 explorer，不自己写文件管理器。
+/// 用 `/select,<路径>` 让资源管理器直接选中它——这是各版 Windows 都认的那个开关。
+/// 路径里有空格不加引号会断成两截，所以整串当**一个**参数传（Command 会自己加引号）。
+/// 「在资源管理器中显示」的日志。
+///
+/// 以前只往 BIHE_TREE_LOG 写，可用户正常启动时那个变量没设，于是真机上一条都没有。
+/// 现在默认写 `%LOCALAPPDATA%\bihe\reveal.log`，设了变量就写变量指的文件。
+
+
+
+/// 一个文件该把文件树切到哪：往上找最近的、带 `.git` 或 `Cargo.toml` 的目录；
+/// 找不到就用它所在的目录。打不开的文件（没有父目录）返回 None。
+///
+/// 为什么要这样：文件树的根一直是「启动参数或当前目录」，跟正在打开的文件毫无关系。
+/// 于是会出现「状态栏写着已打开 bihe-desktop\Cargo.toml，左边列的却是插件目录的 5 个文件」，
+/// 搜也搜不到、点也点不着。根必须跟着文件走。
+fn project_root_for(file: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = file.parent()?;
+    for anc in dir.ancestors() {
+        if anc.join(".git").exists() || anc.join("Cargo.toml").exists() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    Some(dir.to_path_buf())
+}
+
+/// 草稿目录：%LOCALAPPDATA%\bihe\draft。进程被强杀时唯一还能留下东西的地方。
+/// 磁盘指纹：修改时间（秒）与长度。只 stat，不读全文，微秒级。
+/// 外部改动检测先比这个，指纹变了才去读文件算哈希。
+fn disk_fp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let secs = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((secs, m.len()))
+}
+
+
+/// 写一行调试日志（只有设了 BIHE_NEWDIR_LOG 才写）。
+fn ext_log(msg: &str) {
+    let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 按键自检日志：设了 `BIHE_KEY_LOG=<文件>` 就写那儿，没设就写 `%LOCALAPPDATA%\bihe\key.log`。
+/// 用来分开回答两件事——egui 到底收到了哪个键、快速打开面板有没有被画出来。
+/// 跟 `tree_log` 共用一套兜底形状：真机不设环境变量，只认变量等于这个开关不存在。
+fn key_log(msg: &str) {
+    let path = match std::env::var("BIHE_KEY_LOG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => match std::env::var("LOCALAPPDATA") {
+            Ok(base) => std::path::PathBuf::from(base).join("bihe").join("key.log"),
+            Err(_) => std::env::temp_dir().join("bihe").join("key.log"),
+        },
+    };
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(m) = std::fs::metadata(&path) {
+        if m.len() > 2_000_000 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 文件树滚动诊断日志。设了 `BIHE_SCROLL_LOG=<文件>` 就写那儿，
+/// 否则默认写 `%LOCALAPPDATA%\bihe\scroll.log`——以前把开关挂在环境变量上，
+/// 真机正常启动时变量没设，结果一条日志都拿不到，只好靠猜（见 reveal_log 那段注释）。
+///
+/// 文件超过 2 MB 就清空重写：诊断只看最近这一小段，不让它无限长。
+fn scroll_log(msg: &str) {
+    use std::io::Write;
+    let path = match std::env::var("BIHE_SCROLL_LOG") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => {
+            let base = std::env::var("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            base.join("bihe").join("scroll.log")
+        }
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(m) = std::fs::metadata(&path) {
+        if m.len() > 2_000_000 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 快捷键判定的唯一入口：只看**按键事件自带的修饰键**，不看帧级 `i.modifiers`。
+///
+/// 真机实测（2026-12-07）：同一帧里事件的 `modifiers` 已经是 COMMAND，帧级的
+/// `i.modifiers` 还是 `Modifiers::NONE`，于是 `mods && key_pressed(P)` 永远不成立——
+/// Ctrl+P 打不开快速打开面板就是这个原因。`consume_key` 比对的是事件自带的修饰键
+/// （egui-0.29 input_state/mod.rs 的 count_and_consume_key），不吃帧级状态；
+/// 命中后把事件吃掉，同一个键不会再被后面处理第二遍。
+fn hit(ctx: &egui::Context, mods: egui::Modifiers, key: egui::Key) -> bool {
+    ctx.input_mut(|i| i.consume_key(mods, key))
+}
+
+fn draft_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("bihe").join("draft")
+}
+
+/// 一份草稿的键：文件路径的哈希。文件名里不能带路径，所以用哈希不用原名。
+fn draft_key(path: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.display().to_string().hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// 草稿文件内容：第一行是原文件路径，剩下的是正文。
+/// 一行路径 + 全文，比两份文件简单，也不怕写一半。
+fn write_draft(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let dir = draft_dir();
+    std::fs::create_dir_all(&dir)?;
+    let body = format!("{}\n{text}", path.display());
+    std::fs::write(dir.join(draft_key(path)), body)
+}
+
+fn drop_draft(path: &std::path::Path) {
+    let _ = std::fs::remove_file(draft_dir().join(draft_key(path)));
+}
+
+/// 启动时把草稿目录里剩下的都读出来：每一个都代表「上次没存下来的内容」。
+fn load_drafts() -> Vec<(std::path::PathBuf, String)> {
+    let Ok(rd) = std::fs::read_dir(draft_dir()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let Ok(body) = std::fs::read_to_string(e.path()) else { continue };
+        let mut it = body.splitn(2, '\n');
+        let (Some(p), Some(text)) = (it.next(), it.next()) else { continue };
+        if p.is_empty() {
+            continue;
+        }
+        out.push((std::path::PathBuf::from(p), text.to_string()));
+    }
+    out
+}
+
+/// 校验「新建文件夹 / 新建文件」的输入：允许相对路径（`docs/notes`），
+/// 中间层不存在就一起建；但下面这四条一条都不能松：
+/// 空、绝对路径（`C:\`、以 `/` 或 `\` 开头）、含 `..`、Windows 非法字符。
+/// 跳行输入：只认 1..=total 的整数，越界要说清范围。
+/// 替换的本体做成纯函数：数命中、换全部/换一处，都不碰界面与文件，便于单测。
+/// 返回（新全文, 实际替换处数）。
+/// 某一行开头的空白（空格或 tab 原样保留），用来在回车后跟着上一行缩进。
+
+/// 这个路径是不是已经开在哪个标签里；开着就把它下标给我。
+///
+/// `open()` 靠它实现「同一个文件只开一个标签」：单击就能打开之后，
+/// 连点八下、双击的第二下都会重复调 `open()`，全得靠这一条挡住。
+/// 单独抽出来是为了能写测试——界面那半边在测试里建不起来，这条规则是纯的。
+fn tab_of(tabs: &[Doc], path: &std::path::Path) -> Option<usize> {
+    tabs.iter().position(|d| d.path == path)
+}
+
+/// 标签最多显示多少个「半角单位」。
+///
+/// 算法：13 号字下一个汉字约 13 点、一个半角字符约 6.5 点，所以 1 单位 ≈ 6.5 点。
+/// 30 单位 ≈ 195 点文字宽，加上关闭叉与两侧留白，一个标签约 235 点：
+/// 1280 逻辑宽下能并排 5 个、最窄的 960 下 4 个，再多就靠横向滚动。
+/// 为什么定 30：34 的时候项目里最长的名字（33 单位的
+/// `基本功第一批-完成情况-20261207.md`）也不会被省略，等于上限没起作用；
+/// 再往下收到 26 会把「完成情况」这类真正区分文件的词吃掉。
+const TAB_MAX_UNITS: usize = 30;
+
+/// 尾巴固定留多少单位：`-20261206.md` 是 14 单位，正好够。
+const TAB_TAIL_UNITS: usize = 14;
+
+/// 这个字符占两格还是半个格子（中日韩全角字符占两格）。
+fn is_wide_char(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD)
+}
+
+/// 这段文字占多少个半角单位。
+fn text_units(s: &str) -> usize {
+    s.chars().map(|c| if is_wide_char(c) { 2 } else { 1 }).sum()
+}
+
+fn take_units_front(s: &str, budget: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = if is_wide_char(c) { 2 } else { 1 };
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
+}
+
+fn take_units_back(s: &str, budget: usize) -> String {
+    let mut used = 0;
+    let mut keep: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        let w = if is_wide_char(c) { 2 } else { 1 };
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        keep.push(c);
+    }
+    keep.iter().rev().collect()
+}
+
+/// 超过上限就**从中段省略**，保住开头与结尾。
+///
+/// 只砍尾巴是最省事的做法，但一堆 `性能-*.md` 前面完全相同、后面才是区分点，
+/// 砍完就长得一模一样，等于把标签变成一排「性能…」。省略号本身算 2 单位（一个全角格）。
+fn middle_ellipsis(s: &str, max_units: usize) -> String {
+    if text_units(s) <= max_units {
+        return s.to_string();
+    }
+    let tail_cap = TAB_TAIL_UNITS.min(max_units.saturating_sub(3));
+    let mut tail = take_units_back(s, tail_cap);
+    // 尾巴尽量从一个分隔符开始：从中间切会切出 `…况-20261207.md` 这种孤零零的字，
+    // 看着像掉了半个词。最多往回让 4 个单位，让出来的宽度给开头。
+    for _ in 0..4 {
+        match tail.chars().next() {
+            Some(c) if !matches!(c, '-' | '_' | '.' | ' ' | '/') => {
+                let mut it = tail.chars();
+                it.next();
+                tail = it.as_str().to_string();
+            }
+            _ => break,
+        }
+    }
+    let head_budget = max_units.saturating_sub(text_units(&tail) + 2);
+    format!(
+        "{}…{}",
+        take_units_front(s, head_budget),
+        tail
+    )
+}
+
+/// 从末尾往上取 `depth` 级目录、再接文件名：`depth=1` 得到 `docs/清单.md`。
+fn path_tail(path: &std::path::Path, depth: usize) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_owned()))
+        .collect();
+    let start = parts.len().saturating_sub(depth + 1);
+    parts[start..].join("/")
+}
+
+/// 标签上该显示什么：**只有真的重名**才补上级目录。
+///
+/// 所有标签都挂一串前缀会把本来就能区分的文件名埋掉（`docs/README.md`
+/// 跟 `README.md` 明明不冲突）。所以先比文件名，撞名了才一级一级往上补，
+/// 补到能分开为止；到顶还分不开就不再补了。
+fn tab_label(path: &std::path::Path, all: &[std::path::PathBuf]) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_string();
+    let same_name = |p: &std::path::PathBuf| {
+        p.as_path() != path && p.file_name().and_then(|s| s.to_str()) == Some(name.as_str())
+    };
+    if !all.iter().any(same_name) {
+        return name;
+    }
+    let mut depth = 1;
+    loop {
+        let candidate = path_tail(path, depth);
+        let unique = all
+            .iter()
+            .filter(|p| same_name(p))
+            .all(|p| path_tail(p, depth) != candidate);
+        if unique || depth >= 8 {
+            return candidate;
+        }
+        depth += 1;
+    }
+}
+
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, open_file: Option<String>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+            fonts
+                .font_data
+                .insert("msyh".to_owned(), egui::FontData::from_owned(bytes).into());
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(fam)
+                    .or_default()
+                    .insert(0, "msyh".to_owned());
+            }
+        }
+        // 图标用系统自带的 Segoe MDL2 Assets，不引图片资源，也不依赖 emoji 字体配色。
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segmdl2.ttf") {
+            fonts
+                .font_data
+                .insert("icons".to_owned(), egui::FontData::from_owned(bytes).into());
+            fonts.families.insert(
+                egui::FontFamily::Name(ICON_FAMILY.into()),
+                vec!["icons".to_owned()],
+            );
+        }
+        cc.egui_ctx.set_fonts(fonts);
+
+        // 深色主题按 docs\界面规范落地.md 的色板：底 #1a1d23、面板 #22262e、
+        // 边框 #333842、正文 #e6e9ee、次文字 #9aa3b2、主色 #4f8cff。
+        // 橙色 #d98a3d 只用于「AI 改过」这个语义，不当强调色用。
+        let mut dark = egui::Visuals::dark();
+        let bg = egui::Color32::from_rgb(0x1a, 0x1d, 0x23);
+        let panel = egui::Color32::from_rgb(0x22, 0x26, 0x2e);
+        let panel2 = egui::Color32::from_rgb(0x2a, 0x2f, 0x38);
+        let border = egui::Color32::from_rgb(0x33, 0x38, 0x42);
+        let fg = egui::Color32::from_rgb(0xe6, 0xe9, 0xee);
+        let fg2 = egui::Color32::from_rgb(0x9a, 0xa3, 0xb2);
+        let accent = egui::Color32::from_rgb(0x4f, 0x8c, 0xff);
+        dark.panel_fill = bg;
+        dark.window_fill = panel;
+        dark.faint_bg_color = panel2;
+        dark.extreme_bg_color = bg;
+        dark.override_text_color = Some(fg);
+        dark.hyperlink_color = accent;
+        // 选区要看得见：半透明蓝压在深底上会糊掉，这里给一个实色底 + 亮边框
+        // 选中底色压低一档：整行铺满饱和蓝太抢，会压过正文
+        dark.selection.bg_fill = egui::Color32::from_rgb(0x25, 0x3a, 0x5c);
+        dark.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8f, 0xb8, 0xff));
+        dark.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+        dark.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, fg);
+        dark.widgets.inactive.bg_fill = panel2;
+        dark.widgets.inactive.weak_bg_fill = panel2;
+        dark.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+        dark.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, fg2);
+        dark.widgets.hovered.bg_fill = egui::Color32::from_rgb(0x2a, 0x2f, 0x38);
+        dark.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x34, 0x3a, 0x45);
+        dark.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x44, 0x4b, 0x58));
+        dark.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, fg);
+        dark.widgets.active.bg_fill = accent.gamma_multiply(0.25);
+        dark.widgets.active.weak_bg_fill = accent.gamma_multiply(0.25);
+        dark.widgets.active.bg_stroke = egui::Stroke::new(1.0, accent);
+        dark.widgets.active.fg_stroke = egui::Stroke::new(1.0, accent);
+        dark.widgets.open.bg_fill = panel2;
+        dark.widgets.open.bg_stroke = egui::Stroke::new(1.0, border);
+        // 圆角克制：控件 4、浮层 6。代码工具的边角该是方的，只把尖角磨掉一点点。
+        let r4 = egui::Rounding::same(4.0);
+        let r6 = egui::Rounding::same(6.0);
+        dark.widgets.noninteractive.rounding = r4;
+        dark.widgets.inactive.rounding = r4;
+        dark.widgets.hovered.rounding = r4;
+        dark.widgets.active.rounding = r4;
+        dark.widgets.open.rounding = r4;
+        dark.window_rounding = r6;
+        dark.menu_rounding = r6;
+        dark.window_stroke = egui::Stroke::new(1.0, border);
+        // 阴影只留一层很浅的，用来把浮层跟底分开，不拿它当装饰
+        let soft = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 2.0),
+            blur: 8.0,
+            spread: 0.0,
+            color: egui::Color32::from_black_alpha(60),
+        };
+        dark.popup_shadow = soft;
+        dark.window_shadow = soft;
+        cc.egui_ctx.set_visuals(dark.clone());
+
+        // 字号阶梯与间距按规范：26/19/15/14/13/12，间距 4/8/13/21/34 那一档。
+        let mut style = (*cc.egui_ctx.style()).clone();
+        use egui::{FontFamily::Proportional, FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Heading, FontId::new(26.0, Proportional)),
+            (TextStyle::Body, FontId::new(15.0, Proportional)),
+            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Small, FontId::new(12.0, Proportional)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.spacing.interact_size.y = 24.0;
+        cc.egui_ctx.set_style(style);
+
+        let mut light = egui::Visuals::light();
+        light.panel_fill = egui::Color32::from_rgb(0xf7, 0xf4, 0xef);
+        light.window_fill = egui::Color32::from_rgb(0xff, 0xfd, 0xf9);
+        light.extreme_bg_color = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+        light.selection.bg_fill = egui::Color32::from_rgb(0xec, 0xe3, 0xd7);
+        // 浅色主题必须自己给一份覆盖文字色，否则界面上的字会变成深色主题那份近白。
+        // 根因在 mix_visuals：它把两套主题的 override_text_color 配对混合，浅色这边是
+        // None、深色那边是 Some(#e6e9ee)，`(None, Some(b)) => Some(b)` 这条就把深色的
+        // 近白原样搬了过来——而 theme_t=0 时依然走这个混合函数，于是浅色底上写着近白字，
+        // 文件树、标签、面包屑、状态栏、顶栏图标全糊成一片（2026-12-08 用户截图）。
+        // 两套都给值之后走 `(Some(a), Some(b)) => Some(m(a, b))`，两端各自准确、中间过渡也连续。
+        light.override_text_color = Some(egui::Color32::from_rgb(0x1e, 0x1f, 0x22));
+        // 弱化字（面包屑上非当前那几段、状态栏左半）是 egui 用 gray_out 现算的：
+        // 把正文色往 fade_out_to_color() 上兑，而 fade_out_to_color() 就是
+        // widgets.noninteractive.weak_bg_fill。浅色主题默认兑向纯白，兑完只剩 4.26:1、
+        // 状态栏那截低到 3.41:1，都不到 4.5。把"浇淡的方向"从纯白换成一档中性灰，
+        // 弱化字落到 6:1 上下，禁用态也还留得住形状（≥3:1）。
+        light.widgets.noninteractive.weak_bg_fill = egui::Color32::from_rgb(0x6f, 0x71, 0x75);
+
+        let saved_cfg = secret::load();
+        let saved_key = if saved_cfg.key_blob.is_empty() {
+            String::new()
+        } else {
+            secret::unprotect(&saved_cfg.key_blob).unwrap_or_default()
+        };
+        let key_note = if saved_cfg.key_blob.is_empty() {
+            "还没设置密钥：点顶栏「设置」填一次，之后就不用再填。".to_string()
+        } else if saved_key.is_empty() {
+            "密钥解不开了（换过机器或 Windows 账户？），请在「设置」里重新填一次。".to_string()
+        } else {
+            "密钥已加载。".to_string()
+        };
+
+        // 项目目录可能已经不在：快捷方式会过时（项目搬家、目录改名都发生过）。
+        // 以前这里不检查，结果文件栏空着、一个文件都打不开，会话也就一次都存不下来，
+        // 看上去像「记住上次打开的文件」坏了，其实保存那一步根本没被调用。
+        // 现在退回上次用过的目录，并在状态栏说清楚，别让人对着空文件栏猜。
+        let mut root = root;
+        let mut root_note: Option<String> = None;
+        if root.as_os_str().is_empty() {
+            root = if !saved_cfg.last_root.is_empty() {
+                PathBuf::from(&saved_cfg.last_root)
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            };
+        }
+        if !root.is_dir() {
+            let fallback = if !saved_cfg.last_root.is_empty() {
+                PathBuf::from(&saved_cfg.last_root)
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            };
+            root_note = Some(format!(
+                "项目目录不在了：{}，已改用 {}",
+                root.display(),
+                fallback.display()
+            ));
+            root = fallback;
+        }
+
+        let cmds = load_project_cmds(&root);
+
+        let mut app = App {            root,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            tabs: Vec::new(),
+            active: 0,
+            status: root_note.unwrap_or_else(|| String::from("就绪")),
+            check: CheckResult::default(),
+            dark_visuals: Some(dark),
+            light_visuals: Some(light),
+            dark_mode: true,
+            quick_open: false,
+            quick_query: String::new(),
+            bottom: None,
+            run_cmd: String::new(),
+            run_out: String::new(),
+            pending_run: None,
+            pending_why: String::new(),
+            replace_open: false,
+            replace_with: String::new(),
+            replace_note: String::new(),
+            search_replace: String::new(),
+            replace_focus: false,
+            replace_snapshot: Vec::new(),
+            scan_rx: None,
+        dbl_click_set: false,
+        tree_reveal: None,
+        tree_follow_ready: false,
+        last_active_path: None,
+        top_probe: None,
+        rename_target: None,
+        tree_state_at: None,
+        tree_rows: Vec::new(),
+        tree_key: None,
+        files_gen: 0,
+        drafts: load_drafts(),
+        drafts_closed: false,
+        prog_undo: Vec::new(),
+            draft_hash: None,
+            was_focused: true,
+            last_disk_poll: std::time::Instant::now(),
+            reload_external: false,
+            keep_mine: false,
+            ext_review_open: false,
+            ext_review: None,
+            find_query: String::new(),
+            find_info: String::new(),
+            find_hits: Vec::new(),
+            find_idx: 0,
+            editor_id: None,
+            find_demo_done: false,
+            ctx_menu: None,
+            ctx_range: None,
+            ctx_demo_done: false,
+            sel_demo_done: false,
+            titlebar_done: false,
+            right: None,
+            map: MapState::default(),
+            dialog: FileDialog::default(),
+            confirm_delete: None,
+            search: SearchState::default(),
+            cfg: saved_cfg.clone(),
+            api_key: saved_key.clone(),
+            show_settings: false,
+            base_input: saved_cfg.base_or_default().to_string(),
+            model_input: saved_cfg.model_or_default().to_string(),
+            beadlink_input: saved_cfg.beadlink_url.clone(),
+            key_input: String::new(),
+            ai_test_rx: None,
+            ai_test_out: key_note,
+            ai_task: AiTask::Explain,
+            ai_lines: String::new(),
+            ai_inst: String::new(),
+            ai_out: String::new(),
+            ai_state: AiState::Idle,
+            ai_stream: None,
+            proposals: Vec::new(),
+            last_sel: None,
+            prov_dirty: true,
+            prov_note: String::new(),
+            cmds,
+            wrap_code: false,
+            collapsed_dirs: std::collections::HashSet::new(),
+            outline_filter: String::new(),
+            outline_fold: std::collections::HashSet::new(),
+            outline_cache: None,
+            map_filter: String::new(),
+            map_fold: std::collections::HashSet::new(),
+            map_dir_fold: std::collections::HashSet::new(),
+            pending_jump: None,
+            scroll_to_line: None,
+            galley_cache: Arc::new(std::sync::Mutex::new(None)),
+            defer_paint: false,
+            dir_menu_target: None,
+            dialog_parent: None,
+            dialog_focus: false,
+            tree_scroll_to_sel: false,
+            tree_scroll_prev_off: None,
+            tree_scroll_fwd_pending: false,
+            agent_act_at: None,
+            agent_act_raw: String::new(),
+            agent_act: None,
+            indent_w: 4,
+            auto_indent_pending: None,
+            pending_goto: std::env::var("BIHE_GOTO_DEMO").ok().and_then(|s| s.trim().parse::<usize>().ok()),
+            brand_tex: None,
+            git: GitInfo::default(),
+            pending_close: None,
+            git_panel: false,
+            git_diff_path: String::new(),
+            git_diff_text: String::new(),
+                pal: Palette::dark(),
+            theme_t: 1.0,
+            theme_anim: None,
+            tree_w: saved_cfg.tree_w,
+            tree_filter: String::new(),
+            tree_collapsed: saved_cfg.tree_collapsed,
+            tree_sel: None,
+            tree_focus: false,
+        };
+        // 顶栏左上角的标记：与窗口图标同一张图，不额外引图片文件。
+        // 图标原稿自带一块深色底（26,29,35），在浅色界面里就是个突兀的黑方块；
+        // 这里把接近底色的像素抠成透明，只留标志本身，深浅两种主题下都干净。
+        let mut brand = egui::ColorImage::from_rgba_unmultiplied(
+            [64, 64],
+            include_bytes!("icon64.rgba"),
+        );
+        for px in brand.pixels.iter_mut() {
+            let [r, g, b, a] = px.to_array();
+            let near_bg = (r as i32 - 26).abs() < 16
+                && (g as i32 - 29).abs() < 16
+                && (b as i32 - 35).abs() < 16;
+            if a > 0 && near_bg {
+                *px = egui::Color32::TRANSPARENT;
+            }
+        }
+        app.collapsed_dirs = app
+            .cfg
+            .tree_collapsed_dirs
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
+        // 启动这一帧不算「切了标签」：先把 last_active_path 钉成当前标签，
+        // 否则「树跟随」会把刚从配置恢复出来的选中行覆盖掉——真机上就是这么丢的。
+        app.last_active_path = app.tabs.get(app.active).map(|d| d.path.clone());
+        if !app.cfg.tree_sel.is_empty() {
+            app.tree_reveal = Some(PathBuf::from(&app.cfg.tree_sel));
+        } else if let Some(p) = app.last_active_path.clone() {
+            // 没有历史选中行时退一步：把当前打开的文件亮出来，总比一行都不亮强
+            app.tree_reveal = Some(p);
+        }
+        app.brand_tex = Some(cc.egui_ctx.load_texture(
+            "brand",
+            brand,
+            egui::TextureOptions::LINEAR,
+        ));
+        // 启动这条路：扫盘放到后台，首帧不等它。
+        // 自检开关（BIHE_*_DEMO）当场就要用文件清单，那些情况仍走同步。
+        if has_self_check() {
+            app.refresh();
+        } else {
+            app.start_scan_async();
+        }
+        // 回到上次离开的地方：把上次开着的文件重新打开，并停在那个标签上。
+        // 命令行显式给了文件时不覆盖它——那是「从这里打开」的意思。
+        if open_file.is_none() {
+            for f in saved_cfg.last_files.iter() {
+                let p = PathBuf::from(f);
+                if p.exists() {
+                    app.open(p);
+                }
+            }
+            if !app.tabs.is_empty() && saved_cfg.last_active < app.tabs.len() {
+                app.active = saved_cfg.last_active;
+            }
+        }
+        // 自检开关：设了 BIHE_SEARCH_DEMO 就在启动时打开全项目搜索并跑一次。
+        // 这台机器上没法给 egui 窗口模拟点击，靠它确认面板能出来、结果对不对；平时不生效。
+        if std::env::var("BIHE_SEARCH_DEMO").is_ok() {
+            app.bottom = Some(BottomView::Search);
+            app.search.query = "fn ".to_string();
+            let (hits, info) = search_project(&app.files, "fn ");
+            app.search.hits = hits;
+            app.search.info = info;
+        }
+        if std::env::var("BIHE_PROPOSAL_DEMO").is_ok() {
+            app.right = Some(RightView::Ai);
+            app.ai_out = "### 文件: src/ai.rs\n```rust\n// 示例改动\n```\n### 文件: src/nope.rs\n```\n// 这个文件不存在\n```".to_string();
+            app.collect_proposals();
+        }
+        if std::env::var("BIHE_AI_DEMO").is_ok() {
+            app.right = Some(RightView::Ai);
+            app.fill_lines_from_sel();
+            if app.ai_lines.is_empty() {
+                app.ai_lines = "1-20".to_string();
+            }
+        }
+        if std::env::var("BIHE_SETTINGS_DEMO").is_ok() {
+            app.show_settings = true;
+        }
+        // 自检：设了 BIHE_CTRLP_DEMO 就直接把快速打开面板打开，不经过键盘。
+        // 用来分开判断——键盘没到，还是到了但面板画不出来。
+        if std::env::var("BIHE_CTRLP_DEMO").is_ok() {
+            app.quick_open = true;
+            key_log(&format!(
+                "CTRLP demo set quick_open=true files={} recent={}",
+                app.files.len(),
+                app.cfg.recent.len()
+            ));
+        }
+        if std::env::var("BIHE_EXTERNAL_DEMO").is_ok() {
+            if let Some(d) = app.tabs.get(app.active) {
+                let fp = disk_fp(&d.path);
+                ext_log(&format!(
+                    "EXT demo start path={} fp={fp:?} hash={:?}",
+                    d.path.display(),
+                    d.disk_hash
+                ));
+            }
+        }
+        if let Ok(target) = std::env::var("BIHE_DELDEMO") {
+            // 删除这条链（校验 → 关标签 → 回收站/硬删 → 刷新）在这台机器上点不了，
+            // 用同一套代码跑一遍，结果写日志。
+            let path = PathBuf::from(&target);
+            let is_dir = path.is_dir();
+            let items = if is_dir { dir_item_count(&path) } else { 0 };
+            let line = if let Err(e) = may_delete(&app.root, &path) {
+                format!("REFUSED path={target} reason={e}")
+            } else {
+                let ask = DelAsk { path: path.clone(), is_dir, items };
+                app.delete_now(&ask);
+                format!("DELETED path={target} is_dir={is_dir} items={items} exists_after={}", path.exists())
+            };
+            if let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            eprintln!("{line}");
+        }
+        if let Ok(name) = std::env::var("BIHE_NEWDIR_DEMO") {
+            // 右键菜单与对话框在这台机器上点不了，这条自检走的是同一套建目录代码：
+            // 校验 → create_dir → 刷新树 → 选中新目录。平时不生效。
+            let root = app.root.clone();
+            let line = match app.create_dir_here(root, &name) {
+                Ok(p) => format!("OK   name={name} path={}", p.display()),
+                Err(e) => format!("ERR  name={name} reason={e}"),
+            };
+            if let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            eprintln!("{line}");
+        }
+        if std::env::var("BIHE_PROBLEMS_DEMO").is_ok() {
+            // 这台机器上没法给 egui 窗口模拟点击，问题那一栏只能靠它确认画得对；平时不生效。
+            app.bottom = Some(BottomView::Problems);
+        }
+        if std::env::var("BIHE_RUN_DEMO").is_ok() {
+            app.bottom = Some(BottomView::Run);
+            app.show_git();
+        }
+        if std::env::var("BIHE_MAP_DEMO").is_ok() {
+            let (files, info) = build_map(&app.files);
+            app.map = MapState { files, info };
+            app.right = Some(RightView::Map);
+        }
+        match open_file {
+            Some(f) => app.open(PathBuf::from(f)),
+            // 只有「一个标签都没有」才自动打开树里第一个：上次会话已经恢复出标签时
+            // 再塞一个，等于每次开机都多一张标签、还把焦点抢走，恢复就不算恢复了。
+            None => {
+                if app.tabs.is_empty() {
+                    if let Some(first) = app.files.first().cloned() {
+                        app.open(first);
+                    }
+                }
+            }
+        }
+        // 自检：打开文件之后再跑一次保存+检查，看问题面板能不能列出毛病。
+        if std::env::var("BIHE_CHECK_DEMO").is_ok() {
+            app.save();
+        }
+        // 自检：BIHE_ENC_DEMO=utf8|gbk|lf|crlf 启动即换编码/换行并存一次，
+        // 把「按什么编码写的、字节长什么样」写进日志。状态栏那两个按钮走的是同一段代码。
+        if let Ok(what) = std::env::var("BIHE_ENC_DEMO") {
+            match what.as_str() {
+                "utf8" => app.switch_enc(TextEnc::Utf8),
+                "utf8bom" => app.switch_enc(TextEnc::Utf8Bom),
+                "gbk" => app.switch_enc(TextEnc::Gbk),
+                "lf" => app.switch_eol(Eol::Lf),
+                "crlf" => app.switch_eol(Eol::Crlf),
+                _ => {}
+            }
+            let (path, enc, eol) = match app.tabs.get(app.active) {
+                Some(d) => (d.path.clone(), d.enc, d.eol),
+                None => (std::path::PathBuf::new(), TextEnc::Utf8, Eol::Lf),
+            };
+            app.save();
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let cr = bytes.iter().filter(|b| **b == b'\r').count();
+            let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+            let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
+            let line = format!(
+                "ENC demo what={what} path={} enc={:?} eol={:?} status={} bytes={} cr={cr} bom={bom} utf8={valid_utf8}",
+                path.display(),
+                enc,
+                eol,
+                app.status,
+                bytes.len()
+            );
+            ext_log(&line);
+            eprintln!("{line}");
+        }
+        // 自检：打开折行，看行号还对不对得上。
+        if std::env::var("BIHE_WRAP_DEMO").is_ok() {
+            app.wrap_code = true;
+        }
+        app
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+}
+
+/// 收集目录（含空目录）。文件那份走 walk，两份合起来才是完整的一棵树：
+/// 只从文件路径推目录的话，刚建好的空文件夹根本进不来，点了「新建文件夹」会像没反应。
+/// 一趟扫盘同时收「要列出来的文件」与「目录」。
+///
+/// 以前是两趟递归（walk 收文件、walk_dirs 收目录），实测大根 1.4s + 1.6s。
+/// 两趟里的 read_dir、stat 完全是重复劳动，合成一趟就省一半。
+
+
+
+type GalleyCache = Arc<std::sync::Mutex<Option<(u64, Arc<egui::Galley>)>>>;
+
+/// 性能自检用：一帧里排版到底算了几次。只在测试构建里计数。
+#[cfg(test)]
+static LAYOUT_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static LAYOUT_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn galley_key(text: &str, pal: &Palette, font_size: f32, wrap: bool, wrap_width: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    // 色板一变就得重排：否则文字会停在上一个中间色上，跟背景脱节
+    pal.key().hash(&mut h);
+    font_size.to_bits().hash(&mut h);
+    wrap.hash(&mut h);
+    wrap_width.to_bits().hash(&mut h);
+    h.finish()
+}
+
+
+/// 把整段文本切成带颜色的排版任务。抽出来是为了性能自检能直接量它：
+/// 打字时每个键都会让 galley 缓存失效（键里含整段文本的哈希），这一趟就是每键的真实开销。
+fn code_job(
+    text: &str,
+    path: Option<&Path>,
+    pal: &Palette,
+    font_size: f32,
+    wrap: bool,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    // 大文件降级：超过阈值就整篇单色，不跑分词器。文字与换行不变，只是没有颜色。
+    let line_count = text.split('\n').count();
+    if line_count > DEGRADE_HIGHLIGHT_LINES {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            egui::FontId::monospace(font_size),
+            pal.syn_def,
+            if wrap { wrap_width } else { f32::INFINITY },
+        );
+        job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+        return job;
+    }
+
+    let kws = keywords_for(path);
+    let hash_comment = path
+        .and_then(|p| p.extension())
+        .and_then(|s| s.to_str())
+        .map(|e| matches!(e.to_lowercase().as_str(), "py" | "ps1" | "psm1" | "sh"))
+        .unwrap_or(false);
+
+    let font = egui::FontId::monospace(font_size);
+    // 语法色也来自同一张色板：主题过渡时每个色值都跟着同一个进度走，
+    // 不会出现「背景在淡、代码还是上一套色」。
+    let (color_def, color_kw, color_str, color_num, color_com) =
+        (pal.syn_def, pal.syn_kw, pal.syn_str, pal.syn_num, pal.syn_com);
+
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |c: egui::Color32| egui::TextFormat {
+        font_id: font.clone(),
+        color: c,
+        ..Default::default()
+    };
+
+    let total_lines = text.split('\n').count();
+    for (li, line) in text.split('\n').enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        #[cfg(test)]
+        note_line_chars(chars.len() * std::mem::size_of::<char>());
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            let is_comment = (hash_comment && ch == '#')
+                || (!hash_comment && ch == '/' && chars.get(i + 1) == Some(&'/'));
+            if is_comment {
+                let seg: String = chars[i..].iter().collect();
+                #[cfg(test)]
+                note_token_string(seg.len());
+                job.append(&seg, 0.0, fmt(color_com));
+                break;
+            }
+            if ch == '"' || ch == '\'' || ch == '`' {
+                let quote = ch;
+                let mut j = i + 1;
+                while j < chars.len() {
+                    if chars[j] == '\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == quote {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                let seg: String = chars[i..j.min(chars.len())].iter().collect();
+                #[cfg(test)]
+                note_token_string(seg.len());
+                job.append(&seg, 0.0, fmt(color_str));
+                i = j;
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                let mut j = i;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_')
+                {
+                    j += 1;
+                }
+                let seg: String = chars[i..j].iter().collect();
+                #[cfg(test)]
+                note_token_string(seg.len());
+                job.append(&seg, 0.0, fmt(color_num));
+                i = j;
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' {
+                let mut j = i;
+                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let w: String = chars[i..j].iter().collect();
+                #[cfg(test)]
+                note_token_string(w.len());
+                let c = if kws.contains(&w.as_str()) { color_kw } else { color_def };
+                job.append(&w, 0.0, fmt(c));
+                i = j;
+                continue;
+            }
+            let seg = ch.to_string();
+            #[cfg(test)]
+            note_token_string(seg.len());
+            job.append(&seg, 0.0, fmt(color_def));
+            i += 1;
+        }
+        if li + 1 < total_lines {
+            job.append("\n", 0.0, fmt(color_def));
+        }
+    }
+    // 不折行时长行横向滚动：视觉行与逻辑行一一对应，左边行号才准。
+    // 折行交给使用者自己开——开了以后行号仍按逻辑行算，长行折出来的续行没有编号。
+    job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
+    job
+}
+
+fn layouter_for(
+    path: Option<PathBuf>,
+    pal: Palette,
+    wrap: bool,
+    font_size: f32,
+    cache: GalleyCache,
+) -> impl FnMut(&egui::Ui, &str, f32) -> Arc<egui::Galley> {
+    // 文本没变就直接还上一帧算好的那份：静态阅读时不该每帧重新分词、重新排版。
+    move |ui: &egui::Ui, text: &str, wrap_width: f32| {
+        let key = galley_key(text, &pal, font_size, wrap, wrap_width);
+        if let Ok(guard) = cache.lock() {
+            if let Some((k, g)) = guard.as_ref() {
+                if *k == key {
+                    #[cfg(test)]
+                    LAYOUT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return g.clone();
+                }
+            }
+        }
+        #[cfg(test)]
+        LAYOUT_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let g = ui.fonts(|f| f.layout_job(code_job(text, path.as_deref(), &pal, font_size, wrap, wrap_width)));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((key, g.clone()));
+        }
+        g
+    }
+}
+
+impl eframe::App for App {
+    /// 清屏色也走同一个 `t`。窗口最底下那层不归 egui 的 Visuals 管，
+    /// 漏了它就会出现「面板都换完了、缝隙里还是旧色」——那正是以前一闪的来源之一。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(self.pal.bg).to_array()
+    }
+
+    /// 关窗时把树的展开状态与选中行写下去。
+    /// 光靠「改一下存一下」不够：最后一次改动可能正好落在 1 秒节流窗口里。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cfg.tree_collapsed_dirs = self
+            .collapsed_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        self.cfg.tree_sel = self
+            .selected_path_or_active()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.cfg.last_files = self
+            .tabs
+            .iter()
+            .map(|d| d.path.display().to_string())
+            .collect();
+        self.cfg.last_active = self.active;
+        let _ = secret::save(&self.cfg);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 自检：BIHE_THEME_DEMO=<次数>，每 1.5 秒切一次主题。
+        // 用来抓「切换那一瞬」的连续帧——手点按钮抓不准时机，窗口一改大小坐标也会偏。
+        if let Ok(n) = std::env::var("BIHE_THEME_DEMO") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DONE: AtomicU64 = AtomicU64::new(0);
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            // 写法：`次数` 或 `次数@间隔秒`，例如 20@0.15 就是每 0.15 秒切一次、切 20 次
+            let (count_s, gap_s) = match n.split_once('@') {
+                Some((a, b)) => (a.trim().to_string(), b.trim().parse::<f32>().unwrap_or(1.5)),
+                None => (n.trim().to_string(), 1.5),
+            };
+            let n: u64 = count_s.parse().unwrap_or(2);
+            let t0 = *T0.get_or_init(std::time::Instant::now);
+            let due = (t0.elapsed().as_secs_f32() / gap_s.max(0.02)) as u64;
+            let done = DONE.load(Ordering::Relaxed);
+            if due > done && done < n {
+                DONE.store(done + 1, Ordering::Relaxed);
+                self.dark_mode = !self.dark_mode;
+                if self.theme_anim.is_none() {
+                    let to = if self.dark_mode { 1.0 } else { 0.0 };
+                    self.theme_anim = Some((self.theme_t, to, std::time::Instant::now()));
+                }
+            }
+            // 自检期间保持重绘：不重绘就抓不到切换过程
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        // 「谁在改这个文件」：状态文件一秒读一次，跟绘制解耦（不按帧读盘）
+        self.poll_agent_activity(ctx);
+        // 自检：右键菜单三条动作走的是同一段代码，这里直接跑一遍并写日志。
+        if let Ok(what) = std::env::var("BIHE_TREE_MENU_DEMO") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DONE2: AtomicU64 = AtomicU64::new(0);
+            if DONE2.fetch_add(1, Ordering::Relaxed) == 0 {
+                match what.as_str() {
+                    "reveal" => {
+                        let target = self
+                            .files
+                            .iter()
+                            .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml"))
+                            .cloned()
+                            .or_else(|| self.files.first().cloned())
+                            .unwrap_or_else(|| self.root.clone());
+                        match reveal_in_explorer(&target) {
+                            Ok(()) => tree_log(&format!(
+                                "MENU_DEMO reveal {} -> ok",
+                                target.display()
+                            )),
+                            Err(e) => tree_log(&format!(
+                                "MENU_DEMO reveal {} -> {e}",
+                                target.display()
+                            )),
+                        }
+                    }
+                    "newdir" => {
+                        match self.create_dir_here(self.root.clone(), "b-test") {
+                            Ok(p) => tree_log(&format!(
+                                "MENU_DEMO newdir {} exists={}",
+                                p.display(),
+                                p.is_dir()
+                            )),
+                            Err(e) => tree_log(&format!("MENU_DEMO newdir ERR {e}")),
+                        }
+                    }
+                    "newfile" => {
+                        // 走「右键 → 新建文件」那条：先记下父目录，再建
+                        self.dialog_parent = Some(self.root.clone());
+                        self.create_file("c-test.txt");
+                        let p = self.root.join("c-test.txt");
+                        tree_log(&format!(
+                            "MENU_DEMO newfile {} exists={}",
+                            p.display(),
+                            p.is_file()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 自检：树的展开状态与选中行能不能存住、能不能读回来。
+        // 真机上没法保证每次都能点鼠标，所以给它一个开关走同一段代码。
+        if let Ok(what) = std::env::var("BIHE_TREE_DEMO") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DONE: AtomicU64 = AtomicU64::new(0);
+            if DONE.fetch_add(1, Ordering::Relaxed) == 0 {
+                match what.as_str() {
+                    "collapse" => {
+                        if let Some(d) = self.dirs.first().cloned() {
+                            self.collapsed_dirs.insert(d.clone());
+                            self.tree_sel = Some(1);
+                            // 节流会把这一刻挡掉，先把时间戳清空再存
+                            self.tree_state_at = None;
+                            self.persist_tree_state();
+                            tree_log(&format!(
+                                "TREE_DEMO collapse dir={} sel=1 saved_collapsed={} saved_sel={}",
+                                d.display(),
+                                self.cfg.tree_collapsed_dirs.len(),
+                                self.cfg.tree_sel
+                            ));
+                        } else {
+                            tree_log("TREE_DEMO collapse: 还没有目录清单（扫盘没完成）");
+                        }
+                    }
+                    "check" => {
+                        tree_log(&format!(
+                            "TREE_DEMO check collapsed={} sel={} reveal={:?}",
+                            self.cfg.tree_collapsed_dirs.len(),
+                            self.cfg.tree_sel,
+                            self.tree_reveal.as_ref().map(|p| p.display().to_string())
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 首帧切一刀：这一行在 update 一进来就写，跟 TREE（树画完之后）比，
+        // 就能分出「窗口/字体初始化」和「第一帧在画什么」各占多少。
+        if tree_probe_on() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static FIRST: AtomicU64 = AtomicU64::new(0);
+            if FIRST.fetch_add(1, Ordering::Relaxed) == 0 {
+                let since = log_t0().elapsed().as_secs_f64() * 1000.0;
+                tree_log(&format!("FIRST update since={since:.1} ms"));
+            }
+        }
+        // 后台扫盘扫完了就填树（启动那条路）
+        self.poll_scan(ctx);
+        // 窗口句柄要等系统建好窗口才有，前几帧找不到就下一帧再试
+        // 双击间隔按系统的双击时间来，别用 egui 默认的 0.3 秒。
+        // Windows 默认是 500 毫秒：用户按系统节奏点两下，egui 那边会当成两次单击，
+        // 于是「双击打不开」——真机上就是这么按出来的。
+        if !self.dbl_click_set {
+            self.dbl_click_set = true;
+            let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+            let secs = if (200..=1000).contains(&ms) {
+                ms as f64 / 1000.0
+            } else {
+                0.5
+            };
+            ctx.options_mut(|o| o.input_options.max_double_click_delay = secs);
+            tree_log(&format!("DBL_CLICK system={ms}ms use={secs:.3}s"));
+        }
+        if !self.titlebar_done && set_dark_titlebar() {
+            self.titlebar_done = true;
+        }
+        // 圆角：窗口不是最大化时把窗口区域裁圆，最大化时恢复方角
+        {
+            let sz = ctx.screen_rect().size();
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            let key = ((sz.x as u32, sz.y as u32), maxed);
+            let need = LAST_REGION.with(|c| c.get() != Some(key));
+            if need && set_round_region(key.0 .0, key.0 .1, !maxed) {
+                LAST_REGION.with(|c| c.set(Some(key)));
+            }
+        }
+        // 主题：先把这一帧要用的整套颜色算完，再开始画。
+        // 以前是在画面画到一半时 ctx.set_visuals(want)，于是同一帧里前半用新色、后半用旧色，
+        // 外面再盖一层 0.62 秒的圆形揭示遮着——那是遮不是治。现在改成：帧头统一应用，
+        // 并且深浅之间用同一个进度 t 插值，任何一帧都只有一套自洽的色。
+        self.apply_theme(ctx);
+
+        let got = self.ai_test_rx.as_ref().and_then(|rx| rx.try_recv().ok());        if let Some(r) = got {
+            self.ai_test_out = match r {
+                Ok(s) => format!("连接成功，模型回了：{}", s.trim()),
+                Err(e) => format!("没通：{e}"),
+            };
+            self.ai_test_rx = None;
+        }
+
+        if let Some((rx, stop)) = self.ai_stream.take() {
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(ai::StreamMsg::Delta(s)) => self.ai_out.push_str(&s),
+                    Ok(ai::StreamMsg::Done) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(ai::StreamMsg::Err(e)) => {
+                        self.ai_state = AiState::Failed(e);
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                if matches!(self.ai_state, AiState::Streaming) {
+                    self.ai_state = AiState::Done;
+                    self.collect_proposals();
+                }
+                ctx.request_repaint();
+            } else {
+                self.ai_stream = Some((rx, stop));
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        }
+
+        // 来源说明：切换文件或应用 AI 结果后重算一次，行号上色和面板文字都用它。
+        if self.prov_dirty {
+            let rel = self
+                .tabs
+                .get(self.active)
+                .map(|d| rel_key(&d.path, &self.root))
+                .unwrap_or_default();
+            self.prov_note = if rel.is_empty() {
+                String::new()
+            } else {
+                ai_lines_of(&self.root, &rel)
+            };
+            self.prov_dirty = false;
+        }
+
+        // 自检：设了 BIHE_SEL_DEMO 就选中第 10–14 行，确认选区高亮看得见。
+        if !self.sel_demo_done
+            && self.editor_id.is_some()
+            && std::env::var("BIHE_SEL_DEMO").is_ok()
+        {
+            self.sel_demo_done = true;
+            if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get(self.active)) {
+                let mut idx = 0usize;
+                let (mut a, mut b) = (0usize, 0usize);
+                for (n, l) in d.text.split_inclusive('\n').enumerate() {
+                    if n + 1 == 10 {
+                        a = idx;
+                    }
+                    if n + 1 == 15 {
+                        b = idx;
+                        break;
+                    }
+                    idx += l.chars().count();
+                }
+                let mut state =
+                    egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(a),
+                    egui::text::CCursor::new(b),
+                )));
+                state.store(ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+
+        // 自检：设了 BIHE_CTX_DEMO 就假装在编辑器里右键了一次，确认菜单画得对。
+        if !self.ctx_demo_done && std::env::var("BIHE_CTX_DEMO").is_ok() {
+            self.ctx_demo_done = true;
+            self.ctx_menu = Some((egui::Pos2::new(460.0, 340.0), 21));
+            self.ctx_range = Some((12, 16));
+        }
+
+        // 自检：设了 BIHE_FIND_DEMO 就在第一帧之后自动查一次，确认光标真的跳了。
+        if !self.find_demo_done && self.editor_id.is_some() && std::env::var("BIHE_FIND_DEMO").is_ok()
+        {
+            self.find_demo_done = true;
+            self.bottom = Some(BottomView::Find);
+            self.find_query = "fn ".to_string();
+            self.do_find(ctx);
+        }
+
+        // 窗口被要求关闭时先看有没有未保存的：有就拦下并问一句。
+        // eframe 默认会直接退出，脏内容就这么没了。
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.pending_close.is_none()
+            && self.tabs.iter().any(|d| d.dirty)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close = Some(CloseAsk::Quit);
+        }
+
+        // 自检：BIHE_GOTO_DEMO 设了行号，第一帧有编辑器就跳过去，把结果写日志。
+        // 键盘在这台机器上投不进窗口，只能用这条跑同一段代码。
+        if let Some(n) = self.pending_goto.take() {
+            if self.editor_id.is_some() {
+                let total = self.tabs.get(self.active).map(|d| d.text.lines().count()).unwrap_or(0);
+                self.jump_to_line(ctx, n);
+                let line = match goto_target(&n.to_string(), total) {
+                    Ok(v) => format!("GOTO line={v} total={total}"),
+                    Err(e) => format!("GOTO_ERR {e}"),
+                };
+                if let Ok(log) = std::env::var("BIHE_NEWDIR_LOG") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+                eprintln!("{line}");
+            } else {
+                self.pending_goto = Some(n);
+            }
+        }
+
+        // 外部改动：只在「窗口重新获得焦点」这一下查一次，不轮询。
+        // 查盘的时机跟着「人从别的程序切回来」走，不跟着帧走——每帧查盘会白耗磁盘。
+        {
+            // focused 拿不到（None）时按「没变」处理：以前按 true 处理，于是永远看不到
+            // 假→真的跳变，检测条件一次都不成立——这就是提示条不出现的原因。
+            let focused_now = ctx.input(|i| i.viewport().focused);
+            if let Some(f) = focused_now {
+                if f && !self.was_focused {
+                    ext_log(&format!("EXT focus-in fired, tabs={}", self.tabs.len()));
+                    for d in self.tabs.iter_mut() {
+                        let changed = match d.disk_hash {
+                            Some(known) => file_hash(&d.path) != Some(known),
+                            None => false,
+                        };
+                        ext_log(&format!(
+                            "EXT check path={} changed={changed}",
+                            d.path.display()
+                        ));
+                        if changed {
+                            d.external = true;
+                        }
+                    }
+                }
+                self.was_focused = f;
+            }
+            // 兜底：焦点事件在这台机器上不一定来，所以每 2 秒比一次「内存里记的指纹」，
+            // 只对当前这个文件做一次 stat（微秒级），指纹变了才读全文算哈希。
+            // 不是每帧查盘：每帧查的是内存里的两个数。
+            if self.last_disk_poll.elapsed().as_secs_f64() > 2.0 {
+                self.last_disk_poll = std::time::Instant::now();
+                if let Some(d) = self.tabs.get_mut(self.active) {
+                    let now_fp = disk_fp(&d.path);
+                    if let (Some(old), Some(new)) = (d.disk_fp, now_fp) {
+                        if old != new {
+                            if let Some(known) = d.disk_hash {
+                                if file_hash(&d.path) != Some(known) {
+                                    d.external = true;
+                                    ext_log(&format!(
+                                        "EXT poll detected path={} fp_old={old:?} fp_new={new:?}",
+                                        d.path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    } else if d.disk_fp.is_none() {
+                        d.disk_fp = now_fp;
+                    }
+                }
+            }
+        }
+
+        // 从资源管理器拖文件进来就打开它。egui 把拖进来的路径放在 raw.dropped_files，
+        // 一帧里可能有好几个，按顺序开，第一个成为当前标签。
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let mut opened = 0usize;
+            for p in dropped {
+                if p.is_file() {
+                    self.open(p);
+                    opened += 1;
+                } else if p.is_dir() {
+                    // 拖目录进来就当切项目根
+                    self.root = p;
+                    self.refresh();
+                    self.status = format!("项目切到 {}", self.root.display());
+                    opened += 1;
+                }
+            }
+            if opened == 0 {
+                self.status = "拖进来的东西打不开（不是文件也不是目录）".into();
+            }
+        }
+
+        // 草稿：这里只处理「脏了就有草稿」。每帧算一次当前文本的哈希，变了才写盘，
+        // 不是每帧都写；不动的编辑区不会有任何磁盘动作。
+        {
+            let active = self.active;
+            if let Some(d) = self.tabs.get(active) {
+                if d.dirty {
+                    let h = hash_bytes(d.text.as_bytes());
+                    if self.draft_hash != Some((active, h)) {
+                        let _ = write_draft(&d.path, &d.text);
+                        self.draft_hash = Some((active, h));
+                    }
+                }
+            }
+        }
+
+        // 快捷键一律走 hit()：看按键事件自带的修饰键，不看帧级 i.modifiers（原因见 hit）。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::S) {
+            self.save();
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::M) {
+            self.jump_to_bracket(ctx);
+        }
+        // Ctrl+Alt+1/2/3 必须排在 Ctrl+1/2/3 前面：consume_key 会忽略多余的 Alt，
+        // 先判不带 Alt 的那条，Ctrl+Alt+1 就会被吃成「AI 解释」。
+        let alt_cmd = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+        // 布局预设三档：只动「哪几块面板开着」，不动编辑器里的东西，
+        // 所以随时按、随时能按回去，不留副作用。
+        if hit(ctx, alt_cmd, egui::Key::Num1) {
+            self.tree_collapsed = true;
+            self.right = None;
+            self.bottom = None;
+            self.status = "布局：专注（只剩编辑器）".into();
+        }
+        if hit(ctx, alt_cmd, egui::Key::Num2) {
+            self.tree_collapsed = false;
+            self.right = Some(RightView::Outline);
+            self.bottom = None;
+            self.status = "布局：结构（文件栏 + 大纲）".into();
+        }
+        if hit(ctx, alt_cmd, egui::Key::Num3) {
+            self.tree_collapsed = false;
+            self.right = Some(RightView::Ai);
+            self.bottom = Some(BottomView::Problems);
+            self.status = "布局：全开（文件栏 + AI + 问题）".into();
+        }
+        // Ctrl+1/2/3 一直是 AI 三连，不动它。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Num1) {
+            self.start_ai_on_selection(ctx, AiTask::Explain);
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Num2) {
+            self.start_ai_on_selection(ctx, AiTask::Annotate);
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Num3) {
+            self.start_ai_on_selection(ctx, AiTask::Edit);
+        }
+        // Ctrl+Home / Ctrl+End：egui 的 TextEdit 只处理方向键、退格、删除、回车、Tab、撤销，
+        // **不认 Home/End/PageUp/PageDown**（见 egui-0.29 text_edit/builder.rs 的按键表）。
+        // 所以在大文件里按 Ctrl+End 什么都不会发生，看起来就像「文件被截断」——数据其实全在。
+        // 这里自己接上这两下，并且只在编辑器有焦点时接管，免得抢文件树的 Home/End。
+        let editor_focused = self
+            .editor_id
+            .map(|id| ctx.memory(|m| m.has_focus(id)))
+            .unwrap_or(false);
+        if editor_focused && hit(ctx, egui::Modifiers::COMMAND, egui::Key::End) {
+            if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get(self.active)) {
+                set_caret(ctx, id, d.text.chars().count());
+                ctx.memory_mut(|m| m.request_focus(id));
+                self.status = format!("到文件末尾（第 {} 行）", d.text.lines().count());
+            }
+        }
+        if editor_focused && hit(ctx, egui::Modifiers::COMMAND, egui::Key::Home) {
+            if let Some(id) = self.editor_id {
+                set_caret(ctx, id, 0);
+                ctx.memory_mut(|m| m.request_focus(id));
+                self.status = "到文件开头（第 1 行）".into();
+            }
+        }
+        // Ctrl+P 两段分开记录：egui 收到的按键事件、面板是否被置为打开。
+        // 「按了没反应」可能是键没到，也可能是到了但面板没画，混着查只会猜。
+        {
+            let pressed: Vec<String> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                            Some(format!("{key:?}{}", if modifiers.command { "+cmd" } else { "" }))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            if !pressed.is_empty() {
+                let m = ctx.input(|i| format!("{:?}", i.modifiers));
+                key_log(&format!("keys {pressed:?} frame_mods={m} tabs={}", self.tabs.len()));
+            }
+        }
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::P) {
+            key_log("ctrlP hit -> quick_open=true");
+            self.raise(Overlay::QuickOpen);
+            self.quick_open = true;
+            self.quick_query.clear();
+        }
+        // 编辑器有焦点时按回车：先把当前行缩进记下来，下一帧补到新行上
+        if self.editor_id.map(|id| ctx.memory(|m| m.has_focus(id))).unwrap_or(false)
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            && !ctx.input(|i| i.modifiers.shift)
+        {
+            if let Some(d) = self.tabs.get(self.active) {
+                let cur = self
+                    .last_sel
+                    .map(|(a, _)| a)
+                    .unwrap_or(0);
+                let upto: String = d.text.chars().take(cur).collect();
+                let line = upto.rsplit('\n').next().unwrap_or("");
+                let ws = leading_ws(line);
+                let full: String = ws.chars().take(self.indent_w).collect();
+                self.auto_indent_pending = Some(full);
+            }
+        }
+        // Shift+Tab：选中行整体退一级（走 apply_edit，撤销与行操作共用一份栈）
+        if hit(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let w = self.indent_w;
+                let (new_text, range) = outdent_block(&d.text, sel, w);
+                let changed = new_text != d.text;
+                let msg = if changed {
+                    format!("退了一级缩进（每级 {w} 格）")
+                } else {
+                    "已经退到行首了".to_string()
+                };
+                self.apply_edit(ctx, new_text, Some(range), &msg);
+            }
+        }
+        // 回车后跟着上一行缩进：记下「上一帧按过回车」，下一帧看光标前面是不是换行，
+        // 是就把这一行的缩进补上。不在回车那一帧动手，是因为那时换行还没插进文本。
+        if self.auto_indent_pending.is_some() {
+            if let (Some(id), Some(d)) = (self.editor_id, self.tabs.get_mut(self.active)) {
+                let want = self.auto_indent_pending.take().unwrap_or_default();
+                let st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                if let Some(range) = st.cursor.char_range() {
+                    let cur = range.primary.index;
+                    let chars: Vec<char> = d.text.chars().collect();
+                    let prev_is_nl = cur > 0 && chars.get(cur - 1) == Some(&'\n');
+                    let line_still_empty = chars.get(cur).map(|c| *c != ' ' && *c != '\t').unwrap_or(true);
+                    if prev_is_nl && line_still_empty && !want.is_empty() {
+                        let byte = d
+                            .text
+                            .char_indices()
+                            .nth(cur)
+                            .map(|(b, _)| b)
+                            .unwrap_or(d.text.len());
+                        d.text.insert_str(byte, &want);
+                        d.dirty = d.text != d.saved;
+                        set_caret(ctx, id, cur + want.chars().count());
+                        self.status = "回车接着上一行的缩进".into();
+                    }
+                }
+            }
+        }
+        // Ctrl+/ 注释切换：按扩展名选注释符，整块切换。整段替换，撤销走同一份栈。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Slash) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let marks = comment_marks(&d.path);
+                let (new_text, now_commented, new_sel) = toggle_comments(&d.text, sel, marks);
+                let changed = new_text != d.text;
+                let msg = if changed {
+                    if now_commented {
+                        "已注释选中的行".to_string()
+                    } else {
+                        "已取消注释".to_string()
+                    }
+                } else {
+                    "这里没有可以注释的行".to_string()
+                };
+                self.apply_edit(ctx, new_text, Some(new_sel), &msg);
+            } else {
+                self.status = "先打开一个文件，再切换注释".into();
+            }
+        }
+        // Ctrl+Z：程序化改动（行操作、注释切换）自己记了撤销点，先还它们。
+        // 栈空了不消费这个键，交给下面的 TextEdit 撤它自己的（用户敲的那些）。
+        if !self.prog_undo.is_empty()
+            && self
+                .editor_id
+                .map(|id| ctx.memory(|m| m.has_focus(id)))
+                .unwrap_or(false)
+            && hit(ctx, egui::Modifiers::COMMAND, egui::Key::Z)
+        {
+            if let Some((path, text, sel)) = self.prog_undo.pop() {
+                if let Some(idx) = self.tabs.iter().position(|t| t.path == path) {
+                    if let Some(d) = self.tabs.get_mut(idx) {
+                        d.text = text;
+                        d.dirty = d.text != d.saved;
+                    }
+                    self.active = idx;
+                    self.last_sel = Some(sel);
+                    if let Some(id) = self.editor_id {
+                        set_caret_range(ctx, id, sel.0, sel.1);
+                    }
+                    self.status = "撤销了上一步整段改动".into();
+                }
+            }
+        }
+        // 行操作三件：Ctrl+D 复制、Ctrl+Shift+K 删除、Alt+↑↓ 上下挪。
+        // 有选区就按整行处理（line_span 负责扩边），不许把半行切坏。
+        // Ctrl+Shift+K 必须排在 Ctrl+K 前面（consume_key 会忽略多余的 Shift），
+        // 目前没有 Ctrl+K，先占好这一位。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::D) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s) = line_op_duplicate(&d.text, sel);
+                let moved = t != d.text;
+                self.apply_edit(ctx, t, s, if moved { "复制了这一行" } else { "这里没有可复制的行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::K) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s) = line_op_delete(&d.text, sel);
+                let moved = t != d.text;
+                self.apply_edit(ctx, t, s, if moved { "删掉了这一行" } else { "这里没有可删的行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        if hit(ctx, egui::Modifiers::ALT, egui::Key::ArrowUp) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s, ok) = line_op_move(&d.text, sel, true);
+                self.apply_edit(ctx, t, s, if ok { "这一行上移" } else { "已经在第一行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        if hit(ctx, egui::Modifiers::ALT, egui::Key::ArrowDown) {
+            if let Some(d) = self.tabs.get(self.active) {
+                let sel = self.last_sel.unwrap_or((0, 0));
+                let (t, s, ok) = line_op_move(&d.text, sel, false);
+                self.apply_edit(ctx, t, s, if ok { "这一行下移" } else { "已经在最后一行" });
+            } else {
+                self.status = "先打开一个文件".into();
+            }
+        }
+        // Ctrl+H 打开「当前文件替换」。不看焦点在不在编辑区——按了就开。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::H) {
+            if self.tabs.is_empty() {
+                self.status = "先打开一个文件，再替换".into();
+            } else {
+                self.raise(Overlay::Replace);
+                self.replace_open = true;
+                self.replace_focus = true;
+                self.replace_note.clear();
+            }
+        }
+        // Ctrl+W 关当前标签：走 close_tab，脏的会先弹保存三选一，不静默丢改动
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::W) {
+            if self.tabs.is_empty() {
+                self.status = "没有打开的文件".into();
+            } else {
+                self.close_tab(self.active);
+            }
+        }
+        // Ctrl+Tab 切到下一个标签（循环）
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::Tab) {
+            if self.tabs.len() > 1 {
+                self.active = (self.active + 1) % self.tabs.len();
+                self.status = format!("切到第 {} 个标签", self.active + 1);
+            }
+        }
+        // Ctrl+Shift+G 跳到指定行。Ctrl+G 已经是 git 面板，不能再占。
+        if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G) {
+            // 没有打开文件时不给弹窗：本文件 0 行，写「1 到本文件行数」是句空话
+            if self.tabs.is_empty() {
+                self.status = "先打开一个文件，再跳到指定行".into();
+            } else {
+                self.raise(Overlay::Dialog);
+                self.dialog = FileDialog {
+                    open: true,
+                    kind: DlgKind::Goto,
+                    value: String::new(),
+                    hint: "跳到第几行（1 到本文件行数）".into(),
+                    err: None,
+                };
+                self.dialog_focus = true;
+            }
+        }
+        // Ctrl+G 开关 git 面板：状态栏那个小标签太难点，键盘优先就得有等价入口。
+        // 上面带 Shift 的那条已经把事件吃掉了，这里不会再同时开关面板。
+        if hit(ctx, egui::Modifiers::COMMAND, egui::Key::G) {
+            self.git_panel = !self.git_panel;
+            if self.git_panel && self.git_diff_path.is_empty() {
+                if let Some((p, _)) = self.git.files.first().cloned() {
+                    self.load_diff(&p);
+                }
+            }
+        }
+        if hit(ctx, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F) {
+            self.bottom = Some(BottomView::Search);
+        } else if hit(ctx, egui::Modifiers::COMMAND, egui::Key::F) {
+            self.bottom = Some(BottomView::Find);
+        }
+
+        // 宽度预算：文件栏和右轨都得给编辑区让位。
+        // 150% 缩放下 978 物理像素只有 656 个逻辑点，文件栏 370 + 右轨 320 已经超了，
+        // 编辑区被挤到 0，一行代码都看不见——两边都得按可用宽度收。
+        // 顺序是「先保编辑器，再分给侧栏」：编辑器没宽度，其它面板摆得再漂亮也没用。
+        const MIN_EDITOR_W: f32 = 260.0;
+        let screen_w = ctx.screen_rect().width();
+        let tree_w_now = self.tree_w.min((screen_w - MIN_EDITOR_W - 160.0).max(240.0));
+        let right_cap = (screen_w - tree_w_now - MIN_EDITOR_W).max(160.0);
+
+        // 顶栏
+        let mut jump_bracket = false;
+        self.draw_top_bar(ctx);
+
+        if jump_bracket {
+            self.jump_to_bracket(ctx);
+        }
+
+        jump_bracket = self.draw_status_bar(ctx);
+
+        self.draw_bottom_panels(ctx);
+
+        self.draw_right_panels(ctx, right_cap);
+
+        self.draw_tree_panel(ctx, tree_w_now);
+
+        self.draw_editor_panel(ctx);
+
+        self.draw_overlays(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests;
