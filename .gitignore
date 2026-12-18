@@ -34,3 +34,6 @@ rustc-ice-*.txt
 *.log
 __pycache__/
 *.bak-*
+
+# 部署密钥不入库（2026-12-18 公开前清历史；模板由 一键部署.ps1 生成）
+珠联/内核/记忆层/deploy/key.txt
