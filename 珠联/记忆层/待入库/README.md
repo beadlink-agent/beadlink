@@ -22,7 +22,7 @@
 
 ## 与其他地方的隔离
 
-- 页面层（`projects\products\beadlink\存真\pages\`）由 `tools\gen_pages.py` 只读 `facts` 表生成，不扫目录，所以这里的文件不会出现在任何页面上。
+- 页面层（`projects\products\beadlink\珠联\记忆层\pages\`）由 `tools\gen_pages.py` 只读 `facts` 表生成，不扫目录，所以这里的文件不会出现在任何页面上。
 - 召回服务（8890）也只认库里的行，不读这里。
 - 换句话说：这里的文件对记忆层是**不可见的**，唯一的入径是人手动 learn。
 

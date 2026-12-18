@@ -18,7 +18,7 @@
 import os, sqlite3, sys, re, collections
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BASE = os.path.dirname(HERE)                       # projects\products\beadlink\存真
+BASE = os.path.dirname(HERE)                       # projects\products\beadlink\珠联\记忆层
 FACTS_DB = os.path.join(HERE, "data", "memory.db")
 STATE_DIR = os.environ.get("NEURONS_STATE_DIR") or os.path.join(BASE, "state")
 ASSOC_DB = os.path.join(STATE_DIR, "assoc.db")

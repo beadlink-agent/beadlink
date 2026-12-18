@@ -23,7 +23,7 @@ rustc-ice-*.txt
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# 存真记忆层（2026-12-18 从 memory\存真 搬入）：数据、日志、运行状态不进仓库
+# 存真记忆层（2026-12-18 从 projects\products\beadlink\珠联\记忆层 搬入）：数据、日志、运行状态不进仓库
 存真/neurons/data/
 存真/logs/
 存真/state/
