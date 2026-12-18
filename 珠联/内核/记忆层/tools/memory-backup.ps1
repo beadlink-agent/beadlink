@@ -11,7 +11,7 @@ $files = @(
     @{ src = 'C:\Users\xiaoa\.dsh\digital-life-core\organs\kv\memory.json'; name = 'memory.json' },
     @{ src = 'C:\Users\xiaoa\.dsh\mem-vectors.json'; name = 'mem-vectors.json' },
     @{ src = 'C:\Users\xiaoa\.dsh\mem-pulled.json'; name = 'mem-pulled.json' },
-    @{ src = 'C:\Users\xiaoa\DeepSeek Bot\projects\products\beadlink\珠联\记忆层\neurons\data\memory.db'; name = 'memory.db' }
+    @{ src = 'C:\Users\xiaoa\DeepSeek Bot\projects\products\beadlink\珠联\内核\记忆层\neurons\data\memory.db'; name = 'memory.db' }
 )
 
 try {

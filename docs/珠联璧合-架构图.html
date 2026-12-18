@@ -130,19 +130,19 @@
 <section id="beadlink">
 <h2>一 · 珠联（框架）<span class="lvl">只有设计，没有代码</span></h2>
 <p><span class="tag t-doc">只有方案</span> <span class="path">projects\products\beadlink\</span></p>
-<p>这个目录里一行代码都没有：27 份设计文档、3021 行文字，README 是空的。它的三层里，只有记忆层真的有实现，而记忆层的代码在另一个地方——<span class="path">projects\products\beadlink\珠联\记忆层\</span>。</p>
-<div class="note"><b>所以「珠联」现在指的是三样东西叠在一起：</b>一份设计（在 beadlink 目录）、一个跑着的记忆层（在 projects\products\beadlink\珠联\记忆层）、以及还不存在的工具层与编排层。说「珠联好了没有」的时候，得先问清指的是哪一样。</div>
+<p>这个目录里一行代码都没有：27 份设计文档、3021 行文字，README 是空的。它的三层里，只有记忆层真的有实现，而记忆层的代码在另一个地方——<span class="path">projects\products\beadlink\珠联\内核\记忆层\</span>。</p>
+<div class="note"><b>所以「珠联」现在指的是三样东西叠在一起：</b>一份设计（在 beadlink 目录）、一个跑着的记忆层（在 projects\products\beadlink\珠联\内核\记忆层）、以及还不存在的工具层与编排层。说「珠联好了没有」的时候，得先问清指的是哪一样。</div>
 </section>
 
 <section id="mem">
 <h2>记忆层<span class="lvl">珠联三层里唯一跑着的</span></h2>
 <p><span class="tag t-run">跑着</span> 代码散在三处，服务在 8890。在用代码合计 <b>11653 行</b> Python（存真 10096 + 据实 1267 + 炼真 290）</p>
-<p class="muted">口径说明：存真另有 1144 行实验脚本归档在 <span class="path">projects\products\beadlink\珠联\记忆层\archive\experiments\</span>，是当时做对照实验用的，不算在用代码。数字报错往往是口径没说清。</p>
+<p class="muted">口径说明：存真另有 1144 行实验脚本归档在 <span class="path">projects\products\beadlink\珠联\内核\记忆层\archive\experiments\</span>，是当时做对照实验用的，不算在用代码。数字报错往往是口径没说清。</p>
 <div class="note">
 <b>「记忆层」和「存真」不是一回事。</b>记忆层是一个<b>层</b>；存真是这个层里最大的一个<b>库</b>。同一个层里还有炼真（想法）、据实（知识）、联想边（关系）、以及六个还没用起来的 Bot 库。以前常说「记忆层就是存真」，是把层和库混成一个了。
 </div>
 <p>它由一个入口和一整套规则组成：外面看是「给一句话，还给你一堆记得的事」；里面是存三层（画像、事实、原话）、按预算取、按分数挑。</p>
-<p class="muted"><b>给人看的页面（B3 页面层，2026-12-17 核过）</b>：<span class="path">projects\products\beadlink\珠联\记忆层\pages\</span> 21 个文件 = 20 个主题页 + 一页目录索引 <span class="path">index.md</span>（正好 20 行，一页一行）。其中 7 页是带顺序的操作规程：6 页在 2026-12-17 补上了步骤摘要（「这条线列了 N 步，按操作规程：A → B → C」+ 适用起点 + 步骤依据的 fact id），另 1 页本来就有 sequence 摘要；其余 14 页逐字节未动。生成的脚本是 <span class="path">projects\products\beadlink\珠联\记忆层\tools\gen_pages.py</span>，改完跑一次 <code>--check</code> 两次 sha256 一致（21 个文件）。</p>
+<p class="muted"><b>给人看的页面（B3 页面层，2026-12-17 核过）</b>：<span class="path">projects\products\beadlink\珠联\内核\记忆层\pages\</span> 21 个文件 = 20 个主题页 + 一页目录索引 <span class="path">index.md</span>（正好 20 行，一页一行）。其中 7 页是带顺序的操作规程：6 页在 2026-12-17 补上了步骤摘要（「这条线列了 N 步，按操作规程：A → B → C」+ 适用起点 + 步骤依据的 fact id），另 1 页本来就有 sequence 摘要；其余 14 页逐字节未动。生成的脚本是 <span class="path">projects\products\beadlink\珠联\内核\记忆层\tools\gen_pages.py</span>，改完跑一次 <code>--check</code> 两次 sha256 一致（21 个文件）。</p>
 
 <h3>它其实是几个独立的库，不是一个</h3>
 <p>这一点最容易搞混：说「记忆层」听起来像一个库，实际是<b>五个各自独立的库</b>，各管一件事，互相不共用数据。</p>
@@ -177,7 +177,7 @@
     <td><span class="tag t-doc">实验</span></td>
   </tr>
   <tr>
-    <td><b>六个 Bot 库</b><br><span class="path">projects\products\beadlink\珠联\记忆层\bots\<i>名字</i>\memory.db</span></td>
+    <td><b>六个 Bot 库</b><br><span class="path">projects\products\beadlink\珠联\内核\记忆层\bots\<i>名字</i>\memory.db</span></td>
     <td>本来是给每个 Bot 存「工作记忆」的：这次活做到哪、卡在哪</td>
     <td><b>没人写</b>——十二天没动过</td>
     <td>各 7–22 条，边全是 0</td>
@@ -502,7 +502,7 @@
 <div class="warn"><b>没验</b>：代码里保留了「抽不出来降级到本地小模型」这条兜底，而本地 Ollama 已经卸载。这条兜底现在还能不能跑，没查过。</div>
 </section>
 
-<h3 id="eval">质量闸门：25 道题量它准不准 <span class="path">projects\products\beadlink\珠联\记忆层\eval\</span></h3>
+<h3 id="eval">质量闸门：25 道题量它准不准 <span class="path">projects\products\beadlink\珠联\内核\记忆层\eval\</span></h3>
 <p><span class="tag t-run">跑着</span> 存真能跑、有数据，但「准不准」一直靠人问几句——问法一变结论就变，等于没有判据。<b>这套题就是给它立一把尺子。</b>题库在 <span class="path">questions.json</span>，跑分脚本 <span class="path">run-eval.py</span>，每次结果落 <span class="path">reports\</span>。</p>
 
 <h4>四类题考四件不同的事，不能混成总分</h4>
@@ -879,10 +879,10 @@ AI 在命令行里改文件<br>
 <h2>跨层 · 数据在哪</h2>
 <table>
   <tr><th>东西</th><th>路径</th><th>里面有什么</th><th>状态</th></tr>
-  <tr><td>存真主库</td><td class="path">projects\products\beadlink\珠联\记忆层\neurons\data\memory.db</td><td>画像 1 条、事实 1126 条活跃（另 184 条已作废）、原始对话 421 段、结构边 5628 条</td><td><span class="tag t-run">跑着</span></td></tr>
-  <tr><td>存真页面层</td><td class="path">projects\products\beadlink\珠联\记忆层\pages\</td><td>21 个文件：20 个主题页 + <code>index.md</code> 目录索引（20 行，一页一行）；7 个 procedure 页带步骤摘要（6 页于 2026-12-17 补上，1 页原有）</td><td><span class="tag t-run">跑着</span></td></tr>
-  <tr><td>质量闸门</td><td class="path">projects\products\beadlink\珠联\记忆层\eval\</td><td>25 道题（四类）、跑分脚本、每轮报告</td><td><span class="tag t-run">跑着</span></td></tr>
-  <tr><td>联想边</td><td class="path">projects\products\beadlink\珠联\记忆层\state\assoc.db</td><td>共召次数 9356 条、经验边 1188 条</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>存真主库</td><td class="path">projects\products\beadlink\珠联\内核\记忆层\neurons\data\memory.db</td><td>画像 1 条、事实 1126 条活跃（另 184 条已作废）、原始对话 421 段、结构边 5628 条</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>存真页面层</td><td class="path">projects\products\beadlink\珠联\内核\记忆层\pages\</td><td>21 个文件：20 个主题页 + <code>index.md</code> 目录索引（20 行，一页一行）；7 个 procedure 页带步骤摘要（6 页于 2026-12-17 补上，1 页原有）</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>质量闸门</td><td class="path">projects\products\beadlink\珠联\内核\记忆层\eval\</td><td>25 道题（四类）、跑分脚本、每轮报告</td><td><span class="tag t-run">跑着</span></td></tr>
+  <tr><td>联想边</td><td class="path">projects\products\beadlink\珠联\内核\记忆层\state\assoc.db</td><td>共召次数 9356 条、经验边 1188 条</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>服务</td><td>本机 8890 端口</td><td>上面那套的 HTTP 接口</td><td><span class="tag t-run">跑着</span></td></tr>
   <tr><td>璧合客户端</td><td class="path">projects\products\bihe-desktop\src\</td><td>31 个源文件（入口 main.rs 2487 行）：界面、编辑、文件树、会话保存</td><td><span class="tag t-run">跑着</span></td></tr>
 </table>
