@@ -1,0 +1,9 @@
+# 据实（知识库）仓库：库文件与本机产物不进版本控制
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+tmp/
+out/
