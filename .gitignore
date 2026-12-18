@@ -24,9 +24,9 @@ rustc-ice-*.txt
 #.idea/
 
 # 存真记忆层（2026-12-18 从 projects\products\beadlink\珠联\内核\记忆层 搬入）：数据、日志、运行状态不进仓库
-珠联/内核/记忆层/neurons/data/
-珠联/内核/记忆层/logs/
-珠联/内核/记忆层/state/
+珠联/内核/记忆层/存真/neurons/data/
+珠联/内核/记忆层/存真/logs/
+珠联/内核/记忆层/存真/state/
 *.db
 *.db-shm
 *.db-wal
@@ -36,4 +36,4 @@ __pycache__/
 *.bak-*
 
 # 部署密钥不入库（2026-12-18 公开前清历史；模板由 一键部署.ps1 生成）
-珠联/内核/记忆层/deploy/key.txt
+珠联/内核/记忆层/存真/deploy/key.txt

@@ -23,7 +23,7 @@ import time
 import urllib.request
 
 BASE = "http://127.0.0.1:8890"
-HISTORY = r"C:\\Users\\xiaoa\\DeepSeek\ Bot\\memory\\存真\\neurons\data\regress-history.jsonl"
+HISTORY = r"C:\Users\xiaoa\DeepSeek Bot\projects\products\beadlink\珠联\内核\记忆层\存真\neurons\data\regress-history.jsonl"
 
 # (问题, 必须出现, 任一出现)
 CASES = [
