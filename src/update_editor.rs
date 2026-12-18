@@ -217,8 +217,10 @@ impl App {
                     ui.add_space(4.0);
                     draw_agent_activity(ui, who, what);
                 }
-                // 磁盘上那份被别的程序改过：顶部给一条提示，带上两个动作
+                // 磁盘上那份被别的程序改过：顶部给一条提示，能展开看并排对比，看完再选。
                 if d.external {
+                    let mut take_disk = false;
+                    let mut keep_mine = false;
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(0x3a, 0x2d, 0x18))
                         .inner_margin(egui::Margin::symmetric(13.0, 8.0))
@@ -230,14 +232,56 @@ impl App {
                                         .size(13.0)
                                         .color(egui::Color32::from_rgb(0xe8, 0xa3, 0x3d)),
                                 );
-                                if ui.button("重新载入").clicked() {
-                                    self.reload_external = true;
+                                if ui
+                                    .button(if self.ext_review_open { "收起对比" } else { "查看改动" })
+                                    .clicked()
+                                {
+                                    self.ext_review_open = !self.ext_review_open;
+                                }
+                                if ui.button("接受外部改动（重新载入）").clicked() {
+                                    take_disk = true;
                                 }
                                 if ui.button("保留我的").clicked() {
-                                    self.keep_mine = true;
+                                    keep_mine = true;
                                 }
                             });
+                            if self.ext_review_open {
+                                // 并排对比：左 = 编辑器里的版本，右 = 磁盘上的版本。
+                                // 只有真的展开才读盘、才算；结果按「路径 + 两边文本指纹」
+                                // 缓存，没变就不每帧重算。懒加载，平时不多花一分钱。
+                                let disk_text = std::fs::read(&d.path)
+                                    .ok()
+                                    .map(|b| decode_bytes(&b, None).0)
+                                    .unwrap_or_default();
+                                let key = (
+                                    hash_bytes(d.text.as_bytes()),
+                                    hash_bytes(disk_text.as_bytes()),
+                                );
+                                let stale = match self.ext_review.as_ref() {
+                                    Some(c) => c.path != d.path || c.key != key,
+                                    None => true,
+                                };
+                                if stale {
+                                    let rows = diff::diff_side_by_side(&d.text, &disk_text);
+                                    let shown = diff::collapse_same(&rows, 3);
+                                    self.ext_review = Some(diff::ReviewCache {
+                                        path: d.path.clone(),
+                                        key,
+                                        rows: shown,
+                                    });
+                                }
+                                ui.add_space(8.0);
+                                if let Some(cache) = self.ext_review.as_ref() {
+                                    draw_ext_review(ui, &cache.rows);
+                                }
+                            }
                         });
+                    if take_disk {
+                        self.reload_external = true;
+                    }
+                    if keep_mine {
+                        self.keep_mine = true;
+                    }
                     ui.add_space(8.0);
                 }
                 ui.add_space(4.0);
@@ -461,6 +505,9 @@ impl App {
                 if let Some(d) = self.tabs.get_mut(self.active) {
                     d.external = false;
                 }
+                // 看完/没看就接受了：把审阅面板收起来，下次外部改动重新从收起状态开始
+                self.ext_review_open = false;
+                self.ext_review = None;
                 self.status = "已按磁盘上的版本重新载入".into();
             }
             if self.keep_mine {
@@ -470,6 +517,8 @@ impl App {
                     d.external = false;
                     d.disk_hash = file_hash(&d.path);
                 }
+                self.ext_review_open = false;
+                self.ext_review = None;
                 self.status = "保留编辑器里的内容；下次保存会覆盖磁盘那一版".into();
             }
             if let Some((p, l, r)) = menu_at {
@@ -484,3 +533,74 @@ impl App {
         });
     }
 }
+
+/// 外部改动的并排对比：左「编辑器里的版本」右「磁盘上的版本」。
+/// 配色沿用底部 git diff 面板那一套（绿 = 磁盘新增或改后的行，红 = 编辑器里被换掉/删掉的行），
+/// 等宽 12 号字；行号各按各的版本走（左旧右新本来就是两份文件）。
+fn draw_ext_review(ui: &mut egui::Ui, rows: &[diff::ShowRow]) {
+    let weak = ui.visuals().weak_text_color();
+    let add = look::MARK_ADD;
+    let del = look::MARK_DEL;
+    let text = ui.visuals().text_color();
+    egui::ScrollArea::both()
+        .id_source("ext-review")
+        .max_height(213.0)
+        .show(ui, |ui| {
+            egui::Grid::new("ext-review-grid")
+                .num_columns(2)
+                .spacing([21.0, 2.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("编辑器里的版本").size(12.0).color(weak));
+                    ui.label(egui::RichText::new("磁盘上的版本").size(12.0).color(weak));
+                    ui.end_row();
+                    for row in rows {
+                        match row {
+                            diff::ShowRow::Gap(n) => {
+                                ui.label(
+                                    egui::RichText::new(format!("⋯ 中间 {n} 行没改"))
+                                        .size(12.0)
+                                        .color(weak),
+                                );
+                                ui.label(" ");
+                                ui.end_row();
+                            }
+                            diff::ShowRow::Pair(r) => {
+                                draw_diff_cell(ui, r.left.as_ref(), r.kind, true, weak, add, del, text);
+                                draw_diff_cell(ui, r.right.as_ref(), r.kind, false, weak, add, del, text);
+                                ui.end_row();
+                            }
+                        }
+                    }
+                });
+        });
+}
+
+/// 并排对比里的一格：行号 + 文本；按「相同 / 改了 / 只有一边」上颜色，跟 git diff 一个说法。
+fn draw_diff_cell(
+    ui: &mut egui::Ui,
+    cell: Option<&diff::DiffCell>,
+    kind: diff::DiffKind,
+    is_left: bool,
+    weak: egui::Color32,
+    add: egui::Color32,
+    del: egui::Color32,
+    text: egui::Color32,
+) {
+    use diff::DiffKind::*;
+    let (s, color) = match (cell, kind, is_left) {
+        (Some(c), Same, _) => (format!("{:>4}  {}", c.no, c.text), weak),
+        (Some(c), Changed, true) | (Some(c), LeftOnly, true) => {
+            (format!("{:>4} − {}", c.no, c.text), del)
+        }
+        (Some(c), Changed, false) | (Some(c), RightOnly, false) => {
+            (format!("{:>4} + {}", c.no, c.text), add)
+        }
+        _ => (String::new(), text),
+    };
+    if s.is_empty() {
+        ui.label(" ");
+    } else {
+        ui.label(egui::RichText::new(s).monospace().size(12.0).color(color));
+    }
+}
+

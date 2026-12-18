@@ -37,6 +37,7 @@ use tree::*;
 mod doc;
 use doc::*;
 mod theme;
+mod diff;
 mod text_edit;
 mod file_ops;
 mod project_ops;
@@ -606,6 +607,10 @@ struct App {
     last_disk_poll: std::time::Instant,
     reload_external: bool,
     keep_mine: bool,
+    /// 外部改动审阅：提示条里的并排对比面板是否展开
+    ext_review_open: bool,
+    /// 展开时缓存的一份对比（路径 + 两边文本指纹 + 折叠后的行），没变就不重算
+    ext_review: Option<diff::ReviewCache>,
     find_query: String,
     find_info: String,
     find_hits: Vec<usize>,
@@ -1222,6 +1227,8 @@ impl App {
             last_disk_poll: std::time::Instant::now(),
             reload_external: false,
             keep_mine: false,
+            ext_review_open: false,
+            ext_review: None,
             find_query: String::new(),
             find_info: String::new(),
             find_hits: Vec::new(),

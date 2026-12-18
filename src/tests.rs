@@ -1375,3 +1375,59 @@
         assert_eq!(line_start_char(t, 99), 9, "越界夹到文末");
     }
 
+    /// 外部改动并排对比：左=编辑器里的版本，右=磁盘上的版本。
+    /// 改了一行要落在同一行左右两侧；只在一边出现的行另一侧空着；
+    /// 大段没改的中间行要收成 Gap，只留改动上下几行上下文。
+    #[test]
+    fn external_diff_aligns_editor_and_disk_versions() {
+        let mine = "fn a() {}\nlet x = 1;\nlet y = 2;\n}\n";
+        let disk = "fn a() {}\nlet x = 10;\nlet y = 2;\nlet z = 3;\n}\n";
+        let rows = diff::diff_side_by_side(mine, disk);
+        assert_eq!(rows[0].kind, diff::DiffKind::Same, "第一行两边一样");
+        assert_eq!(rows[0].left.as_ref().unwrap().text, "fn a() {}");
+        // 改的那一行：左边是编辑器里的旧内容，右边是磁盘上的新内容，同一行对齐
+        assert_eq!(rows[1].kind, diff::DiffKind::Changed);
+        assert_eq!(rows[1].left.as_ref().unwrap().text, "let x = 1;");
+        assert_eq!(rows[1].right.as_ref().unwrap().text, "let x = 10;");
+        assert_eq!(rows[1].left.as_ref().unwrap().no, 2);
+        assert_eq!(rows[1].right.as_ref().unwrap().no, 2);
+        // 磁盘新增的一行：只在右边（RightOnly），左边空
+        let added = rows
+            .iter()
+            .find(|r| r.right.as_ref().map(|c| c.text.as_str()) == Some("let z = 3;"))
+            .expect("应能找到磁盘新增的那一行");
+        assert_eq!(added.kind, diff::DiffKind::RightOnly);
+        assert!(added.left.is_none());
+        assert_eq!(added.right.as_ref().unwrap().no, 4);
+
+        // 编辑器里删掉一行：只在左边（LeftOnly）
+        let shrunk = diff::diff_side_by_side("a\nGONE\nb\n", "a\nb\n");
+        let gone = shrunk
+            .iter()
+            .find(|r| r.left.as_ref().map(|c| c.text.as_str()) == Some("GONE"))
+            .expect("应能找到只在编辑器里的那一行");
+        assert_eq!(gone.kind, diff::DiffKind::LeftOnly);
+        assert!(gone.right.is_none());
+
+        // 大段没改的中间行要收成 Gap，只留改动附近几行
+        let many_same = format!("head\n{}tail\n", "same\n".repeat(40));
+        let many_same2 = format!("head\n{}tail2\n", "same\n".repeat(40));
+        let r2 = diff::diff_side_by_side(&many_same, &many_same2);
+        let shown = diff::collapse_same(&r2, 3);
+        assert!(
+            shown
+                .iter()
+                .any(|r| matches!(r, diff::ShowRow::Gap(n) if *n >= 30)),
+            "中间没改的行要收成一条 Gap"
+        );
+        assert!(shown.len() < 20, "只显示改动附近的上下文");
+        assert!(
+            shown.iter().any(|r| matches!(r, diff::ShowRow::Pair(p) if p.kind == diff::DiffKind::Changed)),
+            "改动那行要留在展示行里"
+        );
+
+        // 两边完全一样：没有任何改动行
+        let same = diff::diff_side_by_side("a\nb\n", "a\nb\n");
+        assert!(same.iter().all(|r| r.kind == diff::DiffKind::Same));
+    }
+
