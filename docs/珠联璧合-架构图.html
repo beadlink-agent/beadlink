@@ -62,7 +62,7 @@
 <nav>
   <h2>珠联璧合 · 架构图</h2>
   <a href="#how">读图规则</a>
-  <a href="#overview">总览：工作区结构</a>
+  <a href="#overview">总览：一个仓库，两个产品</a>
 
   <a href="#beadlink" class="l1">珠联</a>
   <a href="#mem" class="l2">记忆层</a>
@@ -92,7 +92,7 @@
 
 <main>
 <h1>珠联璧合 · 架构图</h1>
-<p class="lead">工作区里六个项目；<b>珠联璧合</b>一个仓库装两个产品——<b>珠联</b>（界面 ＋ 内核〔记忆层、工具层、编排层、harness 底座〕）和<b>璧合</b>（前端、后端）。每个节点写四样：干什么、什么状态、对应哪个路径、缺什么。</p>
+<p class="lead"><b>珠联璧合</b>一个仓库装两个产品——<b>珠联</b>（界面 ＋ 内核〔记忆层、工具层、编排层、harness 底座〕）和<b>璧合</b>（前端、后端）。每个节点写四样：干什么、什么状态、对应哪个路径、缺什么。</p>
 
 <section id="how">
 <h2>读图规则</h2>
@@ -106,21 +106,17 @@
 </section>
 
 <section id="overview">
-<h2>总览：工作区，六个项目</h2>
+<h2>总览：一个仓库，两个产品</h2>
 <div class="tree">
-<span class="lv1">工作区</span>（<span class="path">projects\products\</span>）<br>
-├─ <span class="lv1">珠联璧合</span>（<span class="path">beadlink</span>，一个仓库）<br>
-│&nbsp;&nbsp;├─ <span class="lv2">珠联</span>（框架）<br>
-│&nbsp;&nbsp;│&nbsp;&nbsp;├─ <span class="lv2">界面</span>　<span class="tag t-miss">未开始</span>　桌面界面与交互，占位<br>
-│&nbsp;&nbsp;│&nbsp;&nbsp;└─ <span class="lv2">内核</span>（命令行窗口与框架本体）<br>
-│&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <span class="lv2">记忆层</span>　<span class="tag t-run">跑着</span>　存真（8890）＋ 炼真 ＋ 据实<br>
-│&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <span class="lv2">工具层</span>　<span class="tag t-doc">只有方案</span>　一个工具都没接<br>
-│&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <span class="lv2">编排层</span>　<span class="tag t-miss">未开始</span>　把一串事连起来<br>
-│&nbsp;&nbsp;│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ <span class="lv2">harness 底座</span>　<span class="tag t-doc">只有设计</span>　消息 · 占用 · 进度 · 日志<br>
-│&nbsp;&nbsp;└─ <span class="lv2">璧合</span>（IDE）　<span class="tag t-run">跑着</span>　前端 / 后端（已建目录，源码未拆）<br>
-├─ <span class="lv1">大肥鱼</span>（<span class="path">daofish-recover</span>）　<span class="tag t-run">线上跑着</span>　Minecraft 26.3 服务端＋插件的重建工程<br>
-├─ <span class="lv1">RustCraft</span>（<span class="path">rustcraft</span>）　<span class="tag t-run">跑着</span>　框架（engine，未搬） / 内核（占位，暂停）<br>
-└─ <span class="lv1">个人网站</span>（<span class="path">homepage</span>）　<span class="tag t-run">在线上</span>　xiaoao214.online
+<span class="lv1">珠联璧合</span>（<span class="path">projects\products\beadlink</span>，一个仓库）<br>
+├─ <span class="lv1">珠联</span>（框架）<br>
+│&nbsp;&nbsp;├─ <span class="lv2">界面</span>　<span class="tag t-miss">未开始</span>　桌面界面与交互，占位<br>
+│&nbsp;&nbsp;└─ <span class="lv2">内核</span>（命令行窗口与框架本体）<br>
+│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <span class="lv2">记忆层</span>　<span class="tag t-run">跑着</span>　存真（8890）＋ 炼真 ＋ 据实<br>
+│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <span class="lv2">工具层</span>　<span class="tag t-doc">只有方案</span>　一个工具都没接<br>
+│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;├─ <span class="lv2">编排层</span>　<span class="tag t-miss">未开始</span>　把一串事连起来<br>
+│&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└─ <span class="lv2">harness 底座</span>　<span class="tag t-doc">只有设计</span>　消息 · 占用 · 进度 · 日志<br>
+└─ <span class="lv2">璧合</span>（IDE）　<span class="tag t-run">跑着</span>　前端 / 后端（已建目录，源码未拆）
 </div>
 
 <table>
@@ -131,9 +127,6 @@
   <tr><td>内核 · 编排层</td><td>把一串事连起来：多步、有阶段、能验收</td><td><span class="tag t-miss">未开始</span></td><td><span class="path">珠联\内核\编排层\README.md</span></td></tr>
   <tr><td>内核 · harness 底座</td><td>底座四件事：消息、占用、进度、日志。不调工具、不调模型、不做判断</td><td><span class="tag t-doc">只有设计</span></td><td><span class="path">珠联\内核\harness\README.md</span>；设计见 <span class="path">docs\harness-底座.md</span></td></tr>
   <tr><td><b>珠联璧合 · 璧合</b></td><td>前端 / 后端</td><td>人和 AI 共用的编辑器：看文件、改文件、看改动</td><td><span class="tag t-run">跑着</span></td><td><b>13901 行 Rust</b>（31 个源文件，含 1433 行测试）＋130 行 Python；<span class="path">璧合\前端\</span>、<span class="path">璧合\后端\</span> 已建目录，源码未拆（归类表在各自 README）</td></tr>
-  <tr><td><b>大肥鱼</b></td><td>—</td><td>Minecraft 26.3 服务端＋自研插件（重建工程）</td><td><span class="tag t-run">线上跑着</span></td><td><span class="path">projects\products\daofish-recover\</span></td></tr>
-  <tr><td><b>RustCraft</b></td><td>框架 / 内核</td><td>从零写的 Minecraft 服务端；框架＝engine 主体，内核＝mc-kernel（暂停）</td><td><span class="tag t-run">跑着</span></td><td><span class="path">框架\README.md</span>（未搬，主体仍在 engine/）、<span class="path">内核\README.md</span>（占位，无代码）</td></tr>
-  <tr><td><b>个人网站</b></td><td>—</td><td>xiaoao214.online 主页与架构图</td><td><span class="tag t-run">在线上</span></td><td><span class="path">projects\products\homepage\</span></td></tr>
 </table>
 
 <p class="muted">注意：<b>珠联和璧合都住在「珠联璧合」这一个仓库里</b>（<span class="path">珠联\</span> 与 <span class="path">璧合\</span> 平级），但仍是两个产品：璧合可脱离珠联单独运行，两者之间靠文件系统说话，不靠代码级调用。</p>
