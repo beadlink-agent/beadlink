@@ -6,7 +6,7 @@
 
 ## 库文件在哪（真数据与测试数据分开放）
 
-**正式库（真数据只许写这里）**：`C:\Users\xiaoa\DeepSeek Bot\projects\products\knowledge-base\kb.db`
+**正式库（真数据只许写这里）**：`C:\Users\xiaoa\DeepSeek Bot\projects\products\beadlink\珠联\内核\记忆层\据实\kb.db`
 
 - 不带 `--db` 时用的就是上面这个路径；代码里定义一次（`store.DEFAULT_DB`），导入脚本与命令行共用，
   与当前工作目录无关——在任何目录调用都写进同一个库。
